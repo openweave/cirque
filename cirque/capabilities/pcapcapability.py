@@ -37,6 +37,7 @@ import collections
 import logging
 import os
 import random
+import re
 import select
 import socket
 import struct
@@ -722,6 +723,41 @@ _PCAP_WRITERS_LOCK = threading.Lock()
 _GLOBAL_PCAP_WRITERS: Dict[str, PcapWriter] = {}
 
 
+_PCAP_INVALID_COMPONENT_RE = re.compile(r'[^A-Za-z0-9._-]+')
+_PCAP_MULTI_DOT_RE = re.compile(r'\.{2,}')
+_PCAP_UNSAFE_CHARS_RE = re.compile(r'[":<>|*?\r\n/\\]')
+
+
+def sanitize_pcap_component(value: object, default: str = 'unknown') -> str:
+  """Sanitizes a single PCAP filename component across POSIX and NTFS hosts."""
+  raw = '' if value is None else str(value)
+  cleaned = _PCAP_INVALID_COMPONENT_RE.sub('_', raw)
+  cleaned = _PCAP_MULTI_DOT_RE.sub('_', cleaned)
+  cleaned = cleaned.strip('._-')
+  if not cleaned or cleaned in ('.', '..'):
+    return default
+  return cleaned
+
+
+def sanitize_pcap_filename(
+    filename: object, default: str = 'capture.pcap'
+) -> str:
+  """Sanitizes a PCAP filename while preserving valid .pcap/.pcapng/.cap ext."""
+  raw = '' if filename is None else str(filename).strip()
+  stem, ext = os.path.splitext(raw)
+  ext_lower = ext.lower()
+  if ext_lower in ('.pcap', '.pcapng', '.cap') and stem:
+    safe_stem = sanitize_pcap_component(stem, default='capture')
+    candidate = f'{safe_stem}{ext_lower}'
+  else:
+    candidate = sanitize_pcap_component(raw, default=default)
+    if candidate == default and _PCAP_UNSAFE_CHARS_RE.search(candidate):
+      candidate = 'capture.pcap'
+  if _PCAP_UNSAFE_CHARS_RE.search(candidate):
+    return default
+  return candidate
+
+
 class PcapCapability(BaseCapability):
   """Cirque packet capture capability managing per-node and shared PCAP files.
 
@@ -779,7 +815,11 @@ class PcapCapability(BaseCapability):
       dlt: int = DLT_EN10MB,
   ) -> PcapWriter:
     """Thread-safe registry returning a singleton PcapWriter per target file."""
-    path = os.path.join(pcap_dir, filename)
+    safe_name = sanitize_pcap_filename(filename)
+    real_dir = os.path.realpath(pcap_dir)
+    path = os.path.realpath(os.path.join(real_dir, safe_name))
+    if os.path.commonpath([real_dir, path]) != real_dir or path == real_dir:
+      raise ValueError(f'Unsafe PCAP path outside pcap_dir: {filename!r}')
     with _PCAP_WRITERS_LOCK:
       cached = _GLOBAL_PCAP_WRITERS.get(path)
       if cached is None or cached._file.closed:
@@ -797,7 +837,9 @@ class PcapCapability(BaseCapability):
 
   def enable_capability(self, docker_node) -> None:
     """Enables packet capture hooks for a Cirque Docker node."""
-    node_id = getattr(docker_node, 'id', 'node')
+    node_id = sanitize_pcap_component(
+        getattr(docker_node, 'id', 'node'), default='node'
+    )
     if self.wifi:
       sta_writer = self.get_or_create_writer(
           self.pcap_dir, f'wifi_{node_id}.pcap', dlt=DLT_EN10MB

@@ -183,6 +183,7 @@ class VirtualBluetoothServer:
           DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
           DLT_BLUETOOTH_LE_LL_WITH_PHDR,
           PcapWriter,
+          sanitize_pcap_component,
       )
       if dir_changed and self._pcap_medium_writer is not None:
         self._pcap_medium_writer.close()
@@ -198,9 +199,10 @@ class VirtualBluetoothServer:
           ctrl.pcap_writer.close()
           ctrl.set_pcap_writer(None)
         if ctrl.pcap_writer is None:
+          safe_cid = sanitize_pcap_component(cid, default='hci')
           ctrl.set_pcap_writer(
               PcapWriter(
-                  os.path.join(self.pcap_dir, f'bt_hci_{cid}.pcap'),
+                  os.path.join(self.pcap_dir, f'bt_hci_{safe_cid}.pcap'),
                   dlt=DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
               )
           )
@@ -321,10 +323,12 @@ class VirtualBluetoothServer:
         from cirque.capabilities.pcapcapability import (
             DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
             PcapWriter,
+            sanitize_pcap_component,
         )
+        safe_cid = sanitize_pcap_component(cid, default='hci')
         ctrl.set_pcap_writer(
             PcapWriter(
-                os.path.join(self.pcap_dir, f'bt_hci_{cid}.pcap'),
+                os.path.join(self.pcap_dir, f'bt_hci_{safe_cid}.pcap'),
                 dlt=DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
             )
         )

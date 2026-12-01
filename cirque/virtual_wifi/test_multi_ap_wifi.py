@@ -1738,5 +1738,305 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
       self.assertIn('pkill -9 -x dhcpcd 2>/dev/null || true', joined)
 
 
+class TestMultiApL3FlushRegression(unittest.TestCase):
+  """Zero-mock regression tests for Disconnect/SelectNetwork/Remove L3 flush."""
+
+  def setUp(self):
+    self.tmp_dir = tempfile.mkdtemp(prefix='cirque_l3_flush_')
+    self.addCleanup(shutil.rmtree, self.tmp_dir, True)
+    self.stub_dir = os.path.join(self.tmp_dir, 'stubs')
+    os.makedirs(self.stub_dir, exist_ok=True)
+    self.shell_log = os.path.join(self.tmp_dir, 'shell_cmds.log')
+    for tool_name in ('dhcpcd', 'rm', 'ip', 'pkill', 'sysctl'):
+      stub_path = os.path.join(self.stub_dir, tool_name)
+      with open(stub_path, 'w') as f:
+        f.write(
+            '#!/bin/sh\n'
+            f'printf "%s %s\\n" "{tool_name}" "$*" >> "{self.shell_log}"\n'
+            'exit 0\n'
+        )
+      os.chmod(stub_path, 0o755)
+    self.shell_env = dict(os.environ)
+    self.shell_env['PATH'] = f"{self.stub_dir}:{self.shell_env.get('PATH', '')}"
+
+    self.server = VirtualWiFiServer(host='127.0.0.1')
+    self.server.start()
+    self.addCleanup(self.server.stop)
+    self.ap1 = self.server.register_ap(
+        'AP_ONE',
+        'PassOne11',
+        ap_id='ap1',
+        bssid='02:00:00:00:01:01',
+        ipv4_subnet='10.0.1.0/24',
+        ipv6_prefix='fd11:22::/64',
+    )
+    self.ap2 = self.server.register_ap(
+        'AP_TWO',
+        'PassTwo22',
+        ap_id='ap2',
+        bssid='02:00:00:00:02:02',
+        ipv4_subnet='10.0.2.0/24',
+        ipv6_prefix='fd11:22:0:2::/64',
+    )
+    self.mgr = DockerVirtualWiFiManager(
+        server=self.server, runtime_dir=os.path.join(self.tmp_dir, 'rt')
+    )
+    self.addCleanup(self.mgr.stop_all)
+    self.wpa = WpaSupplicantDbusService(docker_manager=self.mgr)
+    self.addCleanup(self.wpa.stop)
+
+    self.exec_cmds = []
+    self.node = self._make_shell_node('sta_l3')
+    self.mgr.register_station('sta_l3', idx=4, is_ap=False)
+    self.mgr._station_nodes['sta_l3'] = self.node
+
+  def _make_shell_node(self, sid: str):
+    def _exec_run(cmd, **kw):
+      cmd_str = str(cmd)
+      self.exec_cmds.append(cmd_str)
+      if (
+          not kw.get('detach')
+          and cmd_str.startswith('sh -c "')
+          and cmd_str.endswith('"')
+      ):
+        inner = cmd_str[len('sh -c "') : -1]
+        proc = subprocess.run(
+            ['sh', '-c', inner],
+            env=self.shell_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return SimpleNamespace(
+            exit_code=proc.returncode, output=proc.stdout.encode('utf-8')
+        )
+      return SimpleNamespace(exit_code=0, output=b'')
+
+    return SimpleNamespace(
+        container=SimpleNamespace(id=f'cid_{sid}', exec_run=_exec_run),
+        tap_interface='',
+        is_tap_station=False,
+        wifi_ipv4='',
+        wifi_ipv6='',
+    )
+
+  def _read_shell_log(self) -> str:
+    if not os.path.exists(self.shell_log):
+      return ''
+    with open(self.shell_log, 'r') as f:
+      return f.read()
+
+  def _clear_logs(self) -> None:
+    self.exec_cmds.clear()
+    if os.path.exists(self.shell_log):
+      os.unlink(self.shell_log)
+
+  def _add_networks(self):
+    n1 = self.wpa._handle_ctrl_command('sta_l3', 'ADD_NETWORK').strip()
+    self.wpa._handle_ctrl_command('sta_l3', f'SET_NETWORK {n1} ssid "AP_ONE"')
+    self.wpa._handle_ctrl_command(
+        'sta_l3', f'SET_NETWORK {n1} psk "PassOne11"'
+    )
+    n2 = self.wpa._handle_ctrl_command('sta_l3', 'ADD_NETWORK').strip()
+    self.wpa._handle_ctrl_command('sta_l3', f'SET_NETWORK {n2} ssid "AP_TWO"')
+    self.wpa._handle_ctrl_command(
+        'sta_l3', f'SET_NETWORK {n2} psk "PassTwo22"'
+    )
+    return (
+        f'{WPA_IFACE_PATH}/Networks/{n1}',
+        f'{WPA_IFACE_PATH}/Networks/{n2}',
+    )
+
+  def test_disconnect_then_select_network_preemption_flushes_l3(self):
+    """Disconnect -> SelectNetwork(ap2) preemption flushes ap1 v4/v6 state."""
+    net1, net2 = self._add_networks()
+    st = self.wpa._get_or_create_station_dict('sta_l3')
+    self.wpa._dispatch_select_network(None, 'sta_l3', st, net1)
+    self.assertEqual(st.state, 'completed')
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+
+    self._clear_logs()
+    # Preempt async disconnect immediately with async SelectNetwork(net2).
+    self.wpa._dispatch_disconnect(
+        None, 'sta_l3', st, force_async=True
+    )
+    self.wpa._dispatch_select_network(
+        None, 'sta_l3', st, net2, force_async=True
+    )
+    self.assertTrue(self.wpa.wait_for_pending_ops('sta_l3', timeout_s=5.0))
+
+    self.assertEqual(st.state, 'completed')
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertEqual(
+        self.mgr._station_last_l3.get('sta_l3'),
+        ('ap2', 'fd11:22:0:2::/64'),
+    )
+    shell_out = self._read_shell_log()
+    self.assertIn('dhcpcd -k -4 wlan0', shell_out)
+    self.assertIn('ip -6 route del fd11:22::/64 dev wlan0', shell_out)
+    self.assertIn('ip -6 addr flush dev wlan0 scope global', shell_out)
+    self.assertIn('ip -6 route replace fd11:22:0:2::/64 dev wlan0', shell_out)
+
+  def test_standalone_disconnect_flushes_ipv6_prefix_route(self):
+    """Standalone DISCONNECT passes ap1 IPv6 prefix to L3 flush."""
+    net1, _ = self._add_networks()
+    st = self.wpa._get_or_create_station_dict('sta_l3')
+    self.wpa._dispatch_select_network(None, 'sta_l3', st, net1)
+    self.assertEqual(st.state, 'completed')
+
+    self._clear_logs()
+    self.assertEqual(
+        self.wpa._handle_ctrl_command('sta_l3', 'DISCONNECT'), 'OK\n'
+    )
+    self.assertTrue(self.wpa.wait_for_pending_ops('sta_l3', timeout_s=5.0))
+
+    self.assertEqual(st.state, 'disconnected')
+    self.assertEqual(st.current_bss, '/')
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertNotIn('sta_l3', self.mgr._station_last_l3)
+    shell_out = self._read_shell_log()
+    self.assertIn('dhcpcd -k -4 wlan0', shell_out)
+    self.assertIn('ip -6 route del fd11:22::/64 dev wlan0', shell_out)
+
+  def test_same_ap_reconnect_flushes_only_after_disconnect(self):
+    """Direct same-AP skips flush; post-Disconnect same-AP flushes."""
+    net1, _ = self._add_networks()
+    st = self.wpa._get_or_create_station_dict('sta_l3')
+    self.wpa._dispatch_select_network(None, 'sta_l3', st, net1)
+
+    # 1. Direct same-AP SelectNetwork without prior Disconnect: zero flush.
+    self._clear_logs()
+    self.wpa._dispatch_select_network(None, 'sta_l3', st, net1)
+    self.assertEqual(st.state, 'completed')
+    self.assertNotIn('dhcpcd -k -4 wlan0', self._read_shell_log())
+
+    # 2. Disconnect -> same-AP SelectNetwork preemption: must flush stale L3.
+    self._clear_logs()
+    self.wpa._dispatch_disconnect(None, 'sta_l3', st, force_async=True)
+    self.wpa._dispatch_select_network(
+        None, 'sta_l3', st, net1, force_async=True
+    )
+    self.assertTrue(self.wpa.wait_for_pending_ops('sta_l3', timeout_s=5.0))
+    self.assertEqual(st.state, 'completed')
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    shell_out = self._read_shell_log()
+    self.assertIn('dhcpcd -k -4 wlan0', shell_out)
+    self.assertIn('ip -6 route del fd11:22::/64 dev wlan0', shell_out)
+
+  def test_disconnect_then_remove_network_and_remove_all_flushes_l3(self):
+    """RemoveNetwork / RemoveAllNetworks while disconnected flushes L3."""
+    net1, _ = self._add_networks()
+    n1 = net1.rsplit('/', 1)[-1]
+    st = self.wpa._get_or_create_station_dict('sta_l3')
+    self.wpa._dispatch_select_network(None, 'sta_l3', st, net1)
+
+    # Disconnect sets state='disconnected' and pending_l3_flush=True, then
+    # REMOVE_NETWORK bumps op_seq and still schedules cleanup.
+    self._clear_logs()
+    self.mgr.begin_station_disconnect('sta_l3')
+    with self.wpa._lock:
+      st.state = 'disconnected'
+      st.current_bss = '/'
+    self.assertTrue(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertEqual(
+        self.wpa._handle_ctrl_command('sta_l3', f'REMOVE_NETWORK {n1}'), 'OK\n'
+    )
+    self.assertTrue(self.wpa.wait_for_pending_ops('sta_l3', timeout_s=5.0))
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertIn(
+        'ip -6 route del fd11:22::/64 dev wlan0', self._read_shell_log()
+    )
+
+    # Repeat for D-Bus RemoveAllNetworks when state=='disconnected'.
+    net1_b, _ = self._add_networks()
+    self.wpa._dispatch_select_network(None, 'sta_l3', st, net1_b)
+    self._clear_logs()
+    self.mgr.begin_station_disconnect('sta_l3')
+    with self.wpa._lock:
+      st.state = 'disconnected'
+      st.current_bss = '/'
+    inv = SimpleNamespace(return_value=lambda v: None)
+    emitted = []
+    def _record_signal(*a):
+      if len(a) > 4:
+        unpacked = a[4].unpack()
+        if unpacked:
+          emitted.append(unpacked[1] if len(unpacked) > 1 else unpacked[0])
+    fake_conn = _make_recording_conn(_record_signal)
+    with self.wpa._lock:
+      self.wpa._conn_station[id(fake_conn)] = 'sta_l3'
+    self.wpa._handle_method_call(
+        fake_conn,
+        ':1.2',
+        WPA_IFACE_PATH,
+        'fi.w1.wpa_supplicant1.Interface',
+        'RemoveAllNetworks',
+        GLib.Variant('()', ()),
+        inv,
+    )
+    self.assertTrue(self.wpa.wait_for_pending_ops('sta_l3', timeout_s=5.0))
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertIn(
+        'ip -6 route del fd11:22::/64 dev wlan0', self._read_shell_log()
+    )
+
+  def test_pre_handshake_and_handshake_abort_flush_when_pending_l3(self):
+    """Pre-handshake and handshake aborts flush when pending L3 is set."""
+    res = self.mgr.connect_station_to_ap('sta_l3', 'AP_ONE', 'PassOne11')
+    self.assertTrue(res['ok'])
+    self._clear_logs()
+    self.mgr.begin_station_disconnect('sta_l3')
+    self.assertTrue(self.mgr.has_pending_l3_flush('sta_l3'))
+
+    # 1. Pre-handshake connect_rejected (unknown SSID) still flushes ap1 L3.
+    bad_ssid = self.mgr.connect_station_to_ap(
+        'sta_l3', 'NO_SUCH_SSID', 'Pass1234'
+    )
+    self.assertFalse(bad_ssid['ok'])
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertIn(
+        'ip -6 route del fd11:22::/64 dev wlan0', self._read_shell_log()
+    )
+
+    # 2. Handshake abort (wrong PSK) after Disconnect still flushes ap1 L3.
+    res2 = self.mgr.connect_station_to_ap('sta_l3', 'AP_ONE', 'PassOne11')
+    self.assertTrue(res2['ok'])
+    self._clear_logs()
+    self.mgr.begin_station_disconnect('sta_l3')
+    bad_psk = self.mgr.connect_station_to_ap('sta_l3', 'AP_TWO', 'WrongPass')
+    self.assertFalse(bad_psk['ok'])
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertIn(
+        'ip -6 route del fd11:22::/64 dev wlan0', self._read_shell_log()
+    )
+
+  def test_select_network_resets_current_bss_and_cleanup_on_unregister(self):
+    """SelectNetwork resets CurrentBSS to '/'; unregister cleans L3 state."""
+    net1, net2 = self._add_networks()
+    st = self.wpa._get_or_create_station_dict('sta_l3')
+    self.wpa._dispatch_select_network(None, 'sta_l3', st, net1)
+    self.assertNotEqual(st.current_bss, '/')
+
+    emitted = []
+    def _record_signal(*a):
+      if len(a) > 4:
+        unpacked = a[4].unpack()
+        if unpacked:
+          emitted.append(unpacked[1] if len(unpacked) > 1 else unpacked[0])
+    fake_conn = _make_recording_conn(_record_signal)
+    self.wpa._dispatch_select_network(
+        fake_conn, 'sta_l3', st, net2, force_async=True
+    )
+    self.assertEqual(emitted[0].get('State'), 'associating')
+    self.assertEqual(emitted[0].get('CurrentBSS'), '/')
+    self.assertTrue(self.wpa.wait_for_pending_ops('sta_l3', timeout_s=5.0))
+
+    self.mgr.begin_station_disconnect('sta_l3')
+    self.assertTrue(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.mgr.unregister_station('sta_l3')
+    self.assertFalse(self.mgr.has_pending_l3_flush('sta_l3'))
+    self.assertNotIn('sta_l3', self.mgr._station_last_l3)
+
+
 if __name__ == '__main__':
   unittest.main()

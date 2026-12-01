@@ -830,7 +830,7 @@ class WpaSupplicantDbusService:
           changed['State'] = GLib.Variant('s', 'disconnected')
           changed['CurrentBSS'] = GLib.Variant('o', '/')
           need_disconnect = True
-    if need_disconnect:
+    if need_disconnect or (dseq and self._has_pending_l3_flush(station_id)):
       self._schedule_disconnect_cleanup(station_id, dseq)
     if conn is not None:
       self._emit_iface_props_changed(conn, changed)
@@ -982,12 +982,14 @@ class WpaSupplicantDbusService:
       st.current_network = net_path
       st.connecting_net_path = net_path
       st.state = 'associating'
+      st.current_bss = '/'
     if conn is not None and GLib is not None:
       self._emit_iface_props_changed(
           conn,
           {
               'State': GLib.Variant('s', 'associating'),
               'CurrentNetwork': GLib.Variant('o', net_path),
+              'CurrentBSS': GLib.Variant('o', '/'),
           },
       )
     is_real_gio = (
@@ -1030,7 +1032,7 @@ class WpaSupplicantDbusService:
       st.connecting_net_path = ''
       st.state = 'disconnected'
       st.current_bss = '/'
-    self.docker_manager.server.disconnect_station(station_id)
+    self._begin_station_disconnect(station_id)
     if conn is not None and GLib is not None:
       self._emit_iface_props_changed(
           conn,
@@ -1075,8 +1077,23 @@ class WpaSupplicantDbusService:
         '',
     )
 
+  def _begin_station_disconnect(self, station_id: str) -> None:
+    if callable(
+        getattr(type(self.docker_manager), 'begin_station_disconnect', None)
+    ):
+      self.docker_manager.begin_station_disconnect(station_id)
+    else:
+      self.docker_manager.server.disconnect_station(station_id)
+
+  def _has_pending_l3_flush(self, station_id: str) -> bool:
+    if callable(
+        getattr(type(self.docker_manager), 'has_pending_l3_flush', None)
+    ):
+      return bool(self.docker_manager.has_pending_l3_flush(station_id))
+    return False
+
   def _schedule_disconnect_cleanup(self, station_id: str, dseq: int) -> None:
-    self.docker_manager.server.disconnect_station(station_id)
+    self._begin_station_disconnect(station_id)
     self._enqueue_station_op(
         station_id,
         lambda: (
@@ -1143,7 +1160,7 @@ class WpaSupplicantDbusService:
             changed['State'] = GLib.Variant('s', 'disconnected')
             changed['CurrentBSS'] = GLib.Variant('o', '/')
             need_disc = True
-        if need_disc:
+        if need_disc or self._has_pending_l3_flush(station_id):
           self._schedule_disconnect_cleanup(station_id, dseq)
         self._emit_iface_props_changed(conn, changed)
         invocation.return_value(GLib.Variant('()', ()))
@@ -1450,7 +1467,7 @@ class WpaSupplicantDbusService:
             changed['State'] = GLib.Variant('s', 'disconnected')
             changed['CurrentBSS'] = GLib.Variant('o', '/')
           need_disc = True
-    if need_disc:
+    if need_disc or (dseq and self._has_pending_l3_flush(station_id)):
       self._schedule_disconnect_cleanup(station_id, dseq)
     if conn is not None and changed:
       self._emit_iface_props_changed(conn, changed)

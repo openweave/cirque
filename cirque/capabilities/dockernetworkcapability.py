@@ -14,11 +14,13 @@
 
 import io
 import os
-import re
 import tarfile
 
 from cirque.capabilities.basecapability import BaseCapability
-from cirque.capabilities.pcapcapability import PcapCapability
+from cirque.capabilities.pcapcapability import (
+    PcapCapability,
+    sanitize_pcap_component,
+)
 from cirque.common.cirquelog import CirqueLog
 
 
@@ -85,10 +87,11 @@ class DockerNetworkCapability(BaseCapability):
             continue
           os.makedirs(pcap_dir, exist_ok=True)
           node_type = getattr(docker_node, 'type', None) or 'node'
-          safe_type = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(node_type))
-          node_id = (getattr(docker_node, 'id', None) or '00000000')[:8]
+          safe_type = sanitize_pcap_component(node_type, default='node')
+          raw_id = (getattr(docker_node, 'id', None) or '00000000')[:8]
+          safe_id = sanitize_pcap_component(raw_id, default='00000000')
           out_path = os.path.join(
-              pcap_dir, f'eth_{safe_type}_{node_id}.pcap'
+              pcap_dir, f'eth_{safe_type}_{safe_id}.pcap'
           )
           with open(out_path, 'wb') as out_f:
             out_f.write(data)
