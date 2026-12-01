@@ -93,8 +93,12 @@ class CirqueHome:
         if hasattr(home_config, 'values')
         else list(home_config)
     )
-    ap_devices = [d for d in devices if d.get('type') == 'wifi_ap']
-    other_devices = [d for d in devices if d.get('type') != 'wifi_ap']
+    ap_devices = [
+        d for d in devices if d.get('type') in ('wifi_ap', 'APWifi')
+    ]
+    other_devices = [
+        d for d in devices if d.get('type') not in ('wifi_ap', 'APWifi')
+    ]
     for device_config in ap_devices + other_devices:
       self.add_device(device_config)
     return self.home_id
@@ -147,6 +151,22 @@ class CirqueHome:
         capabilities.append(capability)
     labels = device_config.get('labels')
     if device_type in ('wifi_ap', 'APWifi'):
+      ap_opt_keys = (
+          'ap_id',
+          'bssid',
+          'channel',
+          'frequency',
+          'signal',
+          'ipv4_subnet',
+          'ipv4_addr',
+          'ipv4_gateway',
+          'ipv6_prefix',
+          'ipv6_addr',
+          'ipv6_gateway',
+      )
+      ap_kwargs = {
+          k: device_config[k] for k in ap_opt_keys if k in device_config
+      }
       device_node = WiFiAPNode(
           self.docker_client,
           ssid=device_config.get('ssid'),
@@ -155,6 +175,7 @@ class CirqueHome:
           capabilities=capabilities,
           use_virtual_wifi_tcp=device_config.get('use_virtual_wifi_tcp', True),
           labels=labels,
+          **ap_kwargs,
       )
     elif str(device_type).lower() in (
         'android_emulator',
@@ -344,11 +365,16 @@ class CirqueHome:
     return WeaveCapability(weave_provision_path, target_path)
 
   def _make_wifi_capability(self, capability, device_config):
+    is_ap = device_config.get('type') in ('wifi_ap', 'APWifi')
     cap = WiFiCapability(
         use_virtual_wifi_tcp=device_config.get('use_virtual_wifi_tcp', True),
         auto_connect=device_config.get('wifi_auto_connect', False),
+        is_ap=is_ap,
         ssid=device_config.get('wifi_ssid') or device_config.get('ssid'),
         psk=device_config.get('wifi_psk') or device_config.get('psk'),
+        ap_id=device_config.get('ap_id'),
+        ipv4_subnet=device_config.get('ipv4_subnet'),
+        ipv6_prefix=device_config.get('ipv6_prefix'),
     )
     resolved_pcap_dir = self._resolve_pcap_dir(device_config)
     wifi_server = getattr(WiFiCapability, '_SHARED_VIRTUAL_SERVER', None)

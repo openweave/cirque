@@ -19,13 +19,14 @@ and gated L2 Ethernet frame switching between Docker containers.
 """
 
 from dataclasses import asdict, dataclass, field
+import ipaddress
 import json
 import logging
 import os
 import socket
 import struct
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from cirque.common.docker_transport import bind_tcp_listener
 from cirque.connectivity.rf_channel_simulator import RfChannelSimulator
@@ -60,6 +61,106 @@ logger = logging.getLogger('VirtualWiFiServer')
 # L2 learning table; otherwise unicast frames to the gateway MAC are delivered
 # to them instead of the AP container.
 _NON_LEARNING_STATION_IDS = frozenset({'dhcp_server', 'ra_server'})
+
+
+def eui64_iid_int(mac_str: str) -> int:
+  """Computes the RFC 4291 modified EUI-64 interface ID as a 64-bit int."""
+  mac_bytes = bytes.fromhex(mac_str.replace(':', '').replace('-', ''))
+  if len(mac_bytes) != 6:
+    raise ValueError(f'Invalid MAC address: {mac_str}')
+  iid = bytearray([
+      mac_bytes[0] ^ 0x02,
+      mac_bytes[1],
+      mac_bytes[2],
+      0xFF,
+      0xFE,
+      mac_bytes[3],
+      mac_bytes[4],
+      mac_bytes[5],
+  ])
+  return int.from_bytes(iid, 'big')
+
+
+def eui64_ipv6_address(prefix_or_net: str, mac_str: str) -> str:
+  """Derives a canonical IPv6 address from a /64 prefix and MAC via EUI-64."""
+  raw = prefix_or_net if '/' in prefix_or_net else f'{prefix_or_net}/64'
+  net6 = ipaddress.IPv6Network(raw, strict=False)
+  return str(
+      ipaddress.IPv6Address(int(net6.network_address) | eui64_iid_int(mac_str))
+  )
+
+
+def eui64_link_local(mac_str: str) -> str:
+  """Derives the fe80::/64 EUI-64 link-local IPv6 address for a MAC."""
+  return eui64_ipv6_address('fe80::/64', mac_str)
+
+
+def _auto_v4_subnet_for_slot(slot: int) -> ipaddress.IPv4Network:
+  """Returns deterministic non-overlapping /24 IPv4 subnet for slot >= 1."""
+  if slot <= 254:
+    return ipaddress.IPv4Network(f'10.0.{slot}.0/24')
+  offset = slot - 255
+  second = 1 + offset // 254
+  third = 1 + offset % 254
+  return ipaddress.IPv4Network(f'10.{second}.{third}.0/24')
+
+
+def _auto_v6_prefix_for_slot(slot: int) -> ipaddress.IPv6Network:
+  """Returns deterministic non-overlapping /64 ULA prefix for slot >= 1."""
+  if slot == 1:
+    return ipaddress.IPv6Network('fd11:22::/64')
+  return ipaddress.IPv6Network(f'fd11:22:0:{slot:x}::/64')
+
+
+def resolve_ap_network_config(
+    *,
+    ipv4_subnet: Optional[str] = None,
+    ipv4_addr: Optional[str] = None,
+    ipv4_gateway: Optional[str] = None,
+    ipv6_prefix: Optional[str] = None,
+    ipv6_addr: Optional[str] = None,
+    ipv6_gateway: Optional[str] = None,
+    used_v4_subnets: Optional[Set[str]] = None,
+    used_v6_prefixes: Optional[Set[str]] = None,
+) -> Tuple[str, str, str, str]:
+  """Resolves and validates per-AP IPv4/IPv6 subnet, prefix, and gateways."""
+  used_v4 = used_v4_subnets or set()
+  used_v6 = used_v6_prefixes or set()
+  v4_slot = 1
+
+  gw4_hint = ipv4_gateway or ipv4_addr
+  if ipv4_subnet:
+    net4 = ipaddress.IPv4Network(ipv4_subnet, strict=False)
+    gw4 = gw4_hint or str(net4.network_address + 1)
+    if ipaddress.IPv4Address(gw4) not in net4:
+      raise ValueError(f'IPv4 gateway {gw4} is outside subnet {net4}')
+  elif gw4_hint:
+    gw4 = str(ipaddress.IPv4Address(gw4_hint))
+    net4 = ipaddress.IPv4Network(f'{gw4}/24', strict=False)
+  else:
+    while str(_auto_v4_subnet_for_slot(v4_slot)) in used_v4:
+      v4_slot += 1
+    net4 = _auto_v4_subnet_for_slot(v4_slot)
+    gw4 = str(net4.network_address + 1)
+
+  gw6_hint = ipv6_gateway or ipv6_addr
+  if ipv6_prefix:
+    raw6 = ipv6_prefix if '/' in ipv6_prefix else f'{ipv6_prefix}/64'
+    net6 = ipaddress.IPv6Network(raw6, strict=False)
+    gw6 = gw6_hint or str(net6.network_address + 1)
+    if ipaddress.IPv6Address(gw6) not in net6:
+      raise ValueError(f'IPv6 gateway {gw6} is outside prefix {net6}')
+  elif gw6_hint:
+    gw6 = str(ipaddress.IPv6Address(gw6_hint))
+    net6 = ipaddress.IPv6Network(f'{gw6}/64', strict=False)
+  else:
+    v6_slot = v4_slot
+    while str(_auto_v6_prefix_for_slot(v6_slot)) in used_v6:
+      v6_slot += 1
+    net6 = _auto_v6_prefix_for_slot(v6_slot)
+    gw6 = str(net6.network_address + 1)
+
+  return str(net4), gw4, str(net6), gw6
 
 
 def _ones_complement_checksum(payload_bytes: bytes) -> int:
@@ -207,9 +308,23 @@ class VirtualWiFiApState:
   security: str = 'WPA2-PSK'
   ipv4_addr: str = '10.0.1.1'
   ipv6_addr: str = 'fd11:22::1'
+  ipv4_subnet: str = '10.0.1.0/24'
+  ipv4_gateway: str = '10.0.1.1'
+  ipv6_prefix: str = 'fd11:22::/64'
+  ipv6_gateway: str = 'fd11:22::1'
+
+  def __post_init__(self) -> None:
+    if self.ipv4_addr != '10.0.1.1' and self.ipv4_gateway == '10.0.1.1':
+      self.ipv4_gateway = self.ipv4_addr
+    elif self.ipv4_gateway != '10.0.1.1' and self.ipv4_addr == '10.0.1.1':
+      self.ipv4_addr = self.ipv4_gateway
+    if self.ipv6_addr != 'fd11:22::1' and self.ipv6_gateway == 'fd11:22::1':
+      self.ipv6_gateway = self.ipv6_addr
+    elif self.ipv6_gateway != 'fd11:22::1' and self.ipv6_addr == 'fd11:22::1':
+      self.ipv6_addr = self.ipv6_gateway
 
   def to_public_dict(self) -> Dict[str, object]:
-    """Returns a public representation of the AP state, strictly excluding private PSK."""
+    """Returns a public dict of AP state, strictly excluding private PSK."""
     return {
         'ap_id': self.ap_id,
         'ssid': self.ssid,
@@ -221,6 +336,10 @@ class VirtualWiFiApState:
         'key_mgmt': 'WPA-PSK',
         'ipv4_addr': self.ipv4_addr,
         'ipv6_addr': self.ipv6_addr,
+        'ipv4_subnet': self.ipv4_subnet,
+        'ipv4_gateway': self.ipv4_gateway,
+        'ipv6_prefix': self.ipv6_prefix,
+        'ipv6_gateway': self.ipv6_gateway,
     }
 
 
@@ -247,8 +366,10 @@ class VirtualWiFiStationState:
   sinr_db: float = 53.0
   # True once the RF simulator has sampled this station's own uplink.
   rf_sampled: bool = False
+  rf_sampled_ap_id: str = ''
   configured_networks: List[Dict[str, str]] = field(default_factory=list)
   is_ap_bridge: bool = False
+  is_non_learning: bool = False
   disconnect_reason: str = ''
 
   @property
@@ -294,7 +415,9 @@ class VirtualWiFiServer:
     self._aps: Dict[str, VirtualWiFiApState] = {}
     self._stations: Dict[str, VirtualWiFiStationState] = {}
     self._mac_to_station: Dict[bytes, str] = {}
+    self._bss_mac_to_station: Dict[Tuple[str, bytes], str] = {}
     self._data_clients: Dict[str, socket.socket] = {}
+    self._data_client_gen: Dict[str, int] = {}
     self._socket_send_locks: Dict[socket.socket, threading.Lock] = {}
     self._socket_locks = self._socket_send_locks
     self._station_sockets: Dict[str, List[socket.socket]] = {}
@@ -321,6 +444,7 @@ class VirtualWiFiServer:
     self._ap_registered_callbacks: List[
         Callable[[VirtualWiFiApState], None]
     ] = []
+    self._ap_unregistered_callbacks: List[Callable[[str], None]] = []
     if self.pcap_dir:
       self.enable_pcap(self.pcap_dir)
 
@@ -426,8 +550,10 @@ class VirtualWiFiServer:
       self._running = False
       to_close = list(self._data_clients.values())
       self._data_clients.clear()
+      self._data_client_gen.clear()
       self._socket_send_locks.clear()
       self._mac_to_station.clear()
+      self._bss_mac_to_station.clear()
       for sock in (self._control_sock, self._mgmt_sock, self._data_sock):
         if sock is not None:
           to_close.append(sock)
@@ -464,6 +590,74 @@ class VirtualWiFiServer:
       if callback in self._ap_registered_callbacks:
         self._ap_registered_callbacks.remove(callback)
 
+  def add_ap_unregistered_callback(
+      self, callback: Callable[[str], None]
+  ) -> None:
+    """Adds a callback to be notified when an AP is unregistered."""
+    with self._lock:
+      self._ap_unregistered_callbacks.append(callback)
+
+  def remove_ap_unregistered_callback(
+      self, callback: Callable[[str], None]
+  ) -> None:
+    """Removes a registered AP unregistration callback."""
+    with self._lock:
+      if callback in self._ap_unregistered_callbacks:
+        self._ap_unregistered_callbacks.remove(callback)
+
+  def get_data_client_gen(self, station_id: str) -> int:
+    """Returns monotonic data-client socket generation for station_id."""
+    with self._lock:
+      return self._data_client_gen.get(station_id, 0)
+
+  @staticmethod
+  def _is_non_learning_station(
+      station_id: str, st: Optional[VirtualWiFiStationState]
+  ) -> bool:
+    return (
+        station_id in _NON_LEARNING_STATION_IDS
+        or station_id.startswith(('dhcp_server:', 'ra_server:'))
+        or (st is not None and st.is_non_learning)
+    )
+
+  def _clear_station_mac_learning(
+      self, station_id: str, ap_id: Optional[str] = None
+  ) -> None:
+    stale_bss = [
+        key
+        for key, sid in self._bss_mac_to_station.items()
+        if sid == station_id and (ap_id is None or key[0] == ap_id)
+    ]
+    for key in stale_bss:
+      self._bss_mac_to_station.pop(key, None)
+    stale_macs = [
+        mac for mac, sid in self._mac_to_station.items() if sid == station_id
+    ]
+    for mac in stale_macs:
+      self._mac_to_station.pop(mac, None)
+
+  def _stations_in_same_bss(
+      self,
+      src_st: Optional[VirtualWiFiStationState],
+      dst_st: Optional[VirtualWiFiStationState],
+  ) -> bool:
+    if src_st is None or dst_st is None:
+      return False
+    src_ap = src_st.associated_ap_id
+    dst_ap = dst_st.associated_ap_id
+    if src_ap and dst_ap:
+      return src_ap == dst_ap
+    # Backward-compatible fallback for single-AP or AP-less unit tests where
+    # bridges or manually completed test stations have associated_ap_id == ''.
+    if len(self._aps) <= 1:
+      if not src_ap and not dst_ap:
+        return True
+      if (not src_ap and src_st.is_ap_bridge) or (
+          not dst_ap and dst_st.is_ap_bridge
+      ):
+        return True
+    return False
+
   def register_ap(
       self,
       ssid: str,
@@ -474,6 +668,12 @@ class VirtualWiFiServer:
       channel: int = 6,
       signal: int = -40,
       bssid: Optional[str] = None,
+      ipv4_subnet: Optional[str] = None,
+      ipv4_addr: Optional[str] = None,
+      ipv4_gateway: Optional[str] = None,
+      ipv6_prefix: Optional[str] = None,
+      ipv6_addr: Optional[str] = None,
+      ipv6_gateway: Optional[str] = None,
   ) -> VirtualWiFiApState:
     """Registers or updates a Virtual 802.11 Access Point on the medium."""
     frequency = int(frequency)
@@ -481,18 +681,84 @@ class VirtualWiFiServer:
     signal = int(signal)
     with self._lock:
       ap_state = None
-      for existing in self._aps.values():
-        if existing.ssid == ssid:
-          existing.psk = psk
-          existing.frequency = frequency
-          existing.channel = channel
-          existing.signal = signal
-          ap_state = existing
-          break
-      if ap_state is None:
-        idx = len(self._aps) + 1
-        resolved_id = ap_id or f'ap{idx - 1}'
-        resolved_bssid = str(bssid) if bssid else f'02:00:00:00:01:{idx:02x}'
+      if ap_id is not None:
+        ap_state = self._aps.get(ap_id)
+      else:
+        for existing in self._aps.values():
+          if existing.ssid == ssid:
+            ap_state = existing
+            break
+
+      has_net_override = any(
+          v is not None
+          for v in (
+              ipv4_subnet,
+              ipv4_addr,
+              ipv4_gateway,
+              ipv6_prefix,
+              ipv6_addr,
+              ipv6_gateway,
+          )
+      )
+      if ap_state is not None:
+        ap_state.ssid = ssid
+        ap_state.psk = psk
+        ap_state.frequency = frequency
+        ap_state.channel = channel
+        ap_state.signal = signal
+        if bssid is not None:
+          ap_state.bssid = str(bssid)
+        if has_net_override:
+          used_v4 = {
+              a.ipv4_subnet for a in self._aps.values() if a is not ap_state
+          }
+          used_v6 = {
+              a.ipv6_prefix for a in self._aps.values() if a is not ap_state
+          }
+          v4_sub, v4_gw, v6_pfx, v6_gw = resolve_ap_network_config(
+              ipv4_subnet=ipv4_subnet or ap_state.ipv4_subnet,
+              ipv4_addr=ipv4_addr,
+              ipv4_gateway=ipv4_gateway,
+              ipv6_prefix=ipv6_prefix or ap_state.ipv6_prefix,
+              ipv6_addr=ipv6_addr,
+              ipv6_gateway=ipv6_gateway,
+              used_v4_subnets=used_v4,
+              used_v6_prefixes=used_v6,
+          )
+          ap_state.ipv4_subnet = v4_sub
+          ap_state.ipv4_gateway = v4_gw
+          ap_state.ipv4_addr = v4_gw
+          ap_state.ipv6_prefix = v6_pfx
+          ap_state.ipv6_gateway = v6_gw
+          ap_state.ipv6_addr = v6_gw
+      else:
+        if ap_id is not None:
+          resolved_id = str(ap_id)
+        else:
+          slot_id = 0
+          while f'ap{slot_id}' in self._aps:
+            slot_id += 1
+          resolved_id = f'ap{slot_id}'
+        used_bssids = {a.bssid.lower() for a in self._aps.values()}
+        if bssid is not None:
+          resolved_bssid = str(bssid)
+        else:
+          b_slot = 1
+          while f'02:00:00:00:01:{b_slot:02x}' in used_bssids:
+            b_slot += 1
+          resolved_bssid = f'02:00:00:00:01:{b_slot:02x}'
+        used_v4 = {a.ipv4_subnet for a in self._aps.values()}
+        used_v6 = {a.ipv6_prefix for a in self._aps.values()}
+        v4_sub, v4_gw, v6_pfx, v6_gw = resolve_ap_network_config(
+            ipv4_subnet=ipv4_subnet,
+            ipv4_addr=ipv4_addr,
+            ipv4_gateway=ipv4_gateway,
+            ipv6_prefix=ipv6_prefix,
+            ipv6_addr=ipv6_addr,
+            ipv6_gateway=ipv6_gateway,
+            used_v4_subnets=used_v4,
+            used_v6_prefixes=used_v6,
+        )
         ap_state = VirtualWiFiApState(
             ap_id=resolved_id,
             ssid=ssid,
@@ -501,6 +767,12 @@ class VirtualWiFiServer:
             frequency=frequency,
             channel=channel,
             signal=signal,
+            ipv4_addr=v4_gw,
+            ipv6_addr=v6_gw,
+            ipv4_subnet=v4_sub,
+            ipv4_gateway=v4_gw,
+            ipv6_prefix=v6_pfx,
+            ipv6_gateway=v6_gw,
         )
         self._aps[resolved_id] = ap_state
         logger.info('Registered Virtual Wi-Fi AP %s (%s)', resolved_id, ssid)
@@ -515,6 +787,17 @@ class VirtualWiFiServer:
   def unregister_ap(self, ap_id: str) -> None:
     with self._lock:
       self._aps.pop(ap_id, None)
+      stale_keys = [
+          key for key in self._bss_mac_to_station if key[0] == ap_id
+      ]
+      for key in stale_keys:
+        self._bss_mac_to_station.pop(key, None)
+      callbacks = list(self._ap_unregistered_callbacks)
+    for cb in callbacks:
+      try:
+        cb(ap_id)
+      except Exception as e:
+        logger.warning('AP unregistered callback failed: %s', e)
 
   def list_aps(self) -> List[VirtualWiFiApState]:
     with self._lock:
@@ -529,18 +812,38 @@ class VirtualWiFiServer:
       ipv4_addr: str = '',
       ipv6_addr: str = '',
       is_ap_bridge: bool = False,
+      ap_id: Optional[str] = None,
+      is_non_learning: bool = False,
   ) -> VirtualWiFiStationState:
     """Registers a Virtual Wi-Fi Station (wlan0) on the medium."""
     ipv4_addr = str(ipv4_addr)
     ipv6_addr = str(ipv6_addr)
     is_ap_bridge = bool(is_ap_bridge)
+    resolved_non_learning = bool(
+        is_non_learning
+        or station_id in _NON_LEARNING_STATION_IDS
+        or station_id.startswith(('dhcp_server:', 'ra_server:'))
+    )
     with self._lock:
       existing = self._stations.get(station_id)
+      target_ap = self._aps.get(str(ap_id)) if ap_id else None
       if existing is not None:
         if mac_addr:
+          self._clear_station_mac_learning(station_id)
           existing.mac_addr = mac_addr
+        if resolved_non_learning:
+          existing.is_non_learning = True
         mac_bytes = bytes.fromhex(existing.mac_addr.replace(':', ''))
-        self._mac_to_station[mac_bytes] = station_id
+        if ap_id is not None:
+          existing.associated_ap_id = str(ap_id)
+          if target_ap is not None:
+            existing.associated_ssid = target_ap.ssid
+            existing.associated_bssid = target_ap.bssid
+        if not self._is_non_learning_station(station_id, existing):
+          self._mac_to_station[mac_bytes] = station_id
+          self._bss_mac_to_station[(existing.associated_ap_id, mac_bytes)] = (
+              station_id
+          )
         if ipv4_addr:
           existing.ipv4_addr = ipv4_addr
         if ipv6_addr:
@@ -553,16 +856,23 @@ class VirtualWiFiServer:
       idx = len(self._stations) + 1
       resolved_mac = mac_addr or f'02:00:00:00:02:{idx:02x}'
       mac_bytes = bytes.fromhex(resolved_mac.replace(':', ''))
-      self._mac_to_station[mac_bytes] = station_id
+      resolved_ap_id = str(ap_id) if ap_id else ''
       station = VirtualWiFiStationState(
           station_id=station_id,
           ifname=ifname,
           mac_addr=resolved_mac,
           state='completed' if is_ap_bridge else 'disconnected',
+          associated_ap_id=resolved_ap_id,
+          associated_ssid=target_ap.ssid if target_ap is not None else '',
+          associated_bssid=target_ap.bssid if target_ap is not None else '',
           ipv4_addr=ipv4_addr,
           ipv6_addr=ipv6_addr,
           is_ap_bridge=is_ap_bridge,
+          is_non_learning=resolved_non_learning,
       )
+      if not resolved_non_learning:
+        self._mac_to_station[mac_bytes] = station_id
+        self._bss_mac_to_station[(resolved_ap_id, mac_bytes)] = station_id
       self._stations[station_id] = station
       if self.pcap_dir:
         self._get_or_create_sta_pcap_writer(station_id)
@@ -574,13 +884,10 @@ class VirtualWiFiServer:
       # Drop any in-flight WPA2 handshake so a re-registered station must
       # start a fresh one instead of resuming with a stale ANonce/counter.
       self._auth_states.pop(station_id, None)
+      self._data_client_gen.pop(station_id, None)
       sock = self._data_clients.pop(station_id, None)
       extra_socks = self._station_sockets.pop(station_id, [])
-      stale_macs = [
-          mac for mac, sid in self._mac_to_station.items() if sid == station_id
-      ]
-      for mac in stale_macs:
-        self._mac_to_station.pop(mac, None)
+      self._clear_station_mac_learning(station_id)
       sta_w = self._pcap_sta_writers.pop(station_id, None)
       if sta_w is not None:
         sta_w.close()
@@ -597,17 +904,30 @@ class VirtualWiFiServer:
   def scan_signal_dbm(self, station_id: str, ap: VirtualWiFiApState) -> int:
     """Returns the AP signal level the given station should see in a scan.
 
-    Once the RF simulator has sampled this station's link, and while it is
-    still enabled, the station's own RSSI is used (RF links are reciprocal);
-    otherwise the AP's configured signal.
+    Once the RF simulator has sampled this station's link to the scanned AP,
+    and while it is still enabled, that AP's sampled RSSI is used; otherwise
+    per-AP RF evaluation (when ap_id is registered in RfChannelSimulator) or
+    the AP's configured signal.
     """
     with self._lock:
       st = self._stations.get(station_id)
-      rf_enabled = (
-          self._rf_simulator is not None and self._rf_simulator.config.enabled
-      )
-      if rf_enabled and st is not None and st.rf_sampled:
-        return int(st.rssi_dbm)
+      rf_sim = self._rf_simulator
+      rf_enabled = rf_sim is not None and rf_sim.config.enabled
+      if rf_enabled and st is not None:
+        if st.rf_sampled and (
+            not st.rf_sampled_ap_id or st.rf_sampled_ap_id == ap.ap_id
+        ):
+          return int(st.rssi_dbm)
+        rf_nodes = getattr(rf_sim, '_nodes', {})
+        if ap.ap_id and ap.ap_id in rf_nodes:
+          sample = rf_sim.evaluate_packet(
+              'wifi',
+              station_id,
+              ap.ap_id,
+              channel=ap.channel,
+              record_telemetry=False,
+          )
+          return int(sample.rssi_dbm)
       return int(ap.signal)
 
   def list_stations(self) -> List[VirtualWiFiStationState]:
@@ -700,18 +1020,41 @@ class VirtualWiFiServer:
         pass
     return sent_any
 
+  def _reset_station_association(
+      self, station: VirtualWiFiStationState, reason: Optional[str] = None
+  ) -> None:
+    """Clears association, L3 hints, RF sample, and MAC learning state."""
+    station.state = 'disconnected'
+    if reason is not None:
+      station.disconnect_reason = reason
+    station.associated_ap_id = ''
+    station.associated_ssid = ''
+    station.associated_bssid = ''
+    station.ipv4_addr = ''
+    station.ipv6_addr = ''
+    station.rf_sampled = False
+    station.rf_sampled_ap_id = ''
+    self._clear_station_mac_learning(station.station_id)
+
   def initiate_eapol_handshake(
       self, station_id: str, ap_id: str, send_data_client: bool = True
   ) -> Optional[bytes]:
-    """Initiates WPA2 4-way handshake on AP: creates state and returns EAPOL Msg1."""
+    """Initiates WPA2 4-way handshake on AP: creates state and returns Msg1."""
     with self._lock:
       station = self._stations.get(station_id) or self.register_station(
           station_id
       )
       target_ap = self._aps.get(ap_id)
       if target_ap is None:
-        station.state = 'disconnected'
+        self._reset_station_association(station)
         return None
+
+      if station.associated_ap_id != target_ap.ap_id:
+        station.ipv4_addr = ''
+        station.ipv6_addr = ''
+        station.rf_sampled = False
+        station.rf_sampled_ap_id = ''
+        self._clear_station_mac_learning(station_id)
 
       station.state = 'authenticating'
       station.associated_ap_id = target_ap.ap_id
@@ -814,7 +1157,7 @@ class VirtualWiFiServer:
           logger.warning(
               'Msg2 MIC check failed for %s (wrong PSK/PMK)', station_id
           )
-          station.state = 'disconnected'
+          self._reset_station_association(station)
           self._auth_states.pop(station_id, None)
           return False, None
 
@@ -875,12 +1218,16 @@ class VirtualWiFiServer:
         msg4_zeroed = frame.encode_with_zeroed_mic()
         if not verify_mic(auth_state.ptk.kck, msg4_zeroed, frame.mic):
           logger.warning('Msg4 MIC verification failed for %s', station_id)
-          station.state = 'disconnected'
+          self._reset_station_association(station)
           self._auth_states.pop(station_id, None)
           return False, None
 
         station.state = 'completed'
         auth_state.state = 'COMPLETED'
+        if not self._is_non_learning_station(station_id, station):
+          mac_bytes = bytes.fromhex(station.mac_addr.replace(':', ''))
+          self._bss_mac_to_station[(target_ap.ap_id, mac_bytes)] = station_id
+          self._mac_to_station[mac_bytes] = station_id
         logger.info(
             'Station %s completed genuine WPA2 4-way handshake with AP %s',
             station_id,
@@ -915,16 +1262,9 @@ class VirtualWiFiServer:
       self._auth_states.pop(station_id, None)
       station = self._stations.get(station_id)
       if station is not None:
-        station.state = 'disconnected'
-        station.disconnect_reason = str(reason)
-        station.associated_ap_id = ''
-        station.associated_ssid = ''
-        station.associated_bssid = ''
-      stale_macs = [
-          mac for mac, sid in self._mac_to_station.items() if sid == station_id
-      ]
-      for mac in stale_macs:
-        self._mac_to_station.pop(mac, None)
+        self._reset_station_association(station, reason=str(reason))
+      else:
+        self._clear_station_mac_learning(station_id)
       return {'ok': True}
 
   def reassociate_station(
@@ -941,10 +1281,19 @@ class VirtualWiFiServer:
           else next(iter(self._aps.values()), None)
       )
       mac_bytes = bytes.fromhex(station.mac_addr.replace(':', ''))
-      self._mac_to_station[mac_bytes] = station_id
+      if not self._is_non_learning_station(station_id, station):
+        self._mac_to_station[mac_bytes] = station_id
       if target_ap is None or station.is_ap_bridge:
         station.state = 'completed'
         station.disconnect_reason = ''
+        if target_ap is not None:
+          station.associated_ap_id = target_ap.ap_id
+          station.associated_ssid = target_ap.ssid
+          station.associated_bssid = target_ap.bssid
+        if not self._is_non_learning_station(station_id, station):
+          self._bss_mac_to_station[(station.associated_ap_id, mac_bytes)] = (
+              station_id
+          )
         return station
       resolved_ap_id = target_ap.ap_id
       ssid = target_ap.ssid
@@ -977,7 +1326,12 @@ class VirtualWiFiServer:
     with self._lock:
       station.state = 'completed'
       station.disconnect_reason = ''
-      self._mac_to_station[mac_bytes] = station_id
+      station.associated_ap_id = resolved_ap_id
+      station.associated_ssid = ssid
+      station.associated_bssid = bssid
+      if not self._is_non_learning_station(station_id, station):
+        self._mac_to_station[mac_bytes] = station_id
+        self._bss_mac_to_station[(resolved_ap_id, mac_bytes)] = station_id
       return station
 
   def _accept_loop(self, srv: socket.socket, handler) -> None:
@@ -1030,22 +1384,32 @@ class VirtualWiFiServer:
 
     with self._lock:
       src_st = self._stations.get(station_id)
+      src_ap = src_st.associated_ap_id if src_st is not None else ''
       if src_st is not None:
         src_st.tx_packets += 1
         if src_st.state != 'completed':
           return
+        if not src_ap and len(self._aps) > 1:
+          return
 
+      non_learning = self._is_non_learning_station(station_id, src_st)
       if (
           self._rf_simulator is not None
           and self._rf_simulator.config.enabled
-          and station_id not in _NON_LEARNING_STATION_IDS
+          and not non_learning
       ):
-        ap_obj = next(iter(self._aps.values()), None)
+        ap_obj = (
+            self._aps.get(src_ap)
+            if src_ap
+            else next(iter(self._aps.values()), None)
+        )
         ap_ch = ap_obj.channel if ap_obj is not None else 6
+        rf_nodes = getattr(self._rf_simulator, '_nodes', {})
+        rf_dst_id = src_ap if (src_ap and src_ap in rf_nodes) else 'wifi_ap'
         rf_sample = self._rf_simulator.evaluate_packet(
             'wifi',
             station_id,
-            'wifi_ap',
+            rf_dst_id,
             channel=ap_ch,
             frame_len_bytes=len(frame),
             record_telemetry=True,
@@ -1055,6 +1419,7 @@ class VirtualWiFiServer:
           src_st.noise_dbm = rf_sample.noise_floor_dbm
           src_st.sinr_db = rf_sample.sinr_db
           src_st.rf_sampled = True
+          src_st.rf_sampled_ap_id = src_ap
         ethertype = (
             struct.unpack('!H', frame[12:14])[0] if len(frame) >= 14 else 0
         )
@@ -1071,24 +1436,55 @@ class VirtualWiFiServer:
           return
 
       peer_pool = self._data_clients if self._data_clients else self._stations
+
+      def _same_bss_peers() -> List[str]:
+        return [
+            pid
+            for pid in peer_pool
+            if pid != station_id
+            and (
+                src_st is None
+                or self._stations_in_same_bss(src_st, self._stations.get(pid))
+            )
+        ]
+
       candidate_peer_ids: List[str] = []
       if len(frame) >= 14:
         src_mac = frame[6:12]
-        learnable = station_id not in _NON_LEARNING_STATION_IDS
+        learnable = not non_learning
         if (src_mac[0] & 0x01) == 0 and learnable:
+          self._bss_mac_to_station[(src_ap, src_mac)] = station_id
           self._mac_to_station[src_mac] = station_id
 
         dst_mac = frame[0:6]
-        if (dst_mac[0] & 0x01) == 0 and dst_mac in self._mac_to_station:
-          learned_peer = self._mac_to_station[dst_mac]
-          if learned_peer != station_id and learned_peer in peer_pool:
-            candidate_peer_ids = [learned_peer]
+        if (dst_mac[0] & 0x01) == 0:
+          learned_peer = self._bss_mac_to_station.get((src_ap, dst_mac))
+          if (
+              learned_peer is None
+              and not src_ap
+              and len(self._aps) <= 1
+          ):
+            learned_peer = self._mac_to_station.get(dst_mac)
+          if learned_peer is not None:
+            if (
+                learned_peer != station_id
+                and learned_peer in peer_pool
+                and (
+                    src_st is None
+                    or self._stations_in_same_bss(
+                        src_st, self._stations.get(learned_peer)
+                    )
+                )
+            ):
+              candidate_peer_ids = [learned_peer]
+            else:
+              candidate_peer_ids = []
           else:
-            candidate_peer_ids = []
+            candidate_peer_ids = _same_bss_peers()
         else:
-          candidate_peer_ids = [pid for pid in peer_pool if pid != station_id]
+          candidate_peer_ids = _same_bss_peers()
       else:
-        candidate_peer_ids = [pid for pid in peer_pool if pid != station_id]
+        candidate_peer_ids = _same_bss_peers()
 
       delivered_any = False
       for peer_id in candidate_peer_ids:
@@ -1185,6 +1581,9 @@ class VirtualWiFiServer:
       with self._lock:
         self._station_sockets.setdefault(station_id, []).append(client_sock)
         self._data_clients[station_id] = client_sock
+        self._data_client_gen[station_id] = (
+            self._data_client_gen.get(station_id, 0) + 1
+        )
         if station_id not in self._stations:
           self.register_station(station_id)
       while self._running:
@@ -1228,6 +1627,12 @@ class VirtualWiFiServer:
         frequency=int(req.get('frequency', 2437)),
         channel=int(req.get('channel', 6)),
         signal=int(req.get('signal', -40)),
+        ipv4_subnet=req.get('ipv4_subnet'),
+        ipv4_addr=req.get('ipv4_addr'),
+        ipv4_gateway=req.get('ipv4_gateway'),
+        ipv6_prefix=req.get('ipv6_prefix'),
+        ipv6_addr=req.get('ipv6_addr'),
+        ipv6_gateway=req.get('ipv6_gateway'),
     )
     return {'ok': True, 'ap': ap_state.to_public_dict()}
 
@@ -1238,11 +1643,22 @@ class VirtualWiFiServer:
         ipv4_addr=str(req.get('ipv4_addr', '')),
         ipv6_addr=str(req.get('ipv6_addr', '')),
         is_ap_bridge=bool(req.get('is_ap_bridge', False)),
+        ap_id=req.get('ap_id'),
+        is_non_learning=bool(req.get('is_non_learning', False)),
     )
     if req.get('auto_connect') and self.list_aps():
-      ap0 = self.list_aps()[0]
+      aps = self.list_aps()
+      req_ap_id = req.get('ap_id')
+      req_ssid = req.get('ssid')
+      target_ap = None
+      if req_ap_id:
+        target_ap = next((a for a in aps if a.ap_id == req_ap_id), None)
+      if target_ap is None and req_ssid:
+        target_ap = next((a for a in aps if a.ssid == req_ssid), None)
+      if target_ap is None:
+        target_ap = aps[0]
       self.initiate_eapol_handshake(
-          station.station_id, ap0.ap_id, send_data_client=True
+          station.station_id, target_ap.ap_id, send_data_client=True
       )
     return {'ok': True, 'station': asdict(station)}
 
@@ -1250,12 +1666,18 @@ class VirtualWiFiServer:
     station_id = str(req.get('station_id', 'wifi0'))
     ssid = str(req.get('ssid', ''))
     ap_id = str(req.get('ap_id', ''))
-    # Passphrase isolation: psk in connect RPC is strictly ignored and never stored.
-    # Handshake will be conducted over data_port via EAPOL frames (Ethertype 0x888E).
+    bssid = str(req.get('bssid', '')).strip().lower()
+    # Passphrase isolation: psk in connect RPC is strictly ignored.
+    # Handshake conducts over data_port via EAPOL frames (Ethertype 0x888E).
     with self._lock:
       target_ap = None
       if ap_id:
         target_ap = self._aps.get(ap_id)
+      if target_ap is None and bssid:
+        target_ap = next(
+            (ap for ap in self._aps.values() if ap.bssid.lower() == bssid),
+            None,
+        )
       if target_ap is None and ssid:
         target_ap = next(
             (ap for ap in self._aps.values() if ap.ssid == ssid), None

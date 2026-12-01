@@ -1592,6 +1592,86 @@ class VirtualHomeThreadBorderRouterTest(unittest.TestCase):
     self.assertIsNotNone(m)
     self.assertEqual(m.group(1), '0x1234')
 
+  def test_associate_wpa_and_dhcp_polls_transitional_states(self):
+    # 1. Transitional states (associating -> 4way_handshake -> completed) must
+    # converge before dhcpcd runs.
+    state_seq = iter([
+        "(<'associating'>,)",
+        "(<'4way_handshake'>,)",
+        "(<'completed'>,)",
+    ])
+    events = []
+
+    def transitional_handler(nid, cmd):
+      if 'AddNetwork' in cmd:
+        return 'object path "/fi/w1/wpa_supplicant1/Interfaces/0/Networks/1"'
+      if 'Properties.Get' in cmd and 'State' in cmd:
+        events.append('state')
+        return next(state_seq)
+      if 'dhcpcd' in cmd:
+        events.append('dhcpcd')
+        return 'OK'
+      if 'ip -4 addr show dev wlan0' in cmd:
+        return 'inet 10.0.1.12/24 scope global wlan0'
+      return 'OK'
+
+    with mock.patch(
+        'cirque.home.virtual_home_topology.time.sleep'
+    ) as mock_sleep:
+      state = VirtualHomeTopology._associate_wpa_and_dhcp(
+          FakeCirqueHome(handler=transitional_handler),
+          'dev1',
+          'TEST_AP',
+          'TEST_PSK',
+      )
+    self.assertEqual(state, "(<'completed'>,)")
+    self.assertEqual(events, ['state', 'state', 'state', 'dhcpcd'])
+    self.assertEqual(mock_sleep.call_args_list, [mock.call(0.2), mock.call(0.2)])
+
+    # 2. Disconnected state exits polling immediately without sleeping.
+    def disconnected_handler(nid, cmd):
+      if 'Properties.Get' in cmd and 'State' in cmd:
+        return "(<'disconnected'>,)"
+      if 'ip -4 addr show dev wlan0' in cmd:
+        return 'inet 10.0.1.12/24 scope global wlan0'
+      return 'OK'
+
+    with mock.patch(
+        'cirque.home.virtual_home_topology.time.sleep'
+    ) as mock_sleep:
+      state = VirtualHomeTopology._associate_wpa_and_dhcp(
+          FakeCirqueHome(handler=disconnected_handler),
+          'dev2',
+          'TEST_AP',
+          'TEST_PSK',
+      )
+    self.assertEqual(state, "(<'disconnected'>,)")
+    mock_sleep.assert_not_called()
+
+    # 3. Stuck transitional state stops after bounded 50x0.2s poll loop.
+    poll_count = [0]
+
+    def timeout_handler(nid, cmd):
+      if 'Properties.Get' in cmd and 'State' in cmd:
+        poll_count[0] += 1
+        return "(<'associating'>,)"
+      if 'ip -4 addr show dev wlan0' in cmd:
+        return 'inet 10.0.1.12/24 scope global wlan0'
+      return 'OK'
+
+    with mock.patch(
+        'cirque.home.virtual_home_topology.time.sleep'
+    ) as mock_sleep:
+      state = VirtualHomeTopology._associate_wpa_and_dhcp(
+          FakeCirqueHome(handler=timeout_handler),
+          'dev3',
+          'TEST_AP',
+          'TEST_PSK',
+      )
+    self.assertEqual(state, "(<'associating'>,)")
+    self.assertEqual(poll_count[0], 51)
+    self.assertEqual(mock_sleep.call_count, 50)
+
 
 if __name__ == '__main__':
   unittest.main()

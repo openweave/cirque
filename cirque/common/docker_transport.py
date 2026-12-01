@@ -14,6 +14,7 @@
 """Shared Docker container transport, D-Bus, and Unix sockets."""
 
 import contextlib
+import errno
 import logging
 import os
 import selectors
@@ -73,6 +74,34 @@ def prepare_container_dbus_dir(dbus_dir: str) -> str:
       except OSError:
         pass
   return dbus_dir
+
+
+def prepare_container_wpa_dir(wpa_dir: str) -> str:
+  """Creates a container's /run/wpa_supplicant host dir and clears stale files.
+
+  Args:
+    wpa_dir: Host directory bind-mounted as /run/wpa_supplicant.
+
+  Returns:
+    The prepared `wpa_dir` path.
+  """
+  os.makedirs(wpa_dir, exist_ok=True)
+  try:
+    os.chmod(wpa_dir, 0o777)
+  except OSError as exc:
+    logger.debug('chmod(%s) ignored: %s', wpa_dir, exc)
+  try:
+    entries = os.listdir(wpa_dir)
+  except OSError:
+    entries = []
+  for name in entries:
+    stale_path = os.path.join(wpa_dir, name)
+    if os.path.lexists(stale_path):
+      try:
+        os.unlink(stale_path)
+      except OSError as exc:
+        logger.debug('unlink(%s) ignored: %s', stale_path, exc)
+  return wpa_dir
 
 
 def wait_for_socket_file(
@@ -177,6 +206,39 @@ def write_executable_script(
   return script_path
 
 
+def _bind_unix_socket(
+    sock_path: str,
+    sock_type: int,
+    chmod_mode: Optional[int] = 0o666,
+) -> socket.socket:
+  """Creates and binds an AF_UNIX socket of `sock_type`, applying chmod."""
+  if len(sock_path.encode('utf-8')) >= 108:
+    raise OSError(
+        errno.ENAMETOOLONG,
+        f'AF_UNIX socket path exceeds 107 bytes: {sock_path}',
+    )
+  parent_dir = os.path.dirname(sock_path)
+  if parent_dir:
+    os.makedirs(parent_dir, exist_ok=True)
+  if os.path.lexists(sock_path):
+    try:
+      os.unlink(sock_path)
+    except OSError:
+      pass
+  srv = socket.socket(socket.AF_UNIX, sock_type)
+  try:
+    srv.bind(sock_path)
+    if chmod_mode is not None:
+      try:
+        os.chmod(sock_path, chmod_mode)
+      except OSError:
+        pass
+  except BaseException:
+    srv.close()
+    raise
+  return srv
+
+
 def bind_unix_listener(
     sock_path: str,
     backlog: int = 16,
@@ -192,26 +254,30 @@ def bind_unix_listener(
   Returns:
     An active listening socket.AF_UNIX socket instance.
   """
-  parent_dir = os.path.dirname(sock_path)
-  if parent_dir:
-    os.makedirs(parent_dir, exist_ok=True)
-  if os.path.lexists(sock_path):
-    try:
-      os.unlink(sock_path)
-    except OSError:
-      pass
-  srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+  srv = _bind_unix_socket(sock_path, socket.SOCK_STREAM, chmod_mode=chmod_mode)
   try:
-    srv.bind(sock_path)
-    if chmod_mode is not None:
-      try:
-        os.chmod(sock_path, chmod_mode)
-      except OSError:
-        pass
     srv.listen(backlog)
   except BaseException:
     srv.close()
     raise
+  return srv
+
+
+def bind_unix_dgram_listener(
+    sock_path: str,
+    chmod_mode: Optional[int] = 0o666,
+) -> socket.socket:
+  """Creates and binds a non-blocking AF_UNIX SOCK_DGRAM socket.
+
+  Args:
+    sock_path: Filesystem path for the Unix datagram socket.
+    chmod_mode: Optional permission bits to apply after socket bind.
+
+  Returns:
+    A bound non-blocking AF_UNIX SOCK_DGRAM socket instance.
+  """
+  srv = _bind_unix_socket(sock_path, socket.SOCK_DGRAM, chmod_mode=chmod_mode)
+  srv.setblocking(False)
   return srv
 
 

@@ -148,6 +148,7 @@ function run_unit_tests() {
     cirque/virtual_wifi/test_wpa_dbus_daemon_edges.py \
     cirque/virtual_wifi/test_virtual_wifi_pcap.py \
     cirque/virtual_wifi/test_lease.py \
+    cirque/virtual_wifi/test_multi_ap_wifi.py \
     cirque/home/test_home_ap_ordering.py \
     cirque/home/test_virtual_home_topology.py
   python3 -m coverage report \

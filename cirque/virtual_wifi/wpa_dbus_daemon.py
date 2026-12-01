@@ -11,42 +11,42 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""fi.w1.wpa_supplicant1 D-Bus daemon backed by TCP VirtualWiFiServer.
+"""fi.w1.wpa_supplicant1 D-Bus & ctrl_iface service backed by VirtualWiFiServer.
 
-Implements the exact D-Bus object hierarchy, methods, properties, and signals
-consumed by unmodified Matter Linux `ConnectivityManagerImpl` and
-`NetworkCommissioningWiFiDriver` (`src/platform/Linux/`).
+Implements the exact D-Bus object hierarchy, methods, properties, signals, and
+UNIX datagram ctrl_iface protocol consumed by unmodified Matter Linux
+`ConnectivityManagerImpl`, `NetworkCommissioningWiFiDriver`, and test scripts.
 
-# SIMULATION-DISCLOSURE: The WPA2 supplicant state machine runs in the
-# host-side manager rather than inside the container. EAPOL-Key frames (0x888E)
-# are exchanged over the TCP data socket directly between the host-side
-# supplicant and the VirtualWiFiServer AP authenticator, rather than crossing
-# container wlan0. The container wlan0 interface receives standard L2 data frames
-# once authentication completes.
+# SIMULATION-DISCLOSURE: Association state and EAPOL-Key exchanges (0x888E)
+# are handled over VirtualWiFiServer's virtual TCP channels between the
+# bridge authenticator and virtual station instances; container wlan0 receives
+# standard L2 data frames once 4-way handshake completes.
 """
 
-import logging
-import os
-import threading
-import time
+import copy
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+import logging
+import queue
+import threading
+from typing import Callable, Dict, List, Optional, Tuple
 
 from cirque.common.docker_transport import wait_for_socket_file
 from cirque.virtual_wifi.docker_wifi_bridge import DockerVirtualWiFiManager
+from cirque.virtual_wifi.wpa_ctrl_socket import WpaCtrlIfaceServer
+
 try:
-    from gi.repository import Gio
+  from gi.repository import Gio
 except ImportError:
-    Gio = None
+  Gio = None
 try:
-    from gi.repository import GLib
+  from gi.repository import GLib
 except ImportError:
-    GLib = None
+  GLib = None
 
 
 @dataclass
 class _WpaStationState:
-  """Typed station state for fi.w1.wpa_supplicant1 D-Bus object hierarchy."""
+  """Typed station state for fi.w1.wpa_supplicant1 D-Bus & ctrl_iface."""
 
   state: str = 'disconnected'
   scanning: bool = False
@@ -55,12 +55,20 @@ class _WpaStationState:
   current_auth_mode: str = 'WPA2-PSK'
   bss_paths: List[str] = field(default_factory=list)
   bsss: Dict[str, Dict[str, object]] = field(default_factory=dict)
+  bssid_to_bss_path: Dict[str, str] = field(default_factory=dict)
+  next_bss_idx: int = 0
   network_paths: List[str] = field(default_factory=list)
   networks: Dict[str, Dict[str, object]] = field(default_factory=dict)
   next_net_idx: int = 0
   disconnect_reason: int = 0
   auth_status_code: int = 0
   assoc_status_code: int = 0
+  op_seq: int = 0
+  connecting_net_path: str = ''
+  saved_networks: List[Dict[str, object]] = field(default_factory=list)
+
+  def get(self, key: str, default: object = None) -> object:
+    return getattr(self, key, default)
 
   def __getitem__(self, key: str) -> object:
     return getattr(self, key)
@@ -71,6 +79,7 @@ class _WpaStationState:
   def update(self, mapping: Dict[str, object]) -> None:
     for k, v in mapping.items():
       setattr(self, k, v)
+
 
 logger = logging.getLogger('VirtualWiFiWpaDbus')
 
@@ -151,6 +160,17 @@ WPA_INTROSPECT_XML = """<node>
 WPA_ROOT_PATH = '/fi/w1/wpa_supplicant1'
 WPA_IFACE_PATH = '/fi/w1/wpa_supplicant1/Interfaces/0'
 
+_CTRL_STATE_MAP = {
+    'disconnected': 'DISCONNECTED',
+    'scanning': 'SCANNING',
+    'authenticating': 'AUTHENTICATING',
+    'associating': 'ASSOCIATING',
+    'associated': 'ASSOCIATED',
+    '4way_handshake': '4WAY_HANDSHAKE',
+    'group_handshake': 'GROUP_HANDSHAKE',
+    'completed': 'COMPLETED',
+}
+
 
 def _decode_dbus_bytes_or_str(raw_value: object) -> str:
   """Normalizes a D-Bus byte array, list of ints, or quoted string."""
@@ -166,8 +186,33 @@ def _decode_dbus_bytes_or_str(raw_value: object) -> str:
   return text
 
 
+def _unquote_string(raw_value: str) -> str:
+  """Strips surrounding quotes from a wpa_supplicant ctrl_iface value."""
+  val = raw_value.strip()
+  if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+    return val[1:-1]
+  return val
+
+
+def _unquote_or_hex(raw_value: str) -> str:
+  """Decodes a wpa_supplicant ctrl_iface quoted string or hex SSID value."""
+  val = raw_value.strip()
+  if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+    return val[1:-1]
+  if val and len(val) % 2 == 0:
+    try:
+      return bytes.fromhex(val).decode('utf-8')
+    except ValueError as exc:
+      logger.debug('Could not decode hex value %r: %s', val, exc)
+  return val
+
+
+def _net_id_from_path(net_path: str) -> str:
+  return net_path.rsplit('/', 1)[-1]
+
+
 class WpaSupplicantDbusService:
-  """Exposes fi.w1.wpa_supplicant1 on container D-Bus sockets."""
+  """Exposes fi.w1.wpa_supplicant1 D-Bus and UNIX ctrl_iface endpoints."""
 
   def __init__(self, docker_manager: DockerVirtualWiFiManager):
     self.docker_manager = docker_manager
@@ -180,10 +225,22 @@ class WpaSupplicantDbusService:
     self._exported_by_conn: Dict[int, set] = {}
     self._owner_ids: List[int] = []
     self._reg_ids: List[int] = []
+    self._owner_ids_by_conn: Dict[int, List[int]] = {}
+    self._reg_ids_by_conn: Dict[int, List[int]] = {}
     self._station_state: Dict[str, _WpaStationState] = {}
+    self._station_op_locks: Dict[str, threading.Lock] = {}
+    self._station_workers: Dict[
+        str, Tuple[queue.Queue, threading.Thread]
+    ] = {}
+    self._scan_timers: Dict[str, List[int]] = {}
+    self._ctrl_server = WpaCtrlIfaceServer(self._handle_ctrl_command)
+    if hasattr(self.docker_manager, 'add_station_state_callback'):
+      self.docker_manager.add_station_state_callback(
+          self._on_manager_station_state
+      )
 
   def start(self) -> bool:
-    """Starts the background GLib main loop thread."""
+    """Starts the background GLib main loop and ctrl_iface threads."""
     if self._running:
       return True
     self._loop = GLib.MainLoop()
@@ -195,11 +252,30 @@ class WpaSupplicantDbusService:
     return True
 
   def stop(self) -> None:
-    """Stops the background GLib main loop."""
+    """Stops GLib loop, ctrl_iface server, and all station workers cleanly."""
     self._running = False
-    if self._loop is not None:
-      self._loop.quit()
+    if hasattr(self.docker_manager, 'remove_station_state_callback'):
+      self.docker_manager.remove_station_state_callback(
+          self._on_manager_station_state
+      )
+    self._ctrl_server.stop()
+    with self._lock:
+      station_ids = list(
+          set(self._conns.keys())
+          | set(self._station_workers.keys())
+          | set(self._scan_timers.keys())
+      )
+    for sid in station_ids:
+      self.detach_station(sid)
+    with self._lock:
+      loop = self._loop
       self._loop = None
+      thread = self._thread
+      self._thread = None
+    if loop is not None:
+      loop.quit()
+    if thread is not None and thread is not threading.current_thread():
+      thread.join(timeout=2.0)
 
   def _get_or_create_station_dict(self, station_id: str) -> _WpaStationState:
     with self._lock:
@@ -209,8 +285,126 @@ class WpaSupplicantDbusService:
         self._station_state[station_id] = st
       return st
 
+  def _get_station_op_lock(self, station_id: str) -> threading.Lock:
+    with self._lock:
+      lock = self._station_op_locks.get(station_id)
+      if lock is None:
+        lock = threading.Lock()
+        self._station_op_locks[station_id] = lock
+      return lock
+
+  def _ensure_station_worker(self, station_id: str) -> queue.Queue:
+    with self._lock:
+      existing = self._station_workers.get(station_id)
+      if existing is not None:
+        return existing[0]
+      op_q: queue.Queue = queue.Queue()
+      op_lock = self._get_station_op_lock(station_id)
+
+      def _worker_loop() -> None:
+        while True:
+          task = op_q.get()
+          if task is None:
+            return
+          try:
+            with op_lock:
+              task()
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                'Station worker op failed for %s: %s', station_id, exc
+            )
+
+      worker = threading.Thread(
+          target=_worker_loop,
+          name=f'vwifi-wpa-op-{station_id}',
+          daemon=True,
+      )
+      worker.start()
+      self._station_workers[station_id] = (op_q, worker)
+      return op_q
+
+  def _enqueue_station_op(
+      self, station_id: str, fn: Callable[[], None]
+  ) -> None:
+    op_q = self._ensure_station_worker(station_id)
+    op_q.put(fn)
+
+  def wait_for_pending_ops(
+      self, station_id: str, timeout_s: float = 5.0
+  ) -> bool:
+    """Blocks until all queued operations for station_id complete."""
+    with self._lock:
+      existing = self._station_workers.get(station_id)
+    if existing is None:
+      return True
+    done = threading.Event()
+    existing[0].put(done.set)
+    return done.wait(timeout=timeout_s)
+
+  def _is_op_current(self, station_id: str, expected_seq: int) -> bool:
+    with self._lock:
+      st = self._station_state.get(station_id)
+      return st is not None and st.op_seq == expected_seq
+
+  def attach_ctrl_iface(
+      self,
+      station_id: str,
+      host_wpa_dir: str,
+      ifname: str = 'wlan0',
+  ) -> str:
+    """Exposes UNIX datagram ctrl_iface at <host_wpa_dir>/<ifname>."""
+    self._get_or_create_station_dict(station_id)
+    return self._ctrl_server.attach(station_id, host_wpa_dir, ifname=ifname)
+
+  def detach_station(self, station_id: str) -> None:
+    """Detaches D-Bus, ctrl_iface, GLib timers, and worker for station_id."""
+    self._ctrl_server.detach(station_id)
+    with self._lock:
+      timers = self._scan_timers.pop(station_id, [])
+      conn = self._conns.pop(station_id, None)
+      worker_entry = self._station_workers.pop(station_id, None)
+      reg_ids: List[int] = []
+      owner_ids: List[int] = []
+      if conn is not None:
+        cid = id(conn)
+        self._conn_station.pop(cid, None)
+        self._exported_by_conn.pop(cid, None)
+        reg_ids = self._reg_ids_by_conn.pop(cid, [])
+        owner_ids = self._owner_ids_by_conn.pop(cid, [])
+    if GLib is not None:
+      for tid in timers:
+        try:
+          GLib.source_remove(tid)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.debug('GLib.source_remove(%s) failed: %s', tid, exc)
+    if conn is not None:
+      for rid in reg_ids:
+        try:
+          conn.unregister_object(rid)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.debug('unregister_object(%s) failed: %s', rid, exc)
+      if Gio is not None:
+        for oid in owner_ids:
+          try:
+            Gio.bus_unown_name(oid)
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.debug('bus_unown_name(%s) failed: %s', oid, exc)
+      try:
+        conn.close(None)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.debug('conn.close() failed for %s: %s', station_id, exc)
+    if worker_entry is not None:
+      op_q, worker = worker_entry
+      op_q.put(None)
+      if worker is not threading.current_thread():
+        worker.join(timeout=2.0)
+
   def attach_container_bus(
-      self, station_id: str, socket_path: str, timeout_s: float = 8.0
+      self,
+      station_id: str,
+      socket_path: str,
+      timeout_s: float = 8.0,
+      psk_hint: str = '',
   ) -> bool:
     """Attaches fi.w1.wpa_supplicant1 onto a container's D-Bus socket."""
     if not self._running:
@@ -226,12 +420,17 @@ class WpaSupplicantDbusService:
       conn = Gio.DBusConnection.new_for_address_sync(
           f'unix:path={socket_path}', flags, None, None
       )
+      pending_signals: List[Tuple[str, Dict[str, object]]] = []
       with self._lock:
         self._conns[station_id] = conn
         self._conn_station[id(conn)] = station_id
         self._get_or_create_station_dict(station_id)
         self._register_wpa_objects_on_conn(conn)
         self._refresh_bsss_for_station(conn, station_id)
+        pending_signals = self._sync_station_from_server_locked(
+            conn, station_id, psk_hint=psk_hint
+        )
+      self._emit_pending_signals(conn, pending_signals)
       return True
     except Exception as exc:  # pylint: disable=broad-exception-caught
       logger.warning(
@@ -239,8 +438,134 @@ class WpaSupplicantDbusService:
       )
       return False
 
+  def _on_manager_station_state(
+      self,
+      station_id: str,
+      new_state: str,
+      ap_info: Dict[str, object],
+  ) -> None:
+    del new_state, ap_info
+    pending_signals: List[Tuple[str, Dict[str, object]]] = []
+    conn = None
+    with self._lock:
+      if (
+          station_id not in self._station_state
+          and station_id not in self._conns
+      ):
+        return
+      conn = self._conns.get(station_id)
+      pending_signals = self._sync_station_from_server_locked(conn, station_id)
+    if conn is not None:
+      self._emit_pending_signals(conn, pending_signals)
+
+  def _sync_station_from_server_locked(
+      self,
+      conn,
+      station_id: str,
+      psk_hint: str = '',
+  ) -> List[Tuple[str, Dict[str, object]]]:
+    """Synchronizes _WpaStationState with VirtualWiFiServer under self._lock."""
+    server = self.docker_manager.server
+    server_st = server.get_station(station_id) if server is not None else None
+    if server_st is None:
+      return []
+    st = self._get_or_create_station_dict(station_id)
+    pending: List[Tuple[str, Dict[str, object]]] = []
+    if server_st.state == 'completed' and server_st.associated_ssid:
+      self._refresh_bsss_for_station(conn, station_id)
+      bss_path = self._find_bss_path(
+          st,
+          target_bssid=server_st.associated_bssid,
+          target_ssid=server_st.associated_ssid,
+      )
+      net_path = ''
+      for cand_path in st.network_paths:
+        info = st.networks.get(cand_path, {})
+        if info.get('ssid') == server_st.associated_ssid:
+          net_path = cand_path
+          break
+      if not net_path:
+        net_path = self._create_network_entry_locked(
+            conn,
+            st,
+            ssid=server_st.associated_ssid,
+            psk=psk_hint,
+            bssid=server_st.associated_bssid,
+            enabled=True,
+        )
+      else:
+        st.networks[net_path]['enabled'] = True
+      st.state = 'completed'
+      st.current_network = net_path
+      st.current_bss = bss_path
+      st.current_auth_mode = 'WPA2-PSK'
+      st.disconnect_reason = 0
+      st.auth_status_code = 0
+      st.assoc_status_code = 0
+      if conn is not None and GLib is not None:
+        pending.append((
+            WPA_IFACE_PATH,
+            {
+                'State': GLib.Variant('s', 'completed'),
+                'Networks': GLib.Variant('ao', list(st.network_paths)),
+                'CurrentNetwork': GLib.Variant('o', net_path),
+                'CurrentBSS': GLib.Variant('o', bss_path),
+                'CurrentAuthMode': GLib.Variant('s', 'WPA2-PSK'),
+                'BSSs': GLib.Variant('ao', list(st.bss_paths)),
+            },
+        ))
+    elif server_st.state == 'disconnected' and st.state != 'disconnected':
+      st.state = 'disconnected'
+      st.current_bss = '/'
+      if conn is not None and GLib is not None:
+        pending.append((
+            WPA_IFACE_PATH,
+            {
+                'State': GLib.Variant('s', 'disconnected'),
+                'CurrentBSS': GLib.Variant('o', '/'),
+            },
+        ))
+    return pending
+
+  def _create_network_entry_locked(
+      self,
+      conn,
+      st: _WpaStationState,
+      *,
+      ssid: str = '',
+      psk: str = '',
+      bssid: str = '',
+      enabled: bool = False,
+  ) -> str:
+    idx = int(st.next_net_idx)
+    st.next_net_idx = idx + 1
+    net_path = f'{WPA_IFACE_PATH}/Networks/{idx}'
+    if conn is not None:
+      self._export_obj(conn, net_path, 'fi.w1.wpa_supplicant1.Network')
+    net_props: Dict[str, object] = {}
+    if GLib is not None:
+      net_props = {
+          'ssid': GLib.Variant('s', f'"{ssid}"'),
+          'key_mgmt': GLib.Variant('s', 'WPA-PSK'),
+      }
+      if psk:
+        net_props['psk'] = GLib.Variant('s', f'"{psk}"')
+    st.networks[net_path] = {
+        'ssid': ssid,
+        'psk': psk,
+        'bssid': bssid,
+        'enabled': enabled,
+        'properties': net_props,
+    }
+    if net_path not in st.network_paths:
+      st.network_paths.append(net_path)
+    return net_path
+
   def _export_obj(self, conn, obj_path: str, iface_name: str) -> None:
-    exported = self._exported_by_conn.setdefault(id(conn), set())
+    if conn is None or Gio is None:
+      return
+    cid = id(conn)
+    exported = self._exported_by_conn.setdefault(cid, set())
     if obj_path not in exported:
       node_info = Gio.DBusNodeInfo.new_for_xml(WPA_INTROSPECT_XML)
       reg_id = conn.register_object(
@@ -251,6 +576,7 @@ class WpaSupplicantDbusService:
           self._handle_set_property,
       )
       self._reg_ids.append(reg_id)
+      self._reg_ids_by_conn.setdefault(cid, []).append(reg_id)
       exported.add(obj_path)
 
   def _register_wpa_objects_on_conn(self, conn) -> None:
@@ -263,6 +589,7 @@ class WpaSupplicantDbusService:
         conn, 'fi.w1.wpa_supplicant1', flags, None, None
     )
     self._owner_ids.append(owner_id)
+    self._owner_ids_by_conn.setdefault(id(conn), []).append(owner_id)
 
   def _refresh_bsss_for_station(
       self, conn, station_id: str, filter_ssids: Optional[List[str]] = None
@@ -270,33 +597,59 @@ class WpaSupplicantDbusService:
     server = self.docker_manager.server
     aps = server.list_aps()
     st = self._get_or_create_station_dict(station_id)
-    if filter_ssids is not None:
-      allowed = set(filter_ssids)
-      aps = [ap for ap in aps if ap.ssid in allowed]
-    bss_paths, bsss_dict = [], {}
-    for idx, ap in enumerate(aps):
-      bpath = f'{WPA_IFACE_PATH}/BSSs/{idx}'
-      bss_paths.append(bpath)
-      bsss_dict[bpath] = {
+    allowed = set(filter_ssids) if filter_ssids is not None else None
+    visible_paths: List[str] = []
+    updated_bsss: Dict[str, Dict[str, object]] = {}
+    if st.current_bss and st.current_bss != '/' and st.current_bss in st.bsss:
+      updated_bsss[st.current_bss] = st.bsss[st.current_bss]
+    for ap in aps:
+      norm_bssid = ap.bssid.strip().lower() or f'ap:{ap.ap_id}'
+      bpath = st.bssid_to_bss_path.get(norm_bssid)
+      if bpath is None:
+        bpath = f'{WPA_IFACE_PATH}/BSSs/{st.next_bss_idx}'
+        st.next_bss_idx += 1
+        st.bssid_to_bss_path[norm_bssid] = bpath
+      updated_bsss[bpath] = {
           'ssid': ap.ssid,
           'bssid': ap.bssid,
           'frequency': ap.frequency,
           'signal': server.scan_signal_dbm(station_id, ap),
       }
-      self._export_obj(conn, bpath, 'fi.w1.wpa_supplicant1.BSS')
-    st.update({'bss_paths': bss_paths, 'bsss': bsss_dict})
-    return bss_paths
+      if conn is not None:
+        self._export_obj(conn, bpath, 'fi.w1.wpa_supplicant1.BSS')
+      if allowed is None or ap.ssid in allowed:
+        visible_paths.append(bpath)
+    st.update({'bss_paths': visible_paths, 'bsss': updated_bsss})
+    return visible_paths
+
+  @staticmethod
+  def _find_bss_path(
+      st: object,
+      target_bssid: str = '',
+      target_ssid: str = '',
+      fallback_bsss: Optional[Dict[str, Dict[str, object]]] = None,
+  ) -> str:
+    bsss = st.get('bsss') or fallback_bsss or {}
+    bss_paths = st.get('bss_paths') or []
+    norm_bssid = target_bssid.strip().lower()
+    if norm_bssid:
+      for bpath, info in bsss.items():
+        if str(info.get('bssid', '')).strip().lower() == norm_bssid:
+          return bpath
+    if target_ssid:
+      for bpath in bss_paths:
+        info = bsss.get(bpath, {})
+        if str(info.get('ssid', '')) == target_ssid:
+          return bpath
+      for bpath, info in bsss.items():
+        if str(info.get('ssid', '')) == target_ssid:
+          return bpath
+    return '/'
 
   def _emit_iface_props_changed(self, conn, changed: Dict[str, object]) -> None:
-    """Emits both standard freedesktop and legacy wpa_supplicant1 signals.
-
-    Why both signals are emitted:
-      - Standard GDBus proxies (and Matter's generated `WpaSupplicant1` proxy)
-        subscribe to `org.freedesktop.DBus.Properties.PropertiesChanged`.
-      - Legacy `wpa_cli` / `wpa_supplicant` D-Bus listeners subscribe to the
-        interface-specific `fi.w1.wpa_supplicant1.Interface.PropertiesChanged`
-        signal. Emitting both guarantees 100% compatibility.
-    """
+    """Emits both standard freedesktop and legacy wpa_supplicant1 signals."""
+    if conn is None or GLib is None:
+      return
     iface = 'fi.w1.wpa_supplicant1.Interface'
     conn.emit_signal(
         None,
@@ -313,6 +666,44 @@ class WpaSupplicantDbusService:
         GLib.Variant('(a{sv})', (changed,)),
     )
 
+  def _emit_obj_props_changed(
+      self,
+      conn,
+      obj_path: str,
+      iface: str,
+      changed: Dict[str, object],
+  ) -> None:
+    if conn is None or GLib is None:
+      return
+    if obj_path == WPA_IFACE_PATH:
+      self._emit_iface_props_changed(conn, changed)
+      return
+    conn.emit_signal(
+        None,
+        obj_path,
+        'org.freedesktop.DBus.Properties',
+        'PropertiesChanged',
+        GLib.Variant('(sa{sv}as)', (iface, changed, [])),
+    )
+    conn.emit_signal(
+        None,
+        obj_path,
+        iface,
+        'PropertiesChanged',
+        GLib.Variant('(a{sv})', (changed,)),
+    )
+
+  def _emit_pending_signals(
+      self, conn, pending: List[Tuple[str, Dict[str, object]]]
+  ) -> None:
+    for obj_path, changed in pending:
+      if obj_path == WPA_IFACE_PATH:
+        self._emit_iface_props_changed(conn, changed)
+      else:
+        self._emit_obj_props_changed(
+            conn, obj_path, 'fi.w1.wpa_supplicant1.Network', changed
+        )
+
   @staticmethod
   def _extract_scan_filter_ssids(params) -> Optional[List[str]]:
     """Extracts the optional SSIDs filter list from a D-Bus Scan(a{sv}) call."""
@@ -328,32 +719,22 @@ class WpaSupplicantDbusService:
       logger.debug('Could not parse scan filter args: %s', exc)
     return None
 
-  def _handle_scan_method(
-      self,
-      conn,
-      station_id: str,
-      st: _WpaStationState,
-      invocation,
-      params=None,
-  ) -> None:
-    filter_ssids = self._extract_scan_filter_ssids(params)
-
-    bss_paths = self._refresh_bsss_for_station(
-        conn, station_id, filter_ssids=filter_ssids
-    )
-    st.scanning = True
-    self._emit_iface_props_changed(
-        conn,
-        {
-            'BSSs': GLib.Variant('ao', bss_paths),
-            'Scanning': GLib.Variant('b', True),
-        },
-    )
-    invocation.return_value(GLib.Variant('()', ()))
+  def _schedule_scan_done(self, conn, station_id: str) -> None:
+    tid_holder: List[int] = []
 
     def _emit_scan_done() -> bool:
+      if not self._running and conn is None:
+        return False
       with self._lock:
-        st.scanning = False
+        if tid_holder:
+          timers = self._scan_timers.get(station_id)
+          if timers and tid_holder[0] in timers:
+            timers.remove(tid_holder[0])
+        st_cur = self._station_state.get(station_id)
+        if st_cur is None:
+          return False
+        st_cur.scanning = False
+      if conn is not None and GLib is not None:
         self._emit_iface_props_changed(
             conn, {'Scanning': GLib.Variant('b', False)}
         )
@@ -366,139 +747,346 @@ class WpaSupplicantDbusService:
         )
       return False
 
-    GLib.timeout_add(20, _emit_scan_done)
+    if GLib is not None:
+      tid = GLib.timeout_add(20, _emit_scan_done)
+      tid_holder.append(tid)
+      with self._lock:
+        self._scan_timers.setdefault(station_id, []).append(tid)
+    else:
+      timer = threading.Timer(0.02, _emit_scan_done)
+      timer.daemon = True
+      timer.start()
+
+  def _handle_scan_method(
+      self,
+      conn,
+      station_id: str,
+      st: _WpaStationState,
+      invocation,
+      params=None,
+  ) -> None:
+    filter_ssids = self._extract_scan_filter_ssids(params)
+    with self._lock:
+      bss_paths = self._refresh_bsss_for_station(
+          conn, station_id, filter_ssids=filter_ssids
+      )
+      st.scanning = True
+    if conn is not None and GLib is not None:
+      self._emit_iface_props_changed(
+          conn,
+          {
+              'BSSs': GLib.Variant('ao', bss_paths),
+              'Scanning': GLib.Variant('b', True),
+          },
+      )
+    if invocation is not None:
+      invocation.return_value(GLib.Variant('()', ()))
+    self._schedule_scan_done(conn, station_id)
 
   def _handle_add_network(
-      self, conn, st: Dict[str, object], params, invocation
+      self, conn, st: _WpaStationState, params, invocation
   ) -> None:
     args_dict = params.unpack()[0] if params is not None else {}
     ssid_str = _decode_dbus_bytes_or_str(args_dict.get('ssid', ''))
     psk_str = _decode_dbus_bytes_or_str(args_dict.get('psk', ''))
-    idx = int(st['next_net_idx'])
-    st['next_net_idx'] = idx + 1
-    net_path = f'{WPA_IFACE_PATH}/Networks/{idx}'
-    self._export_obj(conn, net_path, 'fi.w1.wpa_supplicant1.Network')
-    net_props = {
-        'ssid': GLib.Variant('s', f'"{ssid_str}"'),
-        'psk': GLib.Variant('s', f'"{psk_str}"'),
-        'key_mgmt': GLib.Variant('s', 'WPA-PSK'),
-    }
-    st['networks'][net_path] = {
-        'ssid': ssid_str,
-        'psk': psk_str,
-        'enabled': True,
-        'properties': net_props,
-    }
-    if net_path not in st['network_paths']:
-      st['network_paths'].append(net_path)
-    self._emit_iface_props_changed(
-        conn, {'Networks': GLib.Variant('ao', list(st['network_paths']))}
-    )
+    bssid_str = _decode_dbus_bytes_or_str(args_dict.get('bssid', ''))
+    with self._lock:
+      net_path = self._create_network_entry_locked(
+          conn,
+          st,
+          ssid=ssid_str,
+          psk=psk_str,
+          bssid='' if bssid_str.lower() == 'any' else bssid_str.lower(),
+          enabled=True,
+      )
+      net_paths = list(st['network_paths'])
+    if conn is not None:
+      self._emit_iface_props_changed(
+          conn, {'Networks': GLib.Variant('ao', net_paths)}
+      )
     invocation.return_value(GLib.Variant('(o)', (net_path,)))
 
   def _handle_remove_network(
-      self, conn, st: Dict[str, object], params, invocation
+      self, conn, station_id: str, st: _WpaStationState, params, invocation
   ) -> None:
     net_path = params.unpack()[0]
-    st['networks'].pop(net_path, None)
-    if net_path in st['network_paths']:
-      st['network_paths'].remove(net_path)
-    if st['current_network'] == net_path:
-      st['current_network'] = '/'
-    self._emit_iface_props_changed(
-        conn, {'Networks': GLib.Variant('ao', list(st['network_paths']))}
-    )
+    changed: Dict[str, object] = {}
+    need_disconnect = False
+    dseq = 0
+    with self._lock:
+      st['networks'].pop(net_path, None)
+      if net_path in st['network_paths']:
+        st['network_paths'].remove(net_path)
+      changed['Networks'] = GLib.Variant('ao', list(st['network_paths']))
+      if st['current_network'] == net_path:
+        st['current_network'] = '/'
+        st['connecting_net_path'] = ''
+        st['op_seq'] = int(st.get('op_seq', 0)) + 1
+        dseq = st['op_seq']
+        changed['CurrentNetwork'] = GLib.Variant('o', '/')
+        if st['state'] != 'disconnected':
+          st['state'] = 'disconnected'
+          st['current_bss'] = '/'
+          changed['State'] = GLib.Variant('s', 'disconnected')
+          changed['CurrentBSS'] = GLib.Variant('o', '/')
+          need_disconnect = True
+    if need_disconnect:
+      self._schedule_disconnect_cleanup(station_id, dseq)
+    if conn is not None:
+      self._emit_iface_props_changed(conn, changed)
     invocation.return_value(GLib.Variant('()', ()))
 
   def _complete_network_selection(
-      self, conn, station_id: str, st: Dict[str, object], net_path: str
+      self,
+      conn,
+      station_id: str,
+      st: Dict[str, object],
+      net_path: str,
+      expected_seq: Optional[int] = None,
   ) -> bool:
     """Validates WPA2 PSK, unlocks L2 switch, and emits State signals."""
-    net_info = st['networks'].get(net_path, {'ssid': '', 'psk': ''})
-    bss_paths = self._refresh_bsss_for_station(conn, station_id)
-    bss_path = bss_paths[0] if bss_paths else '/'
+    with self._lock:
+      if expected_seq is not None and st.get('op_seq') != expected_seq:
+        return False
+      net_info = dict(
+          st.get('networks', {}).get(net_path, {'ssid': '', 'psk': ''})
+      )
+      self._refresh_bsss_for_station(conn, station_id)
+      station_obj = self._get_or_create_station_dict(station_id)
+      bss_path = self._find_bss_path(
+          st,
+          target_bssid=str(net_info.get('bssid', '')),
+          target_ssid=str(net_info.get('ssid', '')),
+          fallback_bsss=station_obj.bsss,
+      )
 
     emitted_states: List[str] = []
 
     def on_state_change(new_state: str) -> None:
       emitted_states.append(new_state)
-      st['state'] = new_state
-      props = {'State': GLib.Variant('s', new_state)}
-      if new_state in ('associated', 'completed'):
-        props.update({
-            'CurrentBSS': GLib.Variant('o', bss_path),
-            'CurrentNetwork': GLib.Variant('o', net_path),
-            'CurrentAuthMode': GLib.Variant('s', 'WPA2-PSK'),
-        })
-      self._emit_iface_props_changed(conn, props)
+      with self._lock:
+        if expected_seq is not None and st.get('op_seq') != expected_seq:
+          return
+        st['state'] = new_state
+        if new_state in ('associated', 'completed'):
+          st['current_bss'] = bss_path
+        elif new_state == 'disconnected':
+          st['current_bss'] = '/'
+      if conn is not None and GLib is not None:
+        props = {'State': GLib.Variant('s', new_state)}
+        if new_state in ('associated', 'completed'):
+          props.update({
+              'CurrentBSS': GLib.Variant('o', bss_path),
+              'CurrentNetwork': GLib.Variant('o', net_path),
+              'CurrentAuthMode': GLib.Variant('s', 'WPA2-PSK'),
+          })
+        elif new_state == 'disconnected':
+          props['CurrentBSS'] = GLib.Variant('o', '/')
+        self._emit_iface_props_changed(conn, props)
 
     res = self.docker_manager.connect_station_to_ap(
         station_id,
         str(net_info.get('ssid', '')),
         str(net_info.get('psk', '')),
         on_state_change=on_state_change,
+        bssid=str(net_info.get('bssid', '')) or None,
     )
-    if res.get('ok'):
-      if 'completed' not in emitted_states:
-        logger.error(
-            'connect_station_to_ap reported ok but supplicant state machine'
-            ' never emitted completed state for %s',
-            station_id,
+    if res.get('ok') and 'completed' in emitted_states:
+      ap_info = res.get('ap') or {}
+      ap_bssid = str(ap_info.get('bssid', ''))
+      ap_ssid = str(ap_info.get('ssid', '') or net_info.get('ssid', ''))
+      emit_bss_fix = False
+      final_bss_path = bss_path
+      with self._lock:
+        if expected_seq is not None and st.get('op_seq') != expected_seq:
+          return False
+        self._refresh_bsss_for_station(conn, station_id)
+        station_obj = self._get_or_create_station_dict(station_id)
+        resolved = self._find_bss_path(
+            st,
+            target_bssid=ap_bssid,
+            target_ssid=ap_ssid,
+            fallback_bsss=station_obj.bsss,
         )
+        if resolved != '/':
+          final_bss_path = resolved
         st.update({
-            'state': 'disconnected',
+            'state': 'completed',
+            'current_bss': final_bss_path,
+            'current_auth_mode': 'WPA2-PSK',
             'assoc_status_code': 0,
-            'disconnect_reason': -15,
+            'auth_status_code': 0,
+            'disconnect_reason': 0,
+            'connecting_net_path': '',
         })
-        self._emit_iface_props_changed(
-            conn,
-            {
-                'State': GLib.Variant('s', 'disconnected'),
-                'AssocStatusCode': GLib.Variant('i', 0),
-                'DisconnectReason': GLib.Variant('i', -15),
-            },
+        emit_bss_fix = (
+            final_bss_path != bss_path and conn is not None and GLib is not None
         )
+      if emit_bss_fix:
+        self._emit_iface_props_changed(
+            conn, {'CurrentBSS': GLib.Variant('o', final_bss_path)}
+        )
+      return False
+
+    if res.get('ok') and 'completed' not in emitted_states:
+      with self._lock:
+        if expected_seq is not None and st.get('op_seq') != expected_seq:
+          return False
+      logger.error(
+          'connect_station_to_ap reported ok but supplicant state machine'
+          ' never emitted completed state for %s',
+          station_id,
+      )
+      reason = -15
+    else:
+      code = int(res.get('status_code', 15))
+      reason = -15 if code == 15 else -code
+
+    with self._lock:
+      if expected_seq is not None and st.get('op_seq') != expected_seq:
         return False
       st.update({
-          'state': 'completed',
-          'current_bss': bss_path,
-          'current_auth_mode': 'WPA2-PSK',
+          'state': 'disconnected',
+          'current_bss': '/',
           'assoc_status_code': 0,
-          'auth_status_code': 0,
-          'disconnect_reason': 0,
+          'disconnect_reason': reason,
+          'connecting_net_path': '',
       })
-      return False
-    code = int(res.get('status_code', 15))
-    reason = -15 if code == 15 else -code
-    st.update({
-        'state': 'disconnected',
-        'assoc_status_code': 0,
-        'disconnect_reason': reason,
-    })
-    self._emit_iface_props_changed(
-        conn,
-        {
-            'State': GLib.Variant('s', 'disconnected'),
-            'AssocStatusCode': GLib.Variant('i', 0),
-            'DisconnectReason': GLib.Variant('i', reason),
-        },
-    )
+    if conn is not None and GLib is not None:
+      self._emit_iface_props_changed(
+          conn,
+          {
+              'State': GLib.Variant('s', 'disconnected'),
+              'CurrentBSS': GLib.Variant('o', '/'),
+              'AssocStatusCode': GLib.Variant('i', 0),
+              'DisconnectReason': GLib.Variant('i', reason),
+          },
+      )
     return False
 
-  def _handle_select_network(
-      self, conn, station_id: str, st: Dict[str, object], params
+  def _dispatch_select_network(
+      self,
+      conn,
+      station_id: str,
+      st: _WpaStationState,
+      net_path: str,
+      invocation=None,
+      *,
+      force_async: bool = False,
   ) -> None:
-    net_path = params.unpack()[0]
-    st['current_network'] = net_path
-    st['state'] = 'associating'
-    self._emit_iface_props_changed(
-        conn,
-        {
-            'State': GLib.Variant('s', 'associating'),
-            'CurrentNetwork': GLib.Variant('o', net_path),
-        },
+    with self._lock:
+      for p, info in st.networks.items():
+        info['enabled'] = p == net_path
+      st.op_seq += 1
+      my_seq = st.op_seq
+      st.current_network = net_path
+      st.connecting_net_path = net_path
+      st.state = 'associating'
+    if conn is not None and GLib is not None:
+      self._emit_iface_props_changed(
+          conn,
+          {
+              'State': GLib.Variant('s', 'associating'),
+              'CurrentNetwork': GLib.Variant('o', net_path),
+          },
+      )
+    is_real_gio = (
+        Gio is not None and isinstance(invocation, Gio.DBusMethodInvocation)
     )
-    self._complete_network_selection(conn, station_id, st, net_path)
+    if force_async or is_real_gio:
+      if invocation is not None:
+        invocation.return_value(GLib.Variant('()', ()))
+
+      def _async_task() -> None:
+        if self._is_op_current(station_id, my_seq):
+          self._complete_network_selection(
+              conn, station_id, st, net_path, expected_seq=my_seq
+          )
+
+      self._enqueue_station_op(station_id, _async_task)
+      return
+
+    op_lock = self._get_station_op_lock(station_id)
+    with op_lock:
+      if self._is_op_current(station_id, my_seq):
+        self._complete_network_selection(
+            conn, station_id, st, net_path, expected_seq=my_seq
+        )
+    if invocation is not None:
+      invocation.return_value(GLib.Variant('()', ()))
+
+  def _dispatch_disconnect(
+      self,
+      conn,
+      station_id: str,
+      st: _WpaStationState,
+      invocation=None,
+      *,
+      force_async: bool = False,
+  ) -> None:
+    with self._lock:
+      st.op_seq += 1
+      dseq = st.op_seq
+      st.connecting_net_path = ''
+      st.state = 'disconnected'
+      st.current_bss = '/'
+    self.docker_manager.server.disconnect_station(station_id)
+    if conn is not None and GLib is not None:
+      self._emit_iface_props_changed(
+          conn,
+          {
+              'State': GLib.Variant('s', 'disconnected'),
+              'CurrentBSS': GLib.Variant('o', '/'),
+          },
+      )
+    is_real_gio = (
+        Gio is not None and isinstance(invocation, Gio.DBusMethodInvocation)
+    )
+    if force_async or is_real_gio:
+      if invocation is not None:
+        invocation.return_value(GLib.Variant('()', ()))
+
+      def _async_disc() -> None:
+        if self._is_op_current(station_id, dseq):
+          self.docker_manager.disconnect_station(
+              station_id, notify_listeners=False
+          )
+
+      self._enqueue_station_op(station_id, _async_disc)
+      return
+
+    op_lock = self._get_station_op_lock(station_id)
+    with op_lock:
+      if self._is_op_current(station_id, dseq):
+        self.docker_manager.disconnect_station(
+            station_id, notify_listeners=False
+        )
+    if invocation is not None:
+      invocation.return_value(GLib.Variant('()', ()))
+
+  @staticmethod
+  def _first_enabled_network_path(st: _WpaStationState) -> str:
+    return next(
+        (
+            p
+            for p in st.network_paths
+            if st.networks.get(p, {}).get('enabled')
+        ),
+        '',
+    )
+
+  def _schedule_disconnect_cleanup(self, station_id: str, dseq: int) -> None:
+    self.docker_manager.server.disconnect_station(station_id)
+    self._enqueue_station_op(
+        station_id,
+        lambda: (
+            self.docker_manager.disconnect_station(
+                station_id, notify_listeners=False
+            )
+            if self._is_op_current(station_id, dseq)
+            else None
+        ),
+    )
 
   def _handle_method_call(
       self,
@@ -515,47 +1103,404 @@ class WpaSupplicantDbusService:
     with self._lock:
       station_id = self._conn_station.get(id(conn), 'wifi0')
       st = self._get_or_create_station_dict(station_id)
-      if iface_name == 'fi.w1.wpa_supplicant1':
-        if method_name in ('GetInterface', 'CreateInterface'):
+
+    if iface_name == 'fi.w1.wpa_supplicant1':
+      if method_name in ('GetInterface', 'CreateInterface'):
+        with self._lock:
           self._refresh_bsss_for_station(conn, station_id)
-          invocation.return_value(GLib.Variant('(o)', (WPA_IFACE_PATH,)))
-          return
-        invocation.return_value(GLib.Variant('()', ()))
+        invocation.return_value(GLib.Variant('(o)', (WPA_IFACE_PATH,)))
         return
-      if iface_name == 'fi.w1.wpa_supplicant1.Interface':
-        if method_name == 'Scan':
-          self._handle_scan_method(conn, station_id, st, invocation, params)
-          return
-        if method_name == 'AddNetwork':
-          self._handle_add_network(conn, st, params, invocation)
-          return
-        if method_name == 'RemoveNetwork':
-          self._handle_remove_network(conn, st, params, invocation)
-          return
-        if method_name == 'RemoveAllNetworks':
+      invocation.return_value(GLib.Variant('()', ()))
+      return
+
+    if iface_name == 'fi.w1.wpa_supplicant1.Interface':
+      if method_name == 'Scan':
+        self._handle_scan_method(conn, station_id, st, invocation, params)
+        return
+      if method_name == 'AddNetwork':
+        self._handle_add_network(conn, st, params, invocation)
+        return
+      if method_name == 'RemoveNetwork':
+        self._handle_remove_network(conn, station_id, st, params, invocation)
+        return
+      if method_name == 'RemoveAllNetworks':
+        need_disc = False
+        dseq = 0
+        with self._lock:
           st['networks'].clear()
           st['network_paths'].clear()
           st['current_network'] = '/'
-          self._emit_iface_props_changed(
-              conn,
-              {
-                  'Networks': GLib.Variant('ao', []),
-                  'CurrentNetwork': GLib.Variant('o', '/'),
-              },
+          st['connecting_net_path'] = ''
+          st['op_seq'] = int(st.get('op_seq', 0)) + 1
+          dseq = st['op_seq']
+          changed = {
+              'Networks': GLib.Variant('ao', []),
+              'CurrentNetwork': GLib.Variant('o', '/'),
+          }
+          if st['state'] != 'disconnected':
+            st['state'] = 'disconnected'
+            st['current_bss'] = '/'
+            changed['State'] = GLib.Variant('s', 'disconnected')
+            changed['CurrentBSS'] = GLib.Variant('o', '/')
+            need_disc = True
+        if need_disc:
+          self._schedule_disconnect_cleanup(station_id, dseq)
+        self._emit_iface_props_changed(conn, changed)
+        invocation.return_value(GLib.Variant('()', ()))
+        return
+      if method_name == 'SelectNetwork':
+        net_path = params.unpack()[0]
+        self._dispatch_select_network(
+            conn, station_id, st, net_path, invocation
+        )
+        return
+      if method_name == 'Disconnect':
+        self._dispatch_disconnect(conn, station_id, st, invocation)
+        return
+      if method_name == 'SaveConfig':
+        with self._lock:
+          st.saved_networks = copy.deepcopy(
+              [st.networks[p] for p in st.network_paths if p in st.networks]
           )
-        elif method_name == 'SelectNetwork':
-          self._handle_select_network(conn, station_id, st, params)
-        elif method_name == 'Disconnect':
-          self.docker_manager.disconnect_station(station_id)
-          st.update({'state': 'disconnected', 'current_bss': '/'})
-          self._emit_iface_props_changed(
-              conn,
-              {
-                  'State': GLib.Variant('s', 'disconnected'),
-                  'CurrentBSS': GLib.Variant('o', '/'),
-              },
-          )
-      invocation.return_value(GLib.Variant('()', ()))
+    invocation.return_value(GLib.Variant('()', ()))
+
+  def _handle_ctrl_command(self, station_id: str, cmd_line: str) -> str:
+    """Executes a wpa_supplicant ctrl_iface command against shared state."""
+    stripped = cmd_line.strip()
+    if not stripped:
+      return 'UNKNOWN COMMAND\n'
+    parts = stripped.split(None, 3)
+    verb = parts[0].upper()
+
+    if verb == 'PING':
+      return 'PONG\n'
+
+    if verb in ('STATUS', 'STATUS-NO_EVENTS', 'STATUS-VERBOSE'):
+      return self._ctrl_status(station_id)
+
+    if verb == 'SCAN':
+      with self._lock:
+        conn = self._conns.get(station_id)
+        st = self._get_or_create_station_dict(station_id)
+        bss_paths = self._refresh_bsss_for_station(conn, station_id)
+        st.scanning = True
+      if conn is not None and GLib is not None:
+        self._emit_iface_props_changed(
+            conn,
+            {
+                'BSSs': GLib.Variant('ao', bss_paths),
+                'Scanning': GLib.Variant('b', True),
+            },
+        )
+      self._schedule_scan_done(conn, station_id)
+      return 'OK\n'
+
+    if verb == 'SCAN_RESULTS':
+      return self._ctrl_scan_results(station_id)
+
+    if verb == 'ADD_NETWORK':
+      with self._lock:
+        conn = self._conns.get(station_id)
+        st = self._get_or_create_station_dict(station_id)
+        net_path = self._create_network_entry_locked(conn, st, enabled=False)
+        net_paths = list(st.network_paths)
+      if conn is not None and GLib is not None:
+        self._emit_iface_props_changed(
+            conn, {'Networks': GLib.Variant('ao', net_paths)}
+        )
+      return f'{_net_id_from_path(net_path)}\n'
+
+    if verb == 'SET_NETWORK':
+      return self._ctrl_set_network(station_id, parts)
+
+    if verb == 'ENABLE_NETWORK':
+      return self._ctrl_enable_network(station_id, parts)
+
+    if verb == 'SELECT_NETWORK':
+      return self._ctrl_select_network(station_id, parts)
+
+    if verb == 'REMOVE_NETWORK':
+      return self._ctrl_remove_network(station_id, parts)
+
+    if verb == 'LIST_NETWORKS':
+      return self._ctrl_list_networks(station_id)
+
+    if verb == 'DISCONNECT':
+      with self._lock:
+        conn = self._conns.get(station_id)
+        st = self._get_or_create_station_dict(station_id)
+      self._dispatch_disconnect(conn, station_id, st, force_async=True)
+      return 'OK\n'
+
+    if verb == 'REASSOCIATE':
+      return self._ctrl_reassociate(station_id)
+
+    if verb == 'SAVE_CONFIG':
+      with self._lock:
+        st = self._get_or_create_station_dict(station_id)
+        st.saved_networks = [
+            {
+                'ssid': info.get('ssid', ''),
+                'bssid': info.get('bssid', ''),
+                'enabled': bool(info.get('enabled', False)),
+            }
+            for p in st.network_paths
+            if (info := st.networks.get(p)) is not None
+        ]
+      return 'OK\n'
+
+    return 'UNKNOWN COMMAND\n'
+
+  def _ctrl_status(self, station_id: str) -> str:
+    server = self.docker_manager.server
+    server_st = server.get_station(station_id) if server is not None else None
+    with self._lock:
+      st = self._get_or_create_station_dict(station_id)
+      state_key = st.state.lower()
+      if state_key == 'disconnected' and st.scanning:
+        wpa_state = 'SCANNING'
+      else:
+        wpa_state = _CTRL_STATE_MAP.get(state_key, st.state.upper())
+      cur_bss = st.current_bss
+      cur_net = st.current_network
+      bss_info = st.bsss.get(cur_bss, {})
+      net_info = st.networks.get(cur_net, {})
+      lines = []
+      if state_key in (
+          'associated',
+          '4way_handshake',
+          'group_handshake',
+          'completed',
+      ):
+        bssid = str(
+            bss_info.get('bssid')
+            or (server_st.associated_bssid if server_st else '')
+        )
+        ssid = str(
+            net_info.get('ssid')
+            or bss_info.get('ssid')
+            or (server_st.associated_ssid if server_st else '')
+        )
+        freq = int(bss_info.get('frequency', 2437))
+        if bssid:
+          lines.append(f'bssid={bssid}')
+        lines.append(f'freq={freq}')
+        if ssid:
+          lines.append(f'ssid={ssid}')
+        if cur_net and cur_net != '/':
+          lines.append(f'id={_net_id_from_path(cur_net)}')
+        lines.extend([
+            'mode=station',
+            'pairwise_cipher=CCMP',
+            'group_cipher=CCMP',
+            'key_mgmt=WPA2-PSK',
+        ])
+      lines.append(f'wpa_state={wpa_state}')
+      if (
+          server_st is not None
+          and server_st.ipv4_addr
+          and state_key == 'completed'
+      ):
+        lines.append(f'ip_address={server_st.ipv4_addr}')
+      if server_st is not None and server_st.mac_addr:
+        lines.append(f'address={server_st.mac_addr}')
+      return '\n'.join(lines) + '\n'
+
+  def _ctrl_scan_results(self, station_id: str) -> str:
+    with self._lock:
+      conn = self._conns.get(station_id)
+      st = self._get_or_create_station_dict(station_id)
+      self._refresh_bsss_for_station(conn, station_id)
+      rows = ['bssid / frequency / signal level / flags / ssid']
+      for bpath in st.bss_paths:
+        info = st.bsss.get(bpath, {})
+        bssid = str(info.get('bssid', ''))
+        freq = int(info.get('frequency', 2437))
+        sig = int(info.get('signal', -40))
+        ssid = str(info.get('ssid', ''))
+        rows.append(f'{bssid}\t{freq}\t{sig}\t[WPA2-PSK-CCMP][ESS]\t{ssid}')
+      return '\n'.join(rows) + '\n'
+
+  def _ctrl_set_network(self, station_id: str, parts: List[str]) -> str:
+    if len(parts) < 4:
+      return 'FAIL\n'
+    net_id, var_name, raw_val = parts[1], parts[2].lower(), parts[3]
+    net_path = f'{WPA_IFACE_PATH}/Networks/{net_id}'
+    with self._lock:
+      st = self._get_or_create_station_dict(station_id)
+      net_entry = st.networks.get(net_path)
+      if net_entry is None:
+        return 'FAIL\n'
+      props = net_entry.setdefault('properties', {})
+      if var_name == 'ssid':
+        ssid_val = _unquote_or_hex(raw_val)
+        net_entry['ssid'] = ssid_val
+        if GLib is not None:
+          props['ssid'] = GLib.Variant('s', f'"{ssid_val}"')
+      elif var_name == 'psk':
+        psk_val = _unquote_string(raw_val)
+        net_entry['psk'] = psk_val
+        if GLib is not None:
+          props['psk'] = GLib.Variant('s', f'"{psk_val}"')
+      elif var_name == 'bssid':
+        val = raw_val.strip().lower()
+        net_entry['bssid'] = '' if val == 'any' else val
+      elif var_name == 'disabled':
+        net_entry['enabled'] = raw_val.strip() == '0'
+      elif var_name in (
+          'key_mgmt',
+          'proto',
+          'pairwise',
+          'group',
+          'scan_ssid',
+          'ieee80211w',
+      ):
+        clean_val = _unquote_string(raw_val)
+        net_entry[var_name] = clean_val
+        if GLib is not None:
+          props[var_name] = GLib.Variant('s', clean_val)
+      else:
+        return 'FAIL\n'
+    return 'OK\n'
+
+  def _ctrl_enable_network(self, station_id: str, parts: List[str]) -> str:
+    if len(parts) < 2:
+      return 'FAIL\n'
+    target = parts[1].strip()
+    changed_paths: List[str] = []
+    with self._lock:
+      conn = self._conns.get(station_id)
+      st = self._get_or_create_station_dict(station_id)
+      if target.lower() == 'all':
+        for p in st.network_paths:
+          if p in st.networks:
+            st.networks[p]['enabled'] = True
+            changed_paths.append(p)
+      else:
+        net_path = f'{WPA_IFACE_PATH}/Networks/{target}'
+        if net_path not in st.networks:
+          return 'FAIL\n'
+        st.networks[net_path]['enabled'] = True
+        changed_paths.append(net_path)
+    if conn is not None and GLib is not None:
+      for p in changed_paths:
+        self._emit_obj_props_changed(
+            conn,
+            p,
+            'fi.w1.wpa_supplicant1.Network',
+            {'Enabled': GLib.Variant('b', True)},
+        )
+    return 'OK\n'
+
+  def _ctrl_select_network(self, station_id: str, parts: List[str]) -> str:
+    if len(parts) < 2:
+      return 'FAIL\n'
+    target = parts[1].strip()
+    with self._lock:
+      conn = self._conns.get(station_id)
+      st = self._get_or_create_station_dict(station_id)
+      if target.lower() == 'any':
+        net_path = self._first_enabled_network_path(st)
+        if not net_path:
+          return 'FAIL\n'
+      else:
+        net_path = f'{WPA_IFACE_PATH}/Networks/{target}'
+        if net_path not in st.networks:
+          return 'FAIL\n'
+    self._dispatch_select_network(
+        conn, station_id, st, net_path, force_async=True
+    )
+    return 'OK\n'
+
+  def _ctrl_remove_network(self, station_id: str, parts: List[str]) -> str:
+    if len(parts) < 2:
+      return 'FAIL\n'
+    target = parts[1].strip()
+    changed: Dict[str, object] = {}
+    need_disc = False
+    dseq = 0
+    with self._lock:
+      conn = self._conns.get(station_id)
+      st = self._get_or_create_station_dict(station_id)
+      if target.lower() == 'all':
+        removed = list(st.network_paths)
+        st.networks.clear()
+        st.network_paths.clear()
+      else:
+        net_path = f'{WPA_IFACE_PATH}/Networks/{target}'
+        if net_path not in st.networks:
+          return 'FAIL\n'
+        st.networks.pop(net_path, None)
+        if net_path in st.network_paths:
+          st.network_paths.remove(net_path)
+        removed = [net_path]
+      if GLib is not None:
+        changed['Networks'] = GLib.Variant('ao', list(st.network_paths))
+      if st.current_network in removed:
+        st.current_network = '/'
+        st.connecting_net_path = ''
+        st.op_seq += 1
+        dseq = st.op_seq
+        if GLib is not None:
+          changed['CurrentNetwork'] = GLib.Variant('o', '/')
+        if st.state != 'disconnected':
+          st.state = 'disconnected'
+          st.current_bss = '/'
+          if GLib is not None:
+            changed['State'] = GLib.Variant('s', 'disconnected')
+            changed['CurrentBSS'] = GLib.Variant('o', '/')
+          need_disc = True
+    if need_disc:
+      self._schedule_disconnect_cleanup(station_id, dseq)
+    if conn is not None and changed:
+      self._emit_iface_props_changed(conn, changed)
+    return 'OK\n'
+
+  def _ctrl_list_networks(self, station_id: str) -> str:
+    with self._lock:
+      st = self._get_or_create_station_dict(station_id)
+      rows = ['network id / ssid / bssid / flags']
+      for p in st.network_paths:
+        info = st.networks.get(p)
+        if info is None:
+          continue
+        nid = _net_id_from_path(p)
+        ssid = str(info.get('ssid', ''))
+        bssid = str(info.get('bssid', '')) or 'any'
+        if p == st.current_network and st.state == 'completed':
+          flags = '[CURRENT]'
+        elif not info.get('enabled', False):
+          flags = '[DISABLED]'
+        else:
+          flags = ''
+        rows.append(f'{nid}\t{ssid}\t{bssid}\t{flags}')
+      return '\n'.join(rows) + '\n'
+
+  def _ctrl_reassociate(self, station_id: str) -> str:
+    with self._lock:
+      conn = self._conns.get(station_id)
+      st = self._get_or_create_station_dict(station_id)
+      target_path = ''
+      if st.current_network in st.networks and st.networks[
+          st.current_network
+      ].get('enabled', False):
+        target_path = st.current_network
+      else:
+        target_path = self._first_enabled_network_path(st)
+      if not target_path:
+        return 'OK\n'
+      if st.connecting_net_path == target_path and st.state in (
+          'associating',
+          'authenticating',
+          'associated',
+          '4way_handshake',
+          'group_handshake',
+      ):
+        return 'OK\n'
+    self._dispatch_select_network(
+        conn, station_id, st, target_path, force_async=True
+    )
+    return 'OK\n'
 
   def _get_interface_property(
       self, conn, station_id: str, st: Dict[str, object], prop_name: str
@@ -588,7 +1533,7 @@ class WpaSupplicantDbusService:
     ssid = str(bss_info.get('ssid', ''))
     bssid = str(bss_info.get('bssid', ''))
     bss_map = {
-        'SSID': ('ay', [ord(c) & 0xFF for c in ssid]),
+        'SSID': ('ay', list(ssid.encode('utf-8'))),
         'BSSID': ('ay', [int(x, 16) for x in bssid.split(':')]),
         'Frequency': ('q', int(bss_info.get('frequency', 2437))),
         'Signal': ('n', int(bss_info.get('signal', -40))),
