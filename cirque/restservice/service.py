@@ -137,7 +137,10 @@ def virtual_wifi_register():
 
   station_id = req.get('station_id')
   mac = req.get('mac_addr')
-  ipv4 = req.get('ipv4_addr')
+  ipv4 = req.get('ipv4_addr', '')
+  ipv6 = req.get('ipv6_addr', '')
+  ap_id = req.get('ap_id')
+  is_ap_bridge = bool(req.get('is_ap_bridge', False))
   if not station_id or not mac:
     return (
         jsonify({'ok': False, 'reason': 'station_id and mac_addr required'}),
@@ -145,14 +148,16 @@ def virtual_wifi_register():
     )
 
   with mgr._lock:
-    mgr._station_ips[station_id] = (ipv4, '')
+    mgr._station_ips[station_id] = (ipv4, ipv6)
+    mgr._station_is_ap[station_id] = is_ap_bridge
   mgr.server.register_station(
       station_id=station_id,
       ifname='wlan0',
       mac_addr=mac,
       ipv4_addr=ipv4,
-      ipv6_addr='',
-      is_ap_bridge=False,
+      ipv6_addr=ipv6,
+      is_ap_bridge=is_ap_bridge,
+      ap_id=ap_id,
   )
   return jsonify({'ok': True})
 
@@ -167,7 +172,10 @@ def virtual_wifi_connect():
   if not req.get('station_id'):
     return jsonify({'ok': False, 'reason': 'station_id required'}), 400
   res = mgr.connect_station_to_ap(
-      req.get('station_id'), req.get('ssid'), req.get('psk')
+      req.get('station_id'),
+      req.get('ssid'),
+      req.get('psk'),
+      ap_id=req.get('ap_id'),
   )
   return jsonify(res)
 

@@ -15,6 +15,7 @@
 from collections import namedtuple
 import os
 import re
+import threading
 import time
 
 from cirque.capabilities.basecapability import BaseCapability
@@ -31,7 +32,10 @@ import cirque.common.utils as utils
 from cirque.virtual_wifi.docker_wifi_bridge import DockerVirtualWiFiManager
 from cirque.virtual_wifi.server import VirtualWiFiServer
 from cirque.virtual_wifi.wpa_dbus_daemon import WpaSupplicantDbusService
-from pyroute2 import NetNS
+try:
+  from pyroute2 import NetNS
+except ImportError:
+  NetNS = None
 
 ExecResult = namedtuple("ExecResult", ["exit_code", "output"])
 
@@ -48,6 +52,7 @@ class WiFiCapability(BaseCapability):
   RUNTIME_NAMESPACE = "/var/run/netns"
   DEFAULT_RADIOS = 20
   WIFI_STATIONS_LIST = _WIFI_STATIONS_LIST
+  _SHARED_LOCK = threading.RLock()
   _SHARED_VIRTUAL_SERVER = None
   _SHARED_DOCKER_MANAGER = None
   _SHARED_WPA_DBUS = None
@@ -70,25 +75,26 @@ class WiFiCapability(BaseCapability):
         or os.environ.get("CIRQUE_PCAP_DIR")
         or os.environ.get("DEVICE_LOG_DIR")
     )
-    if cls._SHARED_VIRTUAL_SERVER is None:
-      cls._SHARED_VIRTUAL_SERVER = VirtualWiFiServer(
-          host=host,
-          control_port=control_port,
-          mgmt_port=mgmt_port,
-          data_port=data_port,
-          pcap_dir=resolved_pcap_dir,
-      )
-      cls._SHARED_VIRTUAL_SERVER.start()
-      cls._SHARED_DOCKER_MANAGER = DockerVirtualWiFiManager(
-          server=cls._SHARED_VIRTUAL_SERVER,
-      )
-      cls._SHARED_WPA_DBUS = WpaSupplicantDbusService(
-          cls._SHARED_DOCKER_MANAGER
-      )
-      cls._SHARED_WPA_DBUS.start()
-    elif resolved_pcap_dir:
-      cls._SHARED_VIRTUAL_SERVER.enable_pcap(resolved_pcap_dir)
-    return cls._SHARED_VIRTUAL_SERVER
+    with cls._SHARED_LOCK:
+      if cls._SHARED_VIRTUAL_SERVER is None:
+        cls._SHARED_VIRTUAL_SERVER = VirtualWiFiServer(
+            host=host,
+            control_port=control_port,
+            mgmt_port=mgmt_port,
+            data_port=data_port,
+            pcap_dir=resolved_pcap_dir,
+        )
+        cls._SHARED_VIRTUAL_SERVER.start()
+        cls._SHARED_DOCKER_MANAGER = DockerVirtualWiFiManager(
+            server=cls._SHARED_VIRTUAL_SERVER,
+        )
+        cls._SHARED_WPA_DBUS = WpaSupplicantDbusService(
+            cls._SHARED_DOCKER_MANAGER
+        )
+        cls._SHARED_WPA_DBUS.start()
+      elif resolved_pcap_dir:
+        cls._SHARED_VIRTUAL_SERVER.enable_pcap(resolved_pcap_dir)
+      return cls._SHARED_VIRTUAL_SERVER
 
   @classmethod
   def stop_virtual_server(cls):
@@ -97,22 +103,56 @@ class WiFiCapability(BaseCapability):
     Stops the wpa_supplicant1 D-Bus service, the Docker Wi-Fi manager, and the
     VirtualWiFiServer, in that order.
     """
-    if cls._SHARED_WPA_DBUS is not None:
-      cls._SHARED_WPA_DBUS.stop()
+    with cls._SHARED_LOCK:
+      wpa_dbus = cls._SHARED_WPA_DBUS
       cls._SHARED_WPA_DBUS = None
-    if cls._SHARED_DOCKER_MANAGER is not None:
-      cls._SHARED_DOCKER_MANAGER.stop_all()
+      docker_mgr = cls._SHARED_DOCKER_MANAGER
       cls._SHARED_DOCKER_MANAGER = None
-    if cls._SHARED_VIRTUAL_SERVER is not None:
-      cls._SHARED_VIRTUAL_SERVER.stop()
+      server = cls._SHARED_VIRTUAL_SERVER
       cls._SHARED_VIRTUAL_SERVER = None
+    if wpa_dbus is not None:
+      wpa_dbus.stop()
+    if docker_mgr is not None:
+      docker_mgr.stop_all()
+    if server is not None:
+      server.stop()
 
   @classmethod
-  def register_virtual_ap(cls, ssid, psk, ap_id=None):
+  def register_virtual_ap(
+      cls,
+      ssid,
+      psk,
+      ap_id=None,
+      *,
+      frequency=2437,
+      channel=6,
+      signal=-40,
+      bssid=None,
+      ipv4_subnet=None,
+      ipv4_addr=None,
+      ipv4_gateway=None,
+      ipv6_prefix=None,
+      ipv6_addr=None,
+      ipv6_gateway=None,
+  ):
     """Registers an Access Point on the active VirtualWiFiServer if running."""
-    if cls._SHARED_VIRTUAL_SERVER is not None:
-      return cls._SHARED_VIRTUAL_SERVER.register_ap(
-          ssid=ssid, psk=psk, ap_id=ap_id
+    with cls._SHARED_LOCK:
+      server = cls._SHARED_VIRTUAL_SERVER
+    if server is not None:
+      return server.register_ap(
+          ssid=ssid,
+          psk=psk,
+          ap_id=ap_id,
+          frequency=frequency,
+          channel=channel,
+          signal=signal,
+          bssid=bssid,
+          ipv4_subnet=ipv4_subnet,
+          ipv4_addr=ipv4_addr,
+          ipv4_gateway=ipv4_gateway,
+          ipv6_prefix=ipv6_prefix,
+          ipv6_addr=ipv6_addr,
+          ipv6_gateway=ipv6_gateway,
       )
     return None
 
@@ -127,11 +167,20 @@ class WiFiCapability(BaseCapability):
       data_port=0,
       ssid=None,
       psk=None,
+      ap_id=None,
+      mac_addr=None,
+      ipv4_addr="",
+      ipv6_addr="",
+      ipv4_subnet=None,
+      ipv6_prefix=None,
   ):
     """Initializes a Wi-Fi capability instance for a Cirque DockerNode."""
     self.logger = CirqueLog.get_cirque_logger(self.__class__.__name__)
     self.ssid = ssid
     self.psk = psk
+    self.ap_id = ap_id
+    self.ipv4_subnet = ipv4_subnet
+    self.ipv6_prefix = ipv6_prefix
     self.phy_device = None
     if use_virtual_wifi_tcp is None:
       legacy_env = (
@@ -147,9 +196,9 @@ class WiFiCapability(BaseCapability):
     self.data_port = data_port
     self.station_id = ""
     self.station_idx = 0
-    self.mac_addr = ""
-    self.ipv4_addr = ""
-    self.ipv6_addr = ""
+    self.mac_addr = mac_addr or ""
+    self.ipv4_addr = ipv4_addr or ""
+    self.ipv6_addr = ipv6_addr or ""
     self._shared_bt_adapt = None
 
     if not self.use_virtual_wifi_tcp:
@@ -166,31 +215,52 @@ class WiFiCapability(BaseCapability):
       self._setup_virtual_wifi_station()
 
   def _setup_virtual_wifi_station(self):
-    server = self.get_or_start_virtual_server(
-        host=self.virtual_wifi_host,
-        control_port=self.control_port,
-        mgmt_port=self.mgmt_port,
-        data_port=self.data_port,
-    )
-    self.control_port = server.control_port
-    self.mgmt_port = server.mgmt_port
-    self.data_port = server.data_port
-
-    idx = 0
-    while f"wifi{idx}" in WiFiCapability.WIFI_STATIONS_LIST:
-      idx += 1
-    self.station_idx = idx
-    self.station_id = f"wifi{idx}"
-    WiFiCapability.WIFI_STATIONS_LIST.append(self.station_id)
-
-    if WiFiCapability._SHARED_DOCKER_MANAGER is not None:
-      self.mac_addr, self.ipv4_addr, self.ipv6_addr = (
-          WiFiCapability._SHARED_DOCKER_MANAGER.register_station(
-              station_id=self.station_id,
-              idx=idx,
-              is_ap=self.is_ap,
-          )
+    with WiFiCapability._SHARED_LOCK:
+      server = self.get_or_start_virtual_server(
+          host=self.virtual_wifi_host,
+          control_port=self.control_port,
+          mgmt_port=self.mgmt_port,
+          data_port=self.data_port,
       )
+      self.control_port = server.control_port
+      self.mgmt_port = server.mgmt_port
+      self.data_port = server.data_port
+
+      idx = 0
+      while f"wifi{idx}" in WiFiCapability.WIFI_STATIONS_LIST:
+        idx += 1
+      self.station_idx = idx
+      self.station_id = f"wifi{idx}"
+      WiFiCapability.WIFI_STATIONS_LIST.append(self.station_id)
+      mgr = WiFiCapability._SHARED_DOCKER_MANAGER
+
+    if mgr is not None:
+      mac, v4, v6 = mgr.register_station(
+          station_id=self.station_id,
+          idx=idx,
+          is_ap=self.is_ap,
+      )
+      if not self.mac_addr:
+        self.mac_addr = mac
+      if not self.ipv4_addr:
+        self.ipv4_addr = v4
+      if not self.ipv6_addr:
+        self.ipv6_addr = v6
+
+  def bind_ap_state(self, ap_state) -> None:
+    """Binds this AP capability's station state to a VirtualWiFiApState."""
+    if ap_state is None:
+      return
+    self.ap_id = ap_state.ap_id
+    self.mac_addr = ap_state.bssid
+    self.ipv4_addr = ap_state.ipv4_addr
+    self.ipv6_addr = ap_state.ipv6_addr
+    self.ipv4_subnet = ap_state.ipv4_subnet
+    self.ipv6_prefix = ap_state.ipv6_prefix
+    with WiFiCapability._SHARED_LOCK:
+      mgr = WiFiCapability._SHARED_DOCKER_MANAGER
+    if mgr is not None and self.station_id:
+      mgr.bind_ap_station(self.station_id, ap_state)
 
   @property
   def name(self):
@@ -248,6 +318,17 @@ class WiFiCapability(BaseCapability):
       if bt_cap is None:
         c_dbus_dir = mgr.get_container_dbus_dir(self.station_id)
         volumes.append(f"{c_dbus_dir}:/run/dbus")
+      is_ap_node = (
+          self.is_ap or getattr(docker_node, "type", "") == "wifi_ap"
+      )
+      if not is_ap_node and hasattr(mgr, "get_container_wpa_ctrl_dir"):
+        c_wpa_dir = mgr.get_container_wpa_ctrl_dir(self.station_id)
+        volumes.append(f"{c_wpa_dir}:/run/wpa_supplicant")
+      if not is_ap_node and hasattr(mgr, "wpa_cli_path"):
+        volumes.extend([
+            f"{mgr.wpa_cli_path}:/sbin/wpa_cli:ro",
+            f"{mgr.wpa_cli_path}:/usr/sbin/wpa_cli:ro",
+        ])
       volumes.extend([
           (
               f"{mgr.wpa_conf_path}:"
@@ -321,9 +402,19 @@ class WiFiCapability(BaseCapability):
           getattr(docker_node, "container", None), sock_path
       )
       if WiFiCapability._SHARED_WPA_DBUS is not None and not is_ap_node:
-        WiFiCapability._SHARED_WPA_DBUS.attach_container_bus(
-            self.station_id, sock_path
+        wpa_dbus = WiFiCapability._SHARED_WPA_DBUS
+        psk_hint = getattr(docker_node, "wifi_psk", "") or self.psk or ""
+        wpa_dbus.attach_container_bus(
+            self.station_id, sock_path, psk_hint=psk_hint
         )
+        if hasattr(mgr, "get_container_wpa_ctrl_dir") and hasattr(
+            wpa_dbus, "attach_ctrl_iface"
+        ):
+          wpa_dbus.attach_ctrl_iface(
+              self.station_id,
+              mgr.get_container_wpa_ctrl_dir(self.station_id),
+              ifname="wlan0",
+          )
     return 0
 
   def enable_capability(self, docker_node):
@@ -344,14 +435,18 @@ class WiFiCapability(BaseCapability):
     )
 
   def disable_capability(self, docker_node):
-    if self.station_id in WiFiCapability.WIFI_STATIONS_LIST:
-      WiFiCapability.WIFI_STATIONS_LIST.remove(self.station_id)
+    with WiFiCapability._SHARED_LOCK:
+      if self.station_id in WiFiCapability.WIFI_STATIONS_LIST:
+        WiFiCapability.WIFI_STATIONS_LIST.remove(self.station_id)
+      wpa_dbus = WiFiCapability._SHARED_WPA_DBUS
+      mgr = WiFiCapability._SHARED_DOCKER_MANAGER
+      no_stations_left = not WiFiCapability.WIFI_STATIONS_LIST
     if self.use_virtual_wifi_tcp:
-      if WiFiCapability._SHARED_DOCKER_MANAGER is not None:
-        WiFiCapability._SHARED_DOCKER_MANAGER.unregister_station(
-            self.station_id
-        )
-      if not WiFiCapability.WIFI_STATIONS_LIST:
+      if wpa_dbus is not None and hasattr(wpa_dbus, "detach_station"):
+        wpa_dbus.detach_station(self.station_id)
+      if mgr is not None:
+        mgr.unregister_station(self.station_id)
+      if no_stations_left:
         WiFiCapability.stop_virtual_server()
       return
     try:
@@ -488,7 +583,11 @@ class WiFiCapability(BaseCapability):
     ):
       return
     phy_device = getattr(docker_node, "phy_device", None)
-    if phy_device and NetNS(docker_node.name).link_lookup(ifname="wlan0"):
+    if (
+        phy_device
+        and NetNS is not None
+        and NetNS(docker_node.name).link_lookup(ifname="wlan0")
+    ):
       commands = [
           "ip addr flush dev wlan0",
           "ip link set wlan0 down",

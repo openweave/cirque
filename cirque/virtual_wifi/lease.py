@@ -21,6 +21,7 @@ returns a dict with an 'output' key (for example a test harness that talks
 to the cirque REST service), and optionally a `logger`.
 """
 
+import ipaddress
 import re
 import time
 from typing import Any, List, Optional
@@ -72,16 +73,36 @@ def get_device_wlan0_ipv6(test_instance: Any, device_id: str) -> List[str]:
   return parse_device_wlan0_ipv6(raw_output)
 
 
+def _ip_matches_expected(
+    ip: Optional[str],
+    subnet: Optional[str] = None,
+    expected_prefix: Optional[str] = None,
+) -> bool:
+  """Returns True if ip belongs to the expected subnet or default pool."""
+  if not ip:
+    return False
+  if subnet:
+    try:
+      return ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(
+          subnet, strict=False
+      )
+    except ValueError:
+      return False
+  if expected_prefix:
+    return ip.startswith(expected_prefix)
+  return ip.startswith("10.0.")
+
+
 def wait_for_device_wlan0_ipv4(
     test_instance: Any,
     device_id: str,
     timeout_s: float = 60.0,
     interval_s: float = 1.0,
     timeout: Optional[float] = None,
+    subnet: Optional[str] = None,
+    expected_prefix: Optional[str] = None,
 ) -> Optional[str]:
-  """Polls get_device_wlan0_ipv4 until a 10.0.1.x address is leased or
-  timeout occurs.
-  """
+  """Polls get_device_wlan0_ipv4 until a matching pool address is leased."""
   if timeout is not None:
     timeout_s = timeout
   deadline = time.time() + timeout_s
@@ -99,7 +120,7 @@ def wait_for_device_wlan0_ipv4(
           attempt,
           ip,
       )
-    if ip and ip.startswith("10.0.1."):
+    if _ip_matches_expected(ip, subnet=subnet, expected_prefix=expected_prefix):
       return ip
     if time.time() >= deadline:
       break
