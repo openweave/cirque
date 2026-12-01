@@ -1660,6 +1660,83 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
           'ln -sfn /run/wpa_supplicant /var/run/wpa_supplicant', joined
       )
 
+  def test_flush_station_l3_state_does_not_self_kill_real_shell(self):
+    """Real sh -c execution of _flush_station_l3_state must not self-kill."""
+    captured = []
+    fake_container = SimpleNamespace(
+        exec_run=lambda cmd, **kw: captured.append(cmd)
+        or SimpleNamespace(exit_code=0, output=b'')
+    )
+    DockerVirtualWiFiManager._flush_station_l3_state(
+        fake_container, is_tap=False, old_ipv6_prefix='fd11:22::/64'
+    )
+    self.assertEqual(len(captured), 1)
+    flush_cmd = captured[0]
+    self.assertIn('pkill -9 -x dhcpcd 2>/dev/null || true', flush_cmd)
+    self.assertNotIn("pkill -9 -f 'dhcpcd.*wlan0'", flush_cmd)
+    self.assertTrue(flush_cmd.startswith('sh -c "') and flush_cmd.endswith('"'))
+    inner_script = flush_cmd[len('sh -c "') : -1]
+
+    with tempfile.TemporaryDirectory() as stub_dir:
+      for tool_name in ('dhcpcd', 'rm', 'ip'):
+        stub_path = os.path.join(stub_dir, tool_name)
+        with open(stub_path, 'w') as f:
+          f.write('#!/bin/sh\nexit 0\n')
+        os.chmod(stub_path, 0o755)
+      env = dict(os.environ)
+      env['PATH'] = f"{stub_dir}:{env.get('PATH', '')}"
+      proc = subprocess.run(
+          ['sh', '-c', f'{inner_script}; echo FLUSH_COMPLETED'],
+          env=env,
+          capture_output=True,
+          text=True,
+          timeout=10,
+      )
+    self.assertEqual(proc.returncode, 0, msg=f'stderr={proc.stderr!r}')
+    self.assertIn('FLUSH_COMPLETED', proc.stdout)
+
+  def test_connect_station_to_ap_flushes_l3_only_on_ap_switch(self):
+    """_flush_station_l3_state runs on cross-AP roam, not initial or same-AP."""
+    srv = VirtualWiFiServer(host='127.0.0.1')
+    srv.start()
+    self.addCleanup(srv.stop)
+    srv.register_ap('GUARD_AP_1', 'Pass1111', ap_id='ap_g1')
+    srv.register_ap('GUARD_AP_2', 'Pass2222', ap_id='ap_g2')
+    with tempfile.TemporaryDirectory() as td:
+      mgr = DockerVirtualWiFiManager(server=srv, runtime_dir=td)
+      self.addCleanup(mgr.stop_all)
+      exec_cmds = []
+      fake_node = SimpleNamespace(
+          container=SimpleNamespace(
+              id='cid_guard',
+              exec_run=lambda cmd, **kw: exec_cmds.append(str(cmd))
+              or SimpleNamespace(exit_code=0, output=b''),
+          ),
+          tap_interface='',
+          is_tap_station=False,
+      )
+      mgr.register_station('sta_guard', idx=5, is_ap=False)
+      mgr._station_nodes['sta_guard'] = fake_node
+
+      # 1. Initial association (prev_ap_id == ''): no L3 flush.
+      res1 = mgr.connect_station_to_ap('sta_guard', 'GUARD_AP_1', 'Pass1111')
+      self.assertTrue(res1['ok'])
+      self.assertNotIn('dhcpcd -k -4 wlan0', '\n'.join(exec_cmds))
+
+      # 2. Same-AP re-association (prev_ap_id == target_ap_id): no L3 flush.
+      exec_cmds.clear()
+      res2 = mgr.connect_station_to_ap('sta_guard', 'GUARD_AP_1', 'Pass1111')
+      self.assertTrue(res2['ok'])
+      self.assertNotIn('dhcpcd -k -4 wlan0', '\n'.join(exec_cmds))
+
+      # 3. Cross-AP switch (prev_ap_id != target_ap_id): L3 flush executes.
+      exec_cmds.clear()
+      res3 = mgr.connect_station_to_ap('sta_guard', 'GUARD_AP_2', 'Pass2222')
+      self.assertTrue(res3['ok'])
+      joined = '\n'.join(exec_cmds)
+      self.assertIn('dhcpcd -k -4 wlan0', joined)
+      self.assertIn('pkill -9 -x dhcpcd 2>/dev/null || true', joined)
+
 
 if __name__ == '__main__':
   unittest.main()

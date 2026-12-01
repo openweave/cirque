@@ -1075,7 +1075,20 @@ class VirtualHomeTopology:
             f'--method fi.w1.wpa_supplicant1.Interface.SelectNetwork {net_path}'
         ),
     )
+    transitional_states = (
+        'associating',
+        'authenticating',
+        'associated',
+        '4way_handshake',
+        'group_handshake',
+        'scanning',
+    )
     wpa_state = cls._read_wpa_state(cirque_home, node_id)
+    for _ in range(50):
+      if not any(s in wpa_state for s in transitional_states):
+        break
+      time.sleep(0.2)
+      wpa_state = cls._read_wpa_state(cirque_home, node_id)
     cls._exec_in_node(
         cirque_home,
         node_id,

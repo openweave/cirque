@@ -134,7 +134,35 @@ for node_container in "${DEV_CONTAINER}" "${CTRL_CONTAINER}"; do
       --object-path /fi/w1/wpa_supplicant1/Interfaces/0 \
       --method fi.w1.wpa_supplicant1.Interface.SelectNetwork \
       \"\${net_path}\"
-    (ip -4 addr show dev wlan0 | grep -q 'inet 10.0.1.') || dhcpcd wlan0
+    wpa_state=''
+    i=0
+    while [ \"\${i}\" -lt 50 ]; do
+      wpa_state=\$(gdbus call --system --dest fi.w1.wpa_supplicant1 \
+        --object-path /fi/w1/wpa_supplicant1/Interfaces/0 \
+        --method org.freedesktop.DBus.Properties.Get \
+        fi.w1.wpa_supplicant1.Interface State)
+      case \"\${wpa_state}\" in
+        *completed*) break ;;
+        *disconnected*) echo \"WPA2 association failed: \${wpa_state}\" >&2; exit 1 ;;
+      esac
+      i=\$((i + 1))
+      sleep 0.2
+    done
+    case \"\${wpa_state}\" in
+      *completed*) ;;
+      *) echo \"WPA2 association timed out: \${wpa_state}\" >&2; exit 1 ;;
+    esac
+    i=0
+    while [ \"\${i}\" -lt 20 ]; do
+      if ip -4 addr show dev wlan0 | grep -q 'inet 10.0.1.'; then
+        break
+      fi
+      if [ \"\${i}\" -eq 5 ]; then
+        dhcpcd -n -4 wlan0 || dhcpcd -b -4 --noipv4ll wlan0 || true
+      fi
+      i=\$((i + 1))
+      sleep 0.5
+    done
     ip addr show dev wlan0
   "
 done

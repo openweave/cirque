@@ -1826,7 +1826,7 @@ class DockerVirtualWiFiManager:
     cmds = [
         'dhcpcd -k -4 wlan0 2>/dev/null || true',
         'dhcpcd -k wlan0 2>/dev/null || true',
-        "pkill -9 -f 'dhcpcd.*wlan0' 2>/dev/null || true",
+        'pkill -9 -x dhcpcd 2>/dev/null || true',
         'rm -f /var/lib/dhcpcd/*wlan0* /run/dhcpcd*wlan0* '
         '/var/db/dhcpcd*wlan0* 2>/dev/null || true',
         'ip -4 addr flush dev wlan0 2>/dev/null || true',
@@ -2207,9 +2207,10 @@ class DockerVirtualWiFiManager:
             detach=True,
         )
       else:
-        self._flush_station_l3_state(
-            container, is_tap=False, old_ipv6_prefix=prev_v6_prefix
-        )
+        if prev_ap_id and prev_ap_id != target_ap_id:
+          self._flush_station_l3_state(
+              container, is_tap=False, old_ipv6_prefix=prev_v6_prefix
+          )
         cmds = [
             'sysctl -w net.ipv6.conf.vwifi_phy.disable_ipv6=1'
             ' >/dev/null 2>&1 || true',
