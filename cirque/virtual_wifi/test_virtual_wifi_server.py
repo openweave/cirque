@@ -813,6 +813,8 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
             GLib.Variant('(o)', (net_path,)),
         )
 
+    call(WPA_IFACE_PATH, ifc_i, 'SaveConfig', GLib.Variant('()', ()))
+    self.assertEqual(len(wpa._station_state['wifi0'].saved_networks), 2)
     self._exercise_wpa_dbus_properties(wpa, conn, net_path)
     wpa._station_state['wifi0']['current_network'] = net_path
     call(

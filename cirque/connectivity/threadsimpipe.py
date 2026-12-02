@@ -29,6 +29,7 @@ from cirque.capabilities.pcapcapability import (
     PcapCapability,
     ThreadRadioSniffer,
     ot_sim_radio_port,
+    sanitize_pcap_component,
 )
 from cirque.common.cirquelog import CirqueLog
 from cirque.common.taskrunner import TaskRunner
@@ -733,8 +734,9 @@ class ThreadSimPipe:
       entry = cls.__sniffers.get(self.petition_id)
       if entry is None:
         port_base = int(os.environ.get('PORT_BASE', OT_SIM_DEFAULT_PORT_BASE))
+        safe_petition = sanitize_pcap_component(self.petition_id, default='0')
         sniffer = ThreadRadioSniffer(
-            os.path.join(pcap_dir, 'thread_{}.pcap'.format(self.petition_id)),
+            os.path.join(pcap_dir, f'thread_{safe_petition}.pcap'),
             ot_sim_radio_port(port_offset, port_base=port_base),
         )
         try:

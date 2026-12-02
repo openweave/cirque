@@ -23,7 +23,6 @@ UNIX datagram ctrl_iface protocol consumed by unmodified Matter Linux
 # standard L2 data frames once 4-way handshake completes.
 """
 
-import copy
 from dataclasses import dataclass, field
 import logging
 import queue
@@ -764,7 +763,13 @@ class WpaSupplicantDbusService:
       st: _WpaStationState,
       invocation,
       params=None,
+      reply_fn: Optional[Callable[[object], None]] = None,
   ) -> None:
+    reply = (
+        reply_fn
+        if reply_fn is not None
+        else (invocation.return_value if invocation is not None else None)
+    )
     filter_ssids = self._extract_scan_filter_ssids(params)
     with self._lock:
       bss_paths = self._refresh_bsss_for_station(
@@ -779,13 +784,23 @@ class WpaSupplicantDbusService:
               'Scanning': GLib.Variant('b', True),
           },
       )
-    if invocation is not None:
-      invocation.return_value(GLib.Variant('()', ()))
+    if reply is not None:
+      reply(GLib.Variant('()', ()))
     self._schedule_scan_done(conn, station_id)
 
   def _handle_add_network(
-      self, conn, st: _WpaStationState, params, invocation
+      self,
+      conn,
+      st: _WpaStationState,
+      params,
+      invocation,
+      reply_fn: Optional[Callable[[object], None]] = None,
   ) -> None:
+    reply = (
+        reply_fn
+        if reply_fn is not None
+        else (invocation.return_value if invocation is not None else None)
+    )
     args_dict = params.unpack()[0] if params is not None else {}
     ssid_str = _decode_dbus_bytes_or_str(args_dict.get('ssid', ''))
     psk_str = _decode_dbus_bytes_or_str(args_dict.get('psk', ''))
@@ -804,11 +819,23 @@ class WpaSupplicantDbusService:
       self._emit_iface_props_changed(
           conn, {'Networks': GLib.Variant('ao', net_paths)}
       )
-    invocation.return_value(GLib.Variant('(o)', (net_path,)))
+    if reply is not None:
+      reply(GLib.Variant('(o)', (net_path,)))
 
   def _handle_remove_network(
-      self, conn, station_id: str, st: _WpaStationState, params, invocation
+      self,
+      conn,
+      station_id: str,
+      st: _WpaStationState,
+      params,
+      invocation,
+      reply_fn: Optional[Callable[[object], None]] = None,
   ) -> None:
+    reply = (
+        reply_fn
+        if reply_fn is not None
+        else (invocation.return_value if invocation is not None else None)
+    )
     net_path = params.unpack()[0]
     changed: Dict[str, object] = {}
     need_disconnect = False
@@ -830,11 +857,12 @@ class WpaSupplicantDbusService:
           changed['State'] = GLib.Variant('s', 'disconnected')
           changed['CurrentBSS'] = GLib.Variant('o', '/')
           need_disconnect = True
-    if need_disconnect:
+    if need_disconnect or (dseq and self._has_pending_l3_flush(station_id)):
       self._schedule_disconnect_cleanup(station_id, dseq)
     if conn is not None:
       self._emit_iface_props_changed(conn, changed)
-    invocation.return_value(GLib.Variant('()', ()))
+    if reply is not None:
+      reply(GLib.Variant('()', ()))
 
   def _complete_network_selection(
       self,
@@ -973,7 +1001,13 @@ class WpaSupplicantDbusService:
       invocation=None,
       *,
       force_async: bool = False,
+      reply_fn: Optional[Callable[[object], None]] = None,
   ) -> None:
+    reply = (
+        reply_fn
+        if reply_fn is not None
+        else (invocation.return_value if invocation is not None else None)
+    )
     with self._lock:
       for p, info in st.networks.items():
         info['enabled'] = p == net_path
@@ -982,20 +1016,22 @@ class WpaSupplicantDbusService:
       st.current_network = net_path
       st.connecting_net_path = net_path
       st.state = 'associating'
+      st.current_bss = '/'
     if conn is not None and GLib is not None:
       self._emit_iface_props_changed(
           conn,
           {
               'State': GLib.Variant('s', 'associating'),
               'CurrentNetwork': GLib.Variant('o', net_path),
+              'CurrentBSS': GLib.Variant('o', '/'),
           },
       )
     is_real_gio = (
         Gio is not None and isinstance(invocation, Gio.DBusMethodInvocation)
     )
     if force_async or is_real_gio:
-      if invocation is not None:
-        invocation.return_value(GLib.Variant('()', ()))
+      if reply is not None:
+        reply(GLib.Variant('()', ()))
 
       def _async_task() -> None:
         if self._is_op_current(station_id, my_seq):
@@ -1012,8 +1048,8 @@ class WpaSupplicantDbusService:
         self._complete_network_selection(
             conn, station_id, st, net_path, expected_seq=my_seq
         )
-    if invocation is not None:
-      invocation.return_value(GLib.Variant('()', ()))
+    if reply is not None:
+      reply(GLib.Variant('()', ()))
 
   def _dispatch_disconnect(
       self,
@@ -1023,14 +1059,20 @@ class WpaSupplicantDbusService:
       invocation=None,
       *,
       force_async: bool = False,
+      reply_fn: Optional[Callable[[object], None]] = None,
   ) -> None:
+    reply = (
+        reply_fn
+        if reply_fn is not None
+        else (invocation.return_value if invocation is not None else None)
+    )
     with self._lock:
       st.op_seq += 1
       dseq = st.op_seq
       st.connecting_net_path = ''
       st.state = 'disconnected'
       st.current_bss = '/'
-    self.docker_manager.server.disconnect_station(station_id)
+    self._begin_station_disconnect(station_id)
     if conn is not None and GLib is not None:
       self._emit_iface_props_changed(
           conn,
@@ -1043,8 +1085,8 @@ class WpaSupplicantDbusService:
         Gio is not None and isinstance(invocation, Gio.DBusMethodInvocation)
     )
     if force_async or is_real_gio:
-      if invocation is not None:
-        invocation.return_value(GLib.Variant('()', ()))
+      if reply is not None:
+        reply(GLib.Variant('()', ()))
 
       def _async_disc() -> None:
         if self._is_op_current(station_id, dseq):
@@ -1061,8 +1103,8 @@ class WpaSupplicantDbusService:
         self.docker_manager.disconnect_station(
             station_id, notify_listeners=False
         )
-    if invocation is not None:
-      invocation.return_value(GLib.Variant('()', ()))
+    if reply is not None:
+      reply(GLib.Variant('()', ()))
 
   @staticmethod
   def _first_enabled_network_path(st: _WpaStationState) -> str:
@@ -1075,8 +1117,23 @@ class WpaSupplicantDbusService:
         '',
     )
 
+  def _begin_station_disconnect(self, station_id: str) -> None:
+    if callable(
+        getattr(type(self.docker_manager), 'begin_station_disconnect', None)
+    ):
+      self.docker_manager.begin_station_disconnect(station_id)
+    else:
+      self.docker_manager.server.disconnect_station(station_id)
+
+  def _has_pending_l3_flush(self, station_id: str) -> bool:
+    if callable(
+        getattr(type(self.docker_manager), 'has_pending_l3_flush', None)
+    ):
+      return bool(self.docker_manager.has_pending_l3_flush(station_id))
+    return False
+
   def _schedule_disconnect_cleanup(self, station_id: str, dseq: int) -> None:
-    self.docker_manager.server.disconnect_station(station_id)
+    self._begin_station_disconnect(station_id)
     self._enqueue_station_op(
         station_id,
         lambda: (
@@ -1087,6 +1144,33 @@ class WpaSupplicantDbusService:
             else None
         ),
     )
+
+  @staticmethod
+  def _snapshot_saved_networks(st: _WpaStationState) -> List[Dict[str, object]]:
+    """Snapshots configured networks as plain-Python dicts (no GLib.Variant)."""
+    snapshot: List[Dict[str, object]] = []
+    for p in st.network_paths:
+      info = st.networks.get(p)
+      if info is None:
+        continue
+      entry: Dict[str, object] = {
+          'ssid': '' if info.get('ssid') is None else str(info.get('ssid')),
+          'psk': '' if info.get('psk') is None else str(info.get('psk')),
+          'bssid': '' if info.get('bssid') is None else str(info.get('bssid')),
+          'enabled': bool(info.get('enabled', False)),
+      }
+      for opt_key in (
+          'key_mgmt',
+          'proto',
+          'pairwise',
+          'group',
+          'scan_ssid',
+          'ieee80211w',
+      ):
+        if opt_key in info:
+          entry[opt_key] = str(info[opt_key])
+      snapshot.append(entry)
+    return snapshot
 
   def _handle_method_call(
       self,
@@ -1100,69 +1184,94 @@ class WpaSupplicantDbusService:
       *user_data: object,
   ) -> None:
     del sender, obj_path, user_data
-    with self._lock:
-      station_id = self._conn_station.get(id(conn), 'wifi0')
-      st = self._get_or_create_station_dict(station_id)
+    replied = False
 
-    if iface_name == 'fi.w1.wpa_supplicant1':
-      if method_name in ('GetInterface', 'CreateInterface'):
-        with self._lock:
-          self._refresh_bsss_for_station(conn, station_id)
-        invocation.return_value(GLib.Variant('(o)', (WPA_IFACE_PATH,)))
-        return
-      invocation.return_value(GLib.Variant('()', ()))
-      return
+    def _reply_value(val: object) -> None:
+      nonlocal replied
+      if invocation is not None and not replied:
+        replied = True
+        invocation.return_value(val)
 
-    if iface_name == 'fi.w1.wpa_supplicant1.Interface':
-      if method_name == 'Scan':
-        self._handle_scan_method(conn, station_id, st, invocation, params)
+    try:
+      with self._lock:
+        station_id = self._conn_station.get(id(conn), 'wifi0')
+        st = self._get_or_create_station_dict(station_id)
+
+      if iface_name == 'fi.w1.wpa_supplicant1':
+        if method_name in ('GetInterface', 'CreateInterface'):
+          with self._lock:
+            self._refresh_bsss_for_station(conn, station_id)
+          _reply_value(GLib.Variant('(o)', (WPA_IFACE_PATH,)))
+          return
+        _reply_value(GLib.Variant('()', ()))
         return
-      if method_name == 'AddNetwork':
-        self._handle_add_network(conn, st, params, invocation)
-        return
-      if method_name == 'RemoveNetwork':
-        self._handle_remove_network(conn, station_id, st, params, invocation)
-        return
-      if method_name == 'RemoveAllNetworks':
-        need_disc = False
-        dseq = 0
-        with self._lock:
-          st['networks'].clear()
-          st['network_paths'].clear()
-          st['current_network'] = '/'
-          st['connecting_net_path'] = ''
-          st['op_seq'] = int(st.get('op_seq', 0)) + 1
-          dseq = st['op_seq']
-          changed = {
-              'Networks': GLib.Variant('ao', []),
-              'CurrentNetwork': GLib.Variant('o', '/'),
-          }
-          if st['state'] != 'disconnected':
-            st['state'] = 'disconnected'
-            st['current_bss'] = '/'
-            changed['State'] = GLib.Variant('s', 'disconnected')
-            changed['CurrentBSS'] = GLib.Variant('o', '/')
-            need_disc = True
-        if need_disc:
-          self._schedule_disconnect_cleanup(station_id, dseq)
-        self._emit_iface_props_changed(conn, changed)
-        invocation.return_value(GLib.Variant('()', ()))
-        return
-      if method_name == 'SelectNetwork':
-        net_path = params.unpack()[0]
-        self._dispatch_select_network(
-            conn, station_id, st, net_path, invocation
-        )
-        return
-      if method_name == 'Disconnect':
-        self._dispatch_disconnect(conn, station_id, st, invocation)
-        return
-      if method_name == 'SaveConfig':
-        with self._lock:
-          st.saved_networks = copy.deepcopy(
-              [st.networks[p] for p in st.network_paths if p in st.networks]
+
+      if iface_name == 'fi.w1.wpa_supplicant1.Interface':
+        if method_name == 'Scan':
+          self._handle_scan_method(
+              conn, station_id, st, invocation, params, reply_fn=_reply_value
           )
-    invocation.return_value(GLib.Variant('()', ()))
+          return
+        if method_name == 'AddNetwork':
+          self._handle_add_network(
+              conn, st, params, invocation, reply_fn=_reply_value
+          )
+          return
+        if method_name == 'RemoveNetwork':
+          self._handle_remove_network(
+              conn, station_id, st, params, invocation, reply_fn=_reply_value
+          )
+          return
+        if method_name == 'RemoveAllNetworks':
+          need_disc = False
+          dseq = 0
+          with self._lock:
+            st['networks'].clear()
+            st['network_paths'].clear()
+            st['current_network'] = '/'
+            st['connecting_net_path'] = ''
+            st['op_seq'] = int(st.get('op_seq', 0)) + 1
+            dseq = st['op_seq']
+            changed = {
+                'Networks': GLib.Variant('ao', []),
+                'CurrentNetwork': GLib.Variant('o', '/'),
+            }
+            if st['state'] != 'disconnected':
+              st['state'] = 'disconnected'
+              st['current_bss'] = '/'
+              changed['State'] = GLib.Variant('s', 'disconnected')
+              changed['CurrentBSS'] = GLib.Variant('o', '/')
+              need_disc = True
+          if need_disc or self._has_pending_l3_flush(station_id):
+            self._schedule_disconnect_cleanup(station_id, dseq)
+          self._emit_iface_props_changed(conn, changed)
+          _reply_value(GLib.Variant('()', ()))
+          return
+        if method_name == 'SelectNetwork':
+          net_path = params.unpack()[0]
+          self._dispatch_select_network(
+              conn, station_id, st, net_path, invocation, reply_fn=_reply_value
+          )
+          return
+        if method_name == 'Disconnect':
+          self._dispatch_disconnect(
+              conn, station_id, st, invocation, reply_fn=_reply_value
+          )
+          return
+        if method_name == 'SaveConfig':
+          with self._lock:
+            st.saved_networks = self._snapshot_saved_networks(st)
+      _reply_value(GLib.Variant('()', ()))
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.exception(
+          'Unhandled error in D-Bus method %s.%s', iface_name, method_name
+      )
+      if invocation is not None and not replied:
+        replied = True
+        if callable(getattr(invocation, 'return_dbus_error', None)):
+          invocation.return_dbus_error(
+              'org.freedesktop.DBus.Error.Failed', str(exc)
+          )
 
   def _handle_ctrl_command(self, station_id: str, cmd_line: str) -> str:
     """Executes a wpa_supplicant ctrl_iface command against shared state."""
@@ -1238,15 +1347,7 @@ class WpaSupplicantDbusService:
     if verb == 'SAVE_CONFIG':
       with self._lock:
         st = self._get_or_create_station_dict(station_id)
-        st.saved_networks = [
-            {
-                'ssid': info.get('ssid', ''),
-                'bssid': info.get('bssid', ''),
-                'enabled': bool(info.get('enabled', False)),
-            }
-            for p in st.network_paths
-            if (info := st.networks.get(p)) is not None
-        ]
+        st.saved_networks = self._snapshot_saved_networks(st)
       return 'OK\n'
 
     return 'UNKNOWN COMMAND\n'
@@ -1450,7 +1551,7 @@ class WpaSupplicantDbusService:
             changed['State'] = GLib.Variant('s', 'disconnected')
             changed['CurrentBSS'] = GLib.Variant('o', '/')
           need_disc = True
-    if need_disc:
+    if need_disc or (dseq and self._has_pending_l3_flush(station_id)):
       self._schedule_disconnect_cleanup(station_id, dseq)
     if conn is not None and changed:
       self._emit_iface_props_changed(conn, changed)
@@ -1532,9 +1633,14 @@ class WpaSupplicantDbusService:
     bss_info = st['bsss'][obj_path]
     ssid = str(bss_info.get('ssid', ''))
     bssid = str(bss_info.get('bssid', ''))
+    bssid_bytes = (
+        [int(x, 16) for x in bssid.split(':')]
+        if bssid and ':' in bssid
+        else []
+    )
     bss_map = {
         'SSID': ('ay', list(ssid.encode('utf-8'))),
-        'BSSID': ('ay', [int(x, 16) for x in bssid.split(':')]),
+        'BSSID': ('ay', bssid_bytes),
         'Frequency': ('q', int(bss_info.get('frequency', 2437))),
         'Signal': ('n', int(bss_info.get('signal', -40))),
         'Rates': ('au', [54000000, 48000000, 36000000, 24000000]),
@@ -1571,19 +1677,25 @@ class WpaSupplicantDbusService:
       *user_data: object,
   ) -> object:
     del sender, user_data
-    with self._lock:
-      station_id = self._conn_station.get(id(conn), 'wifi0')
-      st = self._get_or_create_station_dict(station_id)
-      if iface_name == 'fi.w1.wpa_supplicant1' and prop_name == 'Interfaces':
-        return GLib.Variant('ao', [WPA_IFACE_PATH])
-      if iface_name == 'fi.w1.wpa_supplicant1.Interface':
-        return self._get_interface_property(
-            conn, station_id, st, str(prop_name)
-        )
-      if iface_name == 'fi.w1.wpa_supplicant1.BSS':
-        return self._get_bss_property(st, obj_path, str(prop_name))
-      if iface_name == 'fi.w1.wpa_supplicant1.Network':
-        return self._get_network_property(st, obj_path, str(prop_name))
+    try:
+      with self._lock:
+        station_id = self._conn_station.get(id(conn), 'wifi0')
+        st = self._get_or_create_station_dict(station_id)
+        if iface_name == 'fi.w1.wpa_supplicant1' and prop_name == 'Interfaces':
+          return GLib.Variant('ao', [WPA_IFACE_PATH])
+        if iface_name == 'fi.w1.wpa_supplicant1.Interface':
+          return self._get_interface_property(
+              conn, station_id, st, str(prop_name)
+          )
+        if iface_name == 'fi.w1.wpa_supplicant1.BSS':
+          return self._get_bss_property(st, obj_path, str(prop_name))
+        if iface_name == 'fi.w1.wpa_supplicant1.Network':
+          return self._get_network_property(st, obj_path, str(prop_name))
+        return None
+    except Exception:  # pylint: disable=broad-exception-caught
+      logger.exception(
+          'Unhandled error in D-Bus GetProperty %s.%s', iface_name, prop_name
+      )
       return None
 
   def _handle_set_property(
@@ -1597,13 +1709,19 @@ class WpaSupplicantDbusService:
       *user_data: object,
   ) -> bool:
     del sender, user_data
-    with self._lock:
-      station_id = self._conn_station.get(id(conn), 'wifi0')
-      st = self._get_or_create_station_dict(station_id)
-      if (
-          iface_name == 'fi.w1.wpa_supplicant1.Network'
-          and prop_name == 'Enabled'
-          and obj_path in st['networks']
-      ):
-        st['networks'][obj_path]['enabled'] = bool(value.unpack())
-      return True
+    try:
+      with self._lock:
+        station_id = self._conn_station.get(id(conn), 'wifi0')
+        st = self._get_or_create_station_dict(station_id)
+        if (
+            iface_name == 'fi.w1.wpa_supplicant1.Network'
+            and prop_name == 'Enabled'
+            and obj_path in st['networks']
+        ):
+          st['networks'][obj_path]['enabled'] = bool(value.unpack())
+        return True
+    except Exception:  # pylint: disable=broad-exception-caught
+      logger.exception(
+          'Unhandled error in D-Bus SetProperty %s.%s', iface_name, prop_name
+      )
+      return False

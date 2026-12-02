@@ -52,6 +52,8 @@ from cirque.capabilities.pcapcapability import (
     compute_ble_crc24,
     is_valid_connection_access_address,
     ot_sim_radio_port,
+    sanitize_pcap_component,
+    sanitize_pcap_filename,
 )
 from cirque.connectivity.threadsimpipe import ThreadSimPipe
 from cirque.pcap.summarize_pcap import (
@@ -252,6 +254,65 @@ class TestPcapCapability(unittest.TestCase):
     self.assertEqual(len(cap._node_writers), 2)
     cap.disable_capability(node)
     self.assertEqual(len(cap._node_writers), 0)
+
+  def test_sanitize_pcap_component_and_filename(self):
+    """Verifies cross-platform PCAP filename sanitization and containment."""
+    self.assertEqual(
+        sanitize_pcap_component('dhcp_server:ap1'), 'dhcp_server_ap1'
+    )
+    self.assertEqual(sanitize_pcap_component('ra_server:ap1'), 'ra_server_ap1')
+    self.assertEqual(
+        sanitize_pcap_filename('wifi_dhcp_server:ap1.pcap'),
+        'wifi_dhcp_server_ap1.pcap',
+    )
+    self.assertEqual(
+        sanitize_pcap_filename('../../etc/passwd:0.pcap'),
+        'etc_passwd_0.pcap',
+    )
+    self.assertEqual(sanitize_pcap_component('..'), 'unknown')
+    self.assertEqual(sanitize_pcap_component('.'), 'unknown')
+    self.assertEqual(sanitize_pcap_component(''), 'unknown')
+    dirty = 'a"b:c<d>e|f*g?h\ri\nj/k\\l..m'
+    cleaned = sanitize_pcap_filename(dirty + '.pcap')
+    for bad_ch in '":<>|*?\r\n/\\':
+      self.assertNotIn(bad_ch, cleaned)
+    self.assertNotIn('..', cleaned)
+    self.assertTrue(cleaned.endswith('.pcap'))
+
+  def test_get_or_create_writer_and_enable_capability_sanitized(self):
+    """Verifies writer path containment and sanitized capability filenames."""
+    try:
+      w1 = PcapCapability.get_or_create_writer(
+          self.temp_dir, 'wifi_dhcp_server:ap1.pcap', dlt=DLT_EN10MB
+      )
+      w2 = PcapCapability.get_or_create_writer(
+          self.temp_dir, '../../sub/wifi_dhcp_server:ap1.pcap', dlt=DLT_EN10MB
+      )
+      real_dir = os.path.realpath(self.temp_dir)
+      self.assertEqual(os.path.commonpath([real_dir, w1.filepath]), real_dir)
+      self.assertEqual(os.path.commonpath([real_dir, w2.filepath]), real_dir)
+      self.assertEqual(
+          os.path.basename(w1.filepath), 'wifi_dhcp_server_ap1.pcap'
+      )
+      self.assertEqual(
+          os.path.basename(w2.filepath), 'sub_wifi_dhcp_server_ap1.pcap'
+      )
+
+      cap = PcapCapability(pcap_dir=self.temp_dir, bt=True, wifi=True)
+
+      class ColonNode:
+        id = 'node:ap1/0'
+
+      cap.enable_capability(ColonNode())
+      created = sorted(os.listdir(self.temp_dir))
+      self.assertIn('wifi_node_ap1_0.pcap', created)
+      self.assertIn('bt_hci_node_ap1_0.pcap', created)
+      for fname in created:
+        for bad_ch in '":<>|*?\r\n':
+          self.assertNotIn(bad_ch, fname)
+      cap.disable_capability(ColonNode())
+    finally:
+      PcapCapability.close_all_writers()
 
   def test_ble_crc24_known_vector(self):
     """Verifies BLE CRC-24 calculation against reference spec derivation.

@@ -11,16 +11,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for wpa_dbus_daemon scan filter edge cases."""
+"""Unit tests for wpa_dbus_daemon scan filter, SaveConfig, and D-Bus guards."""
 
+import copy
+import json
+import os
+import pickle
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 from cirque.virtual_wifi.docker_wifi_bridge import DockerVirtualWiFiManager
 from cirque.virtual_wifi.server import VirtualWiFiServer
-from cirque.virtual_wifi.wpa_dbus_daemon import _WpaStationState, WpaSupplicantDbusService
-from gi.repository import GLib
+from cirque.virtual_wifi.wpa_dbus_daemon import (
+    WPA_IFACE_PATH,
+    _WpaStationState,
+    WpaSupplicantDbusService,
+)
+from gi.repository import Gio, GLib
 
 
 class TestWpaDbusDaemonEdges(unittest.TestCase):
@@ -104,6 +114,261 @@ class TestWpaDbusDaemonEdges(unittest.TestCase):
         self.assertEqual(len(st.bss_paths), 2)
 
 
+class _RecordingInvocation:
+  """Zero-mock D-Bus invocation double recording replies and errors."""
+
+  def __init__(self):
+    self.values = []
+    self.errors = []
+
+  def return_value(self, val):
+    self.values.append(val)
+
+  def return_dbus_error(self, name, message):
+    self.errors.append((name, message))
+
+
+class TestWpaDbusDaemonSaveConfigAndErrorGuard(unittest.TestCase):
+  """Zero-mock regression tests for SaveConfig and D-Bus exception guards."""
+
+  def setUp(self):
+    super().setUp()
+    self.temp_dir = tempfile.mkdtemp(prefix='vwifi_edges_')
+    self.server = VirtualWiFiServer(host='127.0.0.1')
+    self.server.register_ap(ssid='HomeSSID', psk='HomePass123', ap_id='ap1')
+    self.docker_manager = DockerVirtualWiFiManager(
+        server=self.server, runtime_dir=self.temp_dir
+    )
+    self.service = WpaSupplicantDbusService(docker_manager=self.docker_manager)
+
+  def tearDown(self):
+    self.service.stop()
+    self.docker_manager.stop_all()
+    self.server.stop()
+    shutil.rmtree(self.temp_dir, ignore_errors=True)
+    super().tearDown()
+
+  def _start_real_dbus(self):
+    dbus_dir = self.docker_manager.get_container_dbus_dir('wifi0')
+    bus_sock = os.path.join(dbus_dir, 'system_bus_socket')
+    proc = subprocess.Popen([
+        'dbus-daemon',
+        '--session',
+        f'--address=unix:path={bus_sock}',
+        '--nofork',
+        '--nopidfile',
+    ])
+    return bus_sock, proc
+
+  def test_save_config_after_add_network_with_glib_variant_and_real_dbus(self):
+    """Verifies D-Bus SaveConfig & SAVE_CONFIG snapshot plain Python dicts."""
+    iface = 'fi.w1.wpa_supplicant1.Interface'
+    bus_sock, proc = self._start_real_dbus()
+    client = None
+    try:
+      self.assertTrue(
+          self.service.attach_container_bus('wifi0', bus_sock, timeout_s=3.0)
+      )
+      flags = (
+          Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+          | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+      )
+      client = Gio.DBusConnection.new_for_address_sync(
+          f'unix:path={bus_sock}', flags, None, None
+      )
+
+      add_res = client.call_sync(
+          'fi.w1.wpa_supplicant1',
+          WPA_IFACE_PATH,
+          iface,
+          'AddNetwork',
+          GLib.Variant(
+              '(a{sv})',
+              ({
+                  'ssid': GLib.Variant('s', 'HomeSSID'),
+                  'psk': GLib.Variant('s', 'HomePass123'),
+                  'bssid': GLib.Variant('s', '02:00:00:00:01:01'),
+              },),
+          ),
+          GLib.VariantType('(o)'),
+          Gio.DBusCallFlags.NONE,
+          3000,
+          None,
+      )
+      net_path = add_res.unpack()[0]
+      st = self.service._get_or_create_station_dict('wifi0')
+      self.assertIsInstance(
+          st.networks[net_path]['properties']['ssid'], GLib.Variant
+      )
+
+      save_res = client.call_sync(
+          'fi.w1.wpa_supplicant1',
+          WPA_IFACE_PATH,
+          iface,
+          'SaveConfig',
+          GLib.Variant('()', ()),
+          GLib.VariantType('()'),
+          Gio.DBusCallFlags.NONE,
+          3000,
+          None,
+      )
+      self.assertEqual(save_res.unpack(), ())
+      dbus_saved = list(st.saved_networks)
+      self.assertEqual(len(dbus_saved), 1)
+      self.assertEqual(dbus_saved[0]['ssid'], 'HomeSSID')
+      self.assertEqual(dbus_saved[0]['psk'], 'HomePass123')
+      self.assertEqual(dbus_saved[0]['bssid'], '02:00:00:00:01:01')
+      self.assertIs(dbus_saved[0]['enabled'], True)
+      self.assertNotIn('properties', dbus_saved[0])
+
+      # Must survive deepcopy, pickle, and json serialization cleanly.
+      self.assertEqual(copy.deepcopy(dbus_saved), dbus_saved)
+      self.assertEqual(pickle.loads(pickle.dumps(dbus_saved)), dbus_saved)
+      self.assertEqual(json.loads(json.dumps(dbus_saved)), dbus_saved)
+
+      # ctrl_iface SAVE_CONFIG reuses the same snapshot helper and ignores
+      # stale paths absent from st.networks.
+      self.assertEqual(
+          self.service._handle_ctrl_command(
+              'wifi0', 'SET_NETWORK 0 key_mgmt WPA-PSK'
+          ),
+          'OK\n',
+      )
+      st.network_paths.append(f'{WPA_IFACE_PATH}/Networks/999')
+      st.saved_networks = []
+      self.assertEqual(
+          self.service._handle_ctrl_command('wifi0', 'SAVE_CONFIG'), 'OK\n'
+      )
+      expected = dict(dbus_saved[0], key_mgmt='WPA-PSK')
+      self.assertEqual(st.saved_networks, [expected])
+    finally:
+      if client is not None:
+        client.close_sync(None)
+      self.service.stop()
+      proc.terminate()
+      proc.wait(timeout=3)
+
+  def test_unhandled_exception_returns_dbus_error_over_real_bus(self):
+    """Verifies unhandled method errors send return_dbus_error over D-Bus."""
+    iface = 'fi.w1.wpa_supplicant1.Interface'
+    bus_sock, proc = self._start_real_dbus()
+    client = None
+    try:
+      self.assertTrue(
+          self.service.attach_container_bus('wifi0', bus_sock, timeout_s=3.0)
+      )
+      flags = (
+          Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+          | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+      )
+      client = Gio.DBusConnection.new_for_address_sync(
+          f'unix:path={bus_sock}', flags, None, None
+      )
+
+      # Corrupt _snapshot_saved_networks on this instance to trigger a handler
+      # error after D-Bus method dispatch begins.
+      def _boom(*_args, **_kwargs):
+        raise RuntimeError('simulated dbus handler failure')
+
+      self.service._snapshot_saved_networks = _boom
+      with self.assertRaises(GLib.Error) as ctx:
+        client.call_sync(
+            'fi.w1.wpa_supplicant1',
+            WPA_IFACE_PATH,
+            iface,
+            'SaveConfig',
+            GLib.Variant('()', ()),
+            GLib.VariantType('()'),
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+      self.assertIn('org.freedesktop.DBus.Error.Failed', ctx.exception.message)
+      self.assertIn('simulated dbus handler failure', ctx.exception.message)
+    finally:
+      if client is not None:
+        client.close_sync(None)
+      self.service.stop()
+      proc.terminate()
+      proc.wait(timeout=3)
+
+  def test_post_reply_exception_does_not_double_reply(self):
+    """Verifies exceptions after return_value do not call return_dbus_error."""
+    iface = 'fi.w1.wpa_supplicant1.Interface'
+    inv = _RecordingInvocation()
+
+    def _post_reply_boom(*_args, **_kwargs):
+      raise RuntimeError('post-reply failure')
+
+    self.service._schedule_scan_done = _post_reply_boom
+    with self.assertLogs('VirtualWiFiWpaDbus', level='ERROR') as logs:
+      self.service._handle_method_call(
+          None,
+          ':1.1',
+          WPA_IFACE_PATH,
+          iface,
+          'Scan',
+          GLib.Variant('(a{sv})', ({},)),
+          inv,
+      )
+    self.assertEqual(len(inv.values), 1)
+    self.assertEqual(inv.errors, [])
+    self.assertTrue(any('post-reply failure' in msg for msg in logs.output))
+
+    # Also verify pre-reply exception calls return_dbus_error exactly once.
+    inv2 = _RecordingInvocation()
+    self.service._handle_method_call(
+        None,
+        ':1.1',
+        WPA_IFACE_PATH,
+        iface,
+        'SelectNetwork',
+        GLib.Variant('()', ()),
+        inv2,
+    )
+    self.assertEqual(inv2.values, [])
+    self.assertEqual(len(inv2.errors), 1)
+    self.assertEqual(inv2.errors[0][0], 'org.freedesktop.DBus.Error.Failed')
+
+  def test_property_handler_exception_guards(self):
+    """Verifies GetProperty and SetProperty handlers guard exceptions."""
+    st = self.service._get_or_create_station_dict('wifi0')
+    bpath = f'{WPA_IFACE_PATH}/BSSs/0'
+    st.bsss[bpath] = {'ssid': 'EmptyBssidAP', 'bssid': ''}
+    bssid_var = self.service._handle_get_property(
+        None, ':1.1', bpath, 'fi.w1.wpa_supplicant1.BSS', 'BSSID'
+    )
+    self.assertIsNotNone(bssid_var)
+    self.assertEqual(list(bssid_var.unpack()), [])
+
+    def _prop_boom(*_args, **_kwargs):
+      raise RuntimeError('property getter boom')
+
+    self.service._get_interface_property = _prop_boom
+    with self.assertLogs('VirtualWiFiWpaDbus', level='ERROR'):
+      self.assertIsNone(
+          self.service._handle_get_property(
+              None,
+              ':1.1',
+              WPA_IFACE_PATH,
+              'fi.w1.wpa_supplicant1.Interface',
+              'State',
+          )
+      )
+
+    net_path = f'{WPA_IFACE_PATH}/Networks/0'
+    st.networks[net_path] = {'ssid': 'Test', 'enabled': True}
+    with self.assertLogs('VirtualWiFiWpaDbus', level='ERROR'):
+      ok = self.service._handle_set_property(
+          None,
+          ':1.1',
+          net_path,
+          'fi.w1.wpa_supplicant1.Network',
+          'Enabled',
+          object(),
+      )
+    self.assertFalse(ok)
+    self.assertTrue(st.networks[net_path]['enabled'])
 
 
 if __name__ == '__main__':

@@ -144,6 +144,57 @@ class TestVirtualWiFiPcap(unittest.TestCase):
         ok, msg = verify_pcap_with_tshark(p)
         self.assertTrue(ok, f'tshark failed on {p}: {msg}')
 
+  def test_sanitized_station_pcap_filenames_and_collision_disambiguation(self):
+    """Regression: colon station IDs sanitize cleanly without collisions."""
+    for sid in (
+        'dhcp_server:ap0',
+        'dhcp_server:ap1',
+        'ra_server:ap0',
+        'ra_server:ap1',
+    ):
+      self.server.register_station(sid, is_ap_bridge=False)
+
+    files = set(os.listdir(self.temp_dir))
+    for expected in (
+        'wifi_dhcp_server_ap0.pcap',
+        'wifi_dhcp_server_ap1.pcap',
+        'wifi_ra_server_ap0.pcap',
+        'wifi_ra_server_ap1.pcap',
+    ):
+      self.assertIn(expected, files)
+      full_path = os.path.join(self.temp_dir, expected)
+      self.assertEqual(summarize_pcap(full_path)['dlt'], 1)
+
+    for fname in files:
+      for bad_ch in '":<>|*?\r\n':
+        self.assertNotIn(bad_ch, fname)
+
+    # Active-path collision check: 'a:b' vs 'a_b' must not share one file.
+    self.server.register_station('a:b')
+    self.server.register_station('a_b')
+    w_colon = self.server._get_or_create_sta_pcap_writer('a:b')
+    w_under = self.server._get_or_create_sta_pcap_writer('a_b')
+    self.assertNotEqual(w_colon.filepath, w_under.filepath)
+    eth_a = b'\x02\x00\x00\x00\x01\x01\x02\x00\x00\x00\x02\x01\x08\x00AAAA'
+    eth_b = b'\x02\x00\x00\x00\x01\x02\x02\x00\x00\x00\x02\x02\x08\x00BBBB'
+    w_colon.write_frame(eth_a)
+    w_under.write_frame(eth_b)
+    self.assertEqual(
+        [r[1] for r in read_pcap_records(w_colon.filepath)], [eth_a]
+    )
+    self.assertEqual(
+        [r[1] for r in read_pcap_records(w_under.filepath)], [eth_b]
+    )
+
+    # Re-enabling PCAP in a fresh directory keeps distinct sanitized files.
+    new_dir = tempfile.mkdtemp(prefix='cirque_wifi_pcap_re_')
+    self.addCleanup(shutil.rmtree, new_dir, True)
+    self.server.enable_pcap(new_dir)
+    new_files = set(os.listdir(new_dir))
+    self.assertIn('wifi_dhcp_server_ap1.pcap', new_files)
+    self.assertIn('wifi_ra_server_ap1.pcap', new_files)
+    self.assertEqual(len(new_files), len(files) + 2)
+
 
 if __name__ == '__main__':
   unittest.main()

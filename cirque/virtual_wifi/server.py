@@ -19,6 +19,7 @@ and gated L2 Ethernet frame switching between Docker containers.
 """
 
 from dataclasses import asdict, dataclass, field
+import hashlib
 import ipaddress
 import json
 import logging
@@ -480,21 +481,41 @@ class VirtualWiFiServer:
             dlt=DLT_EN10MB,
         )
       for sta_id in self._stations:
-        if sta_id not in self._pcap_sta_writers:
-          self._pcap_sta_writers[sta_id] = PcapWriter(
-              os.path.join(self.pcap_dir, f'wifi_{sta_id}.pcap'),
-              dlt=DLT_EN10MB,
-          )
+        self._get_or_create_sta_pcap_writer(sta_id)
 
   def _get_or_create_sta_pcap_writer(self, station_id: str):
     if not self.pcap_dir or not station_id:
       return None
     with self._lock:
       if station_id not in self._pcap_sta_writers:
-        from cirque.capabilities.pcapcapability import DLT_EN10MB, PcapWriter
+        from cirque.capabilities.pcapcapability import (
+            DLT_EN10MB,
+            PcapWriter,
+            sanitize_pcap_component,
+        )
 
+        safe_id = sanitize_pcap_component(station_id, default='station')
+        used_paths = {
+            os.path.realpath(w.filepath)
+            for sid, w in self._pcap_sta_writers.items()
+            if (
+                sid != station_id
+                and w is not None
+                and getattr(w, 'filepath', '')
+            )
+        }
+        for fixed_w in (self._pcap_medium_writer, self._pcap_ap_writer):
+          if fixed_w is not None and getattr(fixed_w, 'filepath', ''):
+            used_paths.add(os.path.realpath(fixed_w.filepath))
+        real_dir = os.path.realpath(self.pcap_dir)
+        filename = f'wifi_{safe_id}.pcap'
+        candidate_path = os.path.realpath(os.path.join(real_dir, filename))
+        if candidate_path in used_paths:
+          digest = hashlib.sha256(station_id.encode('utf-8')).hexdigest()[:6]
+          filename = f'wifi_{safe_id}_{digest}.pcap'
+          candidate_path = os.path.realpath(os.path.join(real_dir, filename))
         self._pcap_sta_writers[station_id] = PcapWriter(
-            os.path.join(self.pcap_dir, f'wifi_{station_id}.pcap'),
+            candidate_path,
             dlt=DLT_EN10MB,
         )
       return self._pcap_sta_writers[station_id]

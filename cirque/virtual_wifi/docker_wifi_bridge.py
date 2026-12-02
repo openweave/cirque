@@ -36,7 +36,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 from cirque.common.docker_transport import (
     UnixToTcpProxy,
@@ -1101,6 +1101,9 @@ class DockerVirtualWiFiManager:
     self._station_ips: Dict[str, Tuple[str, str]] = {}
     self._station_indices: Dict[str, int] = {}
     self._station_is_ap: Dict[str, bool] = {}
+    self._station_last_l3: Dict[str, Tuple[str, str]] = {}
+    self._pending_l3_flush: Set[str] = set()
+    self._l3_disconnect_gen: Dict[str, int] = {}
     self._ap_leases: Dict[Tuple[str, str], Tuple[str, str]] = {}
     self._deferred_auto_connect: Dict[str, Dict[str, object]] = {}
     self._extra_wpa_dirs: List[str] = []
@@ -1662,6 +1665,10 @@ class DockerVirtualWiFiManager:
       if reg_v6:
         cmds.append(f'ip -6 addr replace {reg_v6}/{v6_plen} dev wlan0 nodad')
     else:
+      with self._lock:
+        self._station_last_l3.pop(station_id, None)
+        self._pending_l3_flush.discard(station_id)
+        self._l3_disconnect_gen.pop(station_id, None)
       cmds.append(
           'if [ ! -L /var/run ]; then '
           'rm -rf /var/run/wpa_supplicant 2>/dev/null || true; '
@@ -1870,15 +1877,21 @@ class DockerVirtualWiFiManager:
         }
       ipv4_addr, ipv6_addr = station_ips
       station_idx = self._station_indices.get(station_id)
+      last_ap_id, last_v6_prefix = self._station_last_l3.get(
+          station_id, ('', '')
+      )
+      was_pending_flush = station_id in self._pending_l3_flush
+      disconnect_gen = self._l3_disconnect_gen.get(station_id, 0)
     st = self.server.get_station(station_id)
     if st is None:
       st = self.server.register_station(station_id)
     station_mac = st.mac_addr
-    prev_ap_id = getattr(st, 'associated_ap_id', '')
-    if not isinstance(prev_ap_id, str):
-      prev_ap_id = ''
-    prev_v6_prefix = ''
-    if prev_ap_id:
+    cur_ap_id = getattr(st, 'associated_ap_id', '')
+    if not isinstance(cur_ap_id, str):
+      cur_ap_id = ''
+    prev_ap_id = last_ap_id or cur_ap_id
+    prev_v6_prefix = last_v6_prefix
+    if not prev_v6_prefix and prev_ap_id:
       prev_ap = next(
           (a for a in self.server.list_aps() if a.ap_id == prev_ap_id), None
       )
@@ -1889,6 +1902,27 @@ class DockerVirtualWiFiManager:
         getattr(docker_node, 'container', None) if docker_node else None
     )
     is_tap = self._is_tap_node(docker_node)
+
+    def _clear_pending_l3_on_match() -> None:
+      with self._lock:
+        if self._l3_disconnect_gen.get(station_id, 0) == disconnect_gen:
+          self._pending_l3_flush.discard(station_id)
+          self._station_last_l3.pop(station_id, None)
+
+    def _abort_pre_handshake(reason: str) -> Dict[str, object]:
+      if was_pending_flush:
+        with self._lock:
+          self._station_ips[station_id] = ('', '')
+        if docker_node is not None:
+          docker_node.wifi_ipv4 = ''
+          docker_node.wifi_ipv6 = ''
+        if container is not None:
+          self._flush_station_l3_state(
+              container, is_tap=is_tap, old_ipv6_prefix=prev_v6_prefix
+          )
+        _clear_pending_l3_on_match()
+      return {'ok': False, 'reason': reason, 'status_code': 1}
+
     if container is not None and isinstance(
         getattr(container, 'id', None), str
     ):
@@ -1911,7 +1945,7 @@ class DockerVirtualWiFiManager:
       time.sleep(0.02)
     except OSError as e:
       logger.error('Failed to connect to data port for %s: %s', station_id, e)
-      return {'ok': False, 'reason': 'data_socket_failed', 'status_code': 1}
+      return _abort_pre_handshake('data_socket_failed')
 
     # Step 2: Send CONNECT RPC on control_port (zero PSK leakage)
     try:
@@ -1931,30 +1965,24 @@ class DockerVirtualWiFiManager:
         resp_line = ctrl_sock.makefile('r', encoding='utf-8').readline()
         if not resp_line:
           data_sock.close()
-          return {
-              'ok': False,
-              'reason': 'control_socket_eof',
-              'status_code': 1,
-          }
+          return _abort_pre_handshake('control_socket_eof')
         ctrl_resp = json.loads(resp_line)
     except Exception as e:
       data_sock.close()
       logger.error('Failed to send CONNECT RPC for %s: %s', station_id, e)
-      return {'ok': False, 'reason': 'control_rpc_failed', 'status_code': 1}
+      return _abort_pre_handshake('control_rpc_failed')
 
     if not ctrl_resp.get('ok'):
       data_sock.close()
-      return {
-          'ok': False,
-          'reason': ctrl_resp.get('reason', 'connect_rejected'),
-          'status_code': 1,
-      }
+      return _abort_pre_handshake(
+          ctrl_resp.get('reason', 'connect_rejected')
+      )
 
     target_ap = ctrl_resp.get('ap', {})
     ap_bssid = target_ap.get('bssid', '')
     if not ap_bssid:
       data_sock.close()
-      return {'ok': False, 'reason': 'missing_ap_bssid', 'status_code': 1}
+      return _abort_pre_handshake('missing_ap_bssid')
 
     # Step 3: Initialize station-side Wpa2SupplicantStateMachine
     supplicant_frames: List[bytes] = []
@@ -1994,7 +2022,7 @@ class DockerVirtualWiFiManager:
 
     def _abort_handshake(reason: str) -> Dict[str, object]:
       data_sock.close()
-      if prev_ap_id:
+      if prev_ap_id or was_pending_flush:
         with self._lock:
           self._station_ips[station_id] = ('', '')
         if docker_node is not None:
@@ -2004,6 +2032,7 @@ class DockerVirtualWiFiManager:
           self._flush_station_l3_state(
               container, is_tap=is_tap, old_ipv6_prefix=prev_v6_prefix
           )
+        _clear_pending_l3_on_match()
       if on_state_change:
         on_state_change('disconnected')
       elif notify_listeners:
@@ -2207,7 +2236,10 @@ class DockerVirtualWiFiManager:
             detach=True,
         )
       else:
-        if prev_ap_id and prev_ap_id != target_ap_id:
+        need_l3_flush = was_pending_flush or (
+            bool(prev_ap_id) and prev_ap_id != target_ap_id
+        )
+        if need_l3_flush:
           self._flush_station_l3_state(
               container, is_tap=False, old_ipv6_prefix=prev_v6_prefix
           )
@@ -2245,6 +2277,14 @@ class DockerVirtualWiFiManager:
       if not is_tap:
         self.start_station_dhcpcd(station_id)
 
+    with self._lock:
+      if target_ap_id:
+        self._station_last_l3[station_id] = (target_ap_id, str(net6))
+      else:
+        self._station_last_l3.pop(station_id, None)
+      if self._l3_disconnect_gen.get(station_id, 0) == disconnect_gen:
+        self._pending_l3_flush.discard(station_id)
+
     if on_state_change:
       on_state_change('completed')
     elif notify_listeners:
@@ -2264,29 +2304,82 @@ class DockerVirtualWiFiManager:
         },
     }
 
-  def disconnect_station(
-      self, station_id: str, *, notify_listeners: bool = True
-  ) -> None:
+  def _resolve_station_l3_context(
+      self, station_id: str
+  ) -> Tuple[str, str, str]:
+    """Reads live server association and state without holding self._lock."""
     st = (
         self.server.get_station(station_id)
         if hasattr(self.server, 'get_station')
         else None
     )
-    prev_ap_id = (
+    cur_ap_id = (
         st.associated_ap_id
         if st is not None and isinstance(st.associated_ap_id, str)
         else ''
     )
-    prev_v6_prefix = ''
-    if prev_ap_id and hasattr(self.server, 'list_aps'):
+    cur_state = (
+        getattr(st, 'state', 'disconnected')
+        if st is not None
+        else 'disconnected'
+    )
+    cur_v6_prefix = ''
+    if cur_ap_id and hasattr(self.server, 'list_aps'):
+      cur_ap = next(
+          (a for a in self.server.list_aps() if a.ap_id == cur_ap_id), None
+      )
+      if cur_ap is not None:
+        cur_v6_prefix = cur_ap.ipv6_prefix
+    return cur_ap_id, cur_v6_prefix, str(cur_state or 'disconnected')
+
+  def has_pending_l3_flush(self, station_id: str) -> bool:
+    """Returns True if a prior disconnect still owes an L3 flush."""
+    with self._lock:
+      return station_id in self._pending_l3_flush
+
+  def begin_station_disconnect(self, station_id: str) -> None:
+    """Snapshots L3 context and marks pending flush before server teardown."""
+    cur_ap_id, cur_v6_prefix, cur_state = self._resolve_station_l3_context(
+        station_id
+    )
+    with self._lock:
+      existing_ap_id, existing_v6_prefix = self._station_last_l3.get(
+          station_id, ('', '')
+      )
+      if cur_ap_id:
+        if station_id in self._pending_l3_flush and existing_ap_id:
+          last_ap_id = existing_ap_id
+        else:
+          last_ap_id = cur_ap_id
+          self._station_last_l3[station_id] = (cur_ap_id, cur_v6_prefix)
+      else:
+        last_ap_id = existing_ap_id
+      if last_ap_id or cur_state != 'disconnected':
+        self._pending_l3_flush.add(station_id)
+      self._l3_disconnect_gen[station_id] = (
+          self._l3_disconnect_gen.get(station_id, 0) + 1
+      )
+    self.server.disconnect_station(station_id)
+
+  def disconnect_station(
+      self, station_id: str, *, notify_listeners: bool = True
+  ) -> None:
+    cur_ap_id, cur_v6_prefix, _ = self._resolve_station_l3_context(station_id)
+    with self._lock:
+      last_ap_id, last_v6_prefix = self._station_last_l3.get(
+          station_id, ('', '')
+      )
+      disconnect_gen = self._l3_disconnect_gen.get(station_id, 0)
+      docker_node = self._station_nodes.get(station_id)
+    prev_ap_id = cur_ap_id or last_ap_id
+    prev_v6_prefix = cur_v6_prefix or last_v6_prefix
+    if not prev_v6_prefix and prev_ap_id and hasattr(self.server, 'list_aps'):
       prev_ap = next(
           (a for a in self.server.list_aps() if a.ap_id == prev_ap_id), None
       )
       if prev_ap is not None:
         prev_v6_prefix = prev_ap.ipv6_prefix
     self.server.disconnect_station(station_id)
-    with self._lock:
-      docker_node = self._station_nodes.get(station_id)
     if docker_node is not None:
       docker_node.wifi_ipv4 = ''
       docker_node.wifi_ipv6 = ''
@@ -2296,6 +2389,10 @@ class DockerVirtualWiFiManager:
         is_tap=self._is_tap_node(docker_node),
         old_ipv6_prefix=prev_v6_prefix,
     )
+    with self._lock:
+      if self._l3_disconnect_gen.get(station_id, 0) == disconnect_gen:
+        self._pending_l3_flush.discard(station_id)
+        self._station_last_l3.pop(station_id, None)
     if notify_listeners:
       self._notify_station_state(station_id, 'disconnected', {})
 
@@ -2305,6 +2402,9 @@ class DockerVirtualWiFiManager:
       self._station_ips.pop(station_id, None)
       self._station_indices.pop(station_id, None)
       self._station_is_ap.pop(station_id, None)
+      self._station_last_l3.pop(station_id, None)
+      self._pending_l3_flush.discard(station_id)
+      self._l3_disconnect_gen.pop(station_id, None)
     self.server.unregister_station(station_id)
 
   def start_station_dhcpcd(self, station_id: str) -> bool:
