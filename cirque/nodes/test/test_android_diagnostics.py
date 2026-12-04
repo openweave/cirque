@@ -22,7 +22,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from cirque.nodes.android_diagnostics import _is_adb_device_online
 from cirque.nodes.android_diagnostics import _save_android_screen_recordings
+from cirque.nodes.android_diagnostics import CMD_LOGCAT_BOUNDED
 from cirque.nodes.android_diagnostics import save_android_emulator_diagnostics
 
 
@@ -108,25 +110,28 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
             },
         ]
     )
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
     fake_inst.scripted_stream['cat /tmp/emulator.log'] = (
         b'emu log line 1\nemu log line 2\n'
     )
-    fake_inst.scripted_stream['adb logcat -d -v threadtime -t 20000'] = (
+    fake_inst.scripted_stream[CMD_LOGCAT_BOUNDED] = (
         b'01-01 00:00:01.000 1 1 D Test: logcat entry\n'
     )
-    fake_inst.scripted_json['adb devices -l'] = (
+    fake_inst.scripted_json['timeout 10 adb devices -l'] = (
         'emulator-5554 device product:sdk_gphone64_x86_64\n'
     )
     fake_inst.scripted_json[
         "sh -c 'cat /proc/loadavg; free -m; nproc; ls -l /dev/kvm'"
     ] = '0.50 0.40 0.30 1/100 1234\n'
-    fake_inst.scripted_json['adb shell getprop sys.boot_completed'] = '1\n'
-    fake_inst.scripted_json['adb shell getprop init.svc.bootanim'] = (
-        'stopped\n'
-    )
-    fake_inst.scripted_json['adb shell getprop ro.build.version.release'] = (
-        '14\n'
-    )
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop sys.boot_completed'
+    ] = '1\n'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop init.svc.bootanim'
+    ] = 'stopped\n'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop ro.build.version.release'
+    ] = '14\n'
 
     timestamp = 1791388126
     save_android_emulator_diagnostics(fake_inst, timestamp)
@@ -194,8 +199,9 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
             }
         ]
     )
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
     fake_inst.fail_all_cmds.add('cat /tmp/emulator.log')
-    fake_inst.fail_all_cmds.add('adb logcat -d -v threadtime -t 20000')
+    fake_inst.fail_all_cmds.add(CMD_LOGCAT_BOUNDED)
 
     # Must not raise an exception
     timestamp = 2000
@@ -311,17 +317,22 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
             {'id': '5566778899aabbcc', 'type': 'android_emulator'}
         ]
     )
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
     fake_inst.scripted_stream['cat /tmp/emulator.log'] = b'emu log'
-    fake_inst.scripted_stream[
-        'adb logcat -d -v threadtime -t 20000'
-    ] = b'logcat'
+    fake_inst.scripted_stream[CMD_LOGCAT_BOUNDED] = b'logcat'
     fake_inst.scripted_json[
         "sh -c 'cat /proc/loadavg; free -m; nproc; ls -l /dev/kvm'"
     ] = 'loadavg'
-    fake_inst.scripted_json['adb devices -l'] = 'device'
-    fake_inst.scripted_json['adb shell getprop sys.boot_completed'] = '1'
-    fake_inst.scripted_json['adb shell getprop init.svc.bootanim'] = 'stopped'
-    fake_inst.scripted_json['adb shell getprop ro.build.version.release'] = '14'
+    fake_inst.scripted_json['timeout 10 adb devices -l'] = 'device'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop sys.boot_completed'
+    ] = '1'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop init.svc.bootanim'
+    ] = 'stopped'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop ro.build.version.release'
+    ] = '14'
 
     mp4_bytes = b'MP4_PAYLOAD_3_TOGGLE_READ'
     fake_inst.scripted_json[
@@ -374,10 +385,9 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
             'type': 'android_emulator',
         }]
     )
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
     fake_inst.scripted_stream['cat /tmp/emulator.log'] = b'emu log'
-    fake_inst.scripted_stream[
-        'adb logcat -d -v threadtime -t 20000'
-    ] = b'logcat'
+    fake_inst.scripted_stream[CMD_LOGCAT_BOUNDED] = b'logcat'
     pull_ls_cmd = (
         "sh -c 'rm -rf /tmp/profraw_tmp && mkdir -p /tmp/profraw_tmp && "
         'adb pull /data/user/0/com.google.chip.chiptool/files/ '
@@ -405,6 +415,66 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     )
     with open(expected_profraw, 'rb') as fp:
       self.assertEqual(fp.read(), profraw_bytes)
+
+  def test_is_adb_device_online(self):
+    dev_id = '3dc12c79fe62149dc7cd60cbd30f8fdf54e55326'
+    fake_inst = FakeTestInstance()
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
+    self.assertTrue(_is_adb_device_online(fake_inst, dev_id))
+
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'offline\n'
+    self.assertFalse(_is_adb_device_online(fake_inst, dev_id))
+
+    fake_inst.scripted_json['timeout 5 adb get-state'] = (
+        'error: no devices/emulators found\n'
+    )
+    self.assertFalse(_is_adb_device_online(fake_inst, dev_id))
+
+    fake_inst.fail_all_cmds.add('timeout 5 adb get-state')
+    self.assertFalse(_is_adb_device_online(fake_inst, dev_id))
+
+  def test_save_diagnostics_skips_coverage_and_logcat_when_offline(self):
+    os.environ['DEVICE_LOG_DIR'] = self.test_dir
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{
+            'id': 'deadbeef12345678',
+            'type': 'android_emulator',
+        }]
+    )
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'offline\n'
+    fake_inst.scripted_stream['cat /tmp/emulator.log'] = b'crash log\n'
+    fake_inst.scripted_json['timeout 10 adb devices -l'] = (
+        'List of devices attached\n'
+    )
+
+    timestamp = 9000
+    save_android_emulator_diagnostics(fake_inst, timestamp)
+
+    prefix = f'android_emulator-{timestamp}-deadbeef'
+    self.assertTrue(
+        os.path.exists(os.path.join(self.test_dir, f'{prefix}-emulator.log'))
+    )
+    self.assertTrue(
+        os.path.exists(
+            os.path.join(self.test_dir, f'{prefix}-emulator-state.log')
+        )
+    )
+    self.assertFalse(
+        os.path.exists(os.path.join(self.test_dir, f'{prefix}-logcat.log'))
+    )
+
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    self.assertIn('timeout 5 adb get-state', cmds)
+    self.assertEqual(
+        CMD_LOGCAT_BOUNDED, 'timeout 15 adb logcat -d -v threadtime -t 20000'
+    )
+    self.assertNotIn(CMD_LOGCAT_BOUNDED, cmds)
+    self.assertFalse(any('DUMP_COVERAGE' in c for c in cmds))
+    self.assertFalse(any('profraw_tmp' in c for c in cmds))
+    self.assertIn('timeout 10 adb devices -l', cmds)
+    self.assertIn('timeout 10 adb shell getprop sys.boot_completed', cmds)
+    self.assertIn('timeout 10 adb shell getprop init.svc.bootanim', cmds)
+    self.assertIn('timeout 10 adb shell getprop ro.build.version.release', cmds)
 
 
 if __name__ == '__main__':

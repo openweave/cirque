@@ -42,7 +42,7 @@ __all__ = [
 ]
 
 # Command to capture bounded logcat output in threadtime format.
-CMD_LOGCAT_BOUNDED = 'adb logcat -d -v threadtime -t 20000'
+CMD_LOGCAT_BOUNDED = 'timeout 15 adb logcat -d -v threadtime -t 20000'
 
 # Command to capture system diagnostic counters and kernel load state.
 CMD_HOST_STATE = (
@@ -378,6 +378,26 @@ def _save_android_coverage_files(
             'Failed to pull coverage file %s: %s', remote_path, err
         )
 
+def _is_adb_device_online(test_instance: Any, dev_id: str) -> bool:
+  """Returns True when adb reports the emulator in the 'device' state."""
+  try:
+    res = test_instance.execute_device_cmd(
+        dev_id, 'timeout 5 adb get-state', stream=False
+    )
+    if isinstance(res, dict):
+      rc = res.get('return_code')
+      if rc is not None and rc != 0:
+        return False
+      out = res.get('output', '') or res.get('return_value', '')
+    else:
+      out = str(res)
+    if isinstance(out, bytes):
+      out = out.decode('utf-8', errors='replace')
+    return any(line.strip() == 'device' for line in str(out).splitlines())
+  except Exception:  # pylint: disable=broad-except
+    return False
+
+
 def save_android_emulator_diagnostics(
     test_instance: Any, timestamp: int
 ) -> None:
@@ -437,45 +457,59 @@ def save_android_emulator_diagnostics(
             'Failed to save emulator log for %s: %s', short_id, e
         )
 
-    # 5. LLVM coverage files: .profraw
-    try:
-      _save_android_coverage_files(test_instance, dev_id, short_id, log_dir)
-    except Exception as e:  # pylint: disable=broad-except
-      if hasattr(test_instance, 'logger') and test_instance.logger:
-        test_instance.logger.warning(
-            'Failed to save coverage files for %s: %s', short_id, e
-        )
-    # 2. logcat.log: bounded logcat output
-    logcat_file = f'{dev_type}-{timestamp}-{short_id}-logcat.log'
-    logcat_path = os.path.join(log_dir, logcat_file)
-    try:
-      content = _fetch_file_content(
-          test_instance, dev_id, CMD_LOGCAT_BOUNDED
+    adb_online = _is_adb_device_online(test_instance, dev_id)
+    if (
+        not adb_online
+        and hasattr(test_instance, 'logger')
+        and test_instance.logger
+    ):
+      test_instance.logger.warning(
+          'ADB device offline for %s; skipping coverage and logcat collection',
+          short_id,
       )
-      with open(logcat_path, 'wb') as fp:
-        fp.write(content)
-      if hasattr(test_instance, 'logger') and test_instance.logger:
-        test_instance.logger.info(
-            'Saved Android logcat (%d bytes) to %s',
-            len(content),
-            logcat_path,
+
+    # 5. LLVM coverage files: .profraw
+    if adb_online:
+      try:
+        _save_android_coverage_files(test_instance, dev_id, short_id, log_dir)
+      except Exception as e:  # pylint: disable=broad-except
+        if hasattr(test_instance, 'logger') and test_instance.logger:
+          test_instance.logger.warning(
+              'Failed to save coverage files for %s: %s', short_id, e
+          )
+
+    # 2. logcat.log: bounded logcat output
+    if adb_online:
+      logcat_file = f'{dev_type}-{timestamp}-{short_id}-logcat.log'
+      logcat_path = os.path.join(log_dir, logcat_file)
+      try:
+        content = _fetch_file_content(
+            test_instance, dev_id, CMD_LOGCAT_BOUNDED
         )
-    except Exception as e:  # pylint: disable=broad-except
-      if hasattr(test_instance, 'logger') and test_instance.logger:
-        test_instance.logger.warning(
-            'Failed to save logcat for %s: %s', short_id, e
-        )
+        with open(logcat_path, 'wb') as fp:
+          fp.write(content)
+        if hasattr(test_instance, 'logger') and test_instance.logger:
+          test_instance.logger.info(
+              'Saved Android logcat (%d bytes) to %s',
+              len(content),
+              logcat_path,
+          )
+      except Exception as e:  # pylint: disable=broad-except
+        if hasattr(test_instance, 'logger') and test_instance.logger:
+          test_instance.logger.warning(
+              'Failed to save logcat for %s: %s', short_id, e
+          )
 
     # 3. emulator-state.log: adb devices, system stats, getprop facts
     state_file = f'{dev_type}-{timestamp}-{short_id}-emulator-state.log'
     state_path = os.path.join(log_dir, state_file)
     try:
       state_cmds = [
-          'adb devices -l',
+          'timeout 10 adb devices -l',
           CMD_HOST_STATE,
-          'adb shell getprop sys.boot_completed',
-          'adb shell getprop init.svc.bootanim',
-          'adb shell getprop ro.build.version.release',
+          'timeout 10 adb shell getprop sys.boot_completed',
+          'timeout 10 adb shell getprop init.svc.bootanim',
+          'timeout 10 adb shell getprop ro.build.version.release',
       ]
       state_outputs = []
       for cmd in state_cmds:

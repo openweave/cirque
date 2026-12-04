@@ -93,7 +93,123 @@ class TestAndroidDockerNode(unittest.TestCase):
       self.assertTrue(call_kwargs.get('privileged'))
       volumes = call_kwargs.get('volumes', [])
       self.assertIn('/fake/sdk:/opt/android/sdk:ro', volumes)
-      self.assertIn('/fake/avd:/root/.android/avd:rw', volumes)
+      self.assertIn('/fake/avd:/opt/android/avd_template:ro', volumes)
+      self.assertNotIn('/fake/avd:/root/.android/avd:rw', volumes)
+      self.assertNotIn('/fake/avd:/fake/avd:rw', volumes)
+
+  def test_prepare_local_avd_materializes_isolated_avd(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      template_dir = os.path.join(tmpdir, 'template')
+      local_dir = os.path.join(tmpdir, 'local')
+      avd_name = "Pixel 6'API_34"
+      src_avd = os.path.join(template_dir, f'{avd_name}.avd')
+      os.makedirs(src_avd)
+
+      for fname, content in (
+          ('system.img', b'sys'),
+          ('userdata-qemu.img.qcow2', b'qcow2'),
+          ('config.ini', b'avd.ini.displayname=Pixel\n'),
+          ('hardware-qemu.ini.lock', b'stale'),
+          ('multiinstance.lock', b'stale'),
+          ('extra.lock123', b'stale'),
+      ):
+        with open(os.path.join(src_avd, fname), 'wb') as fp:
+          fp.write(content)
+
+      src_ini = os.path.join(template_dir, f'{avd_name}.ini')
+      with open(src_ini, 'w', encoding='utf-8') as fp:
+        fp.write(
+            'avd.ini.encoding=UTF-8\n'
+            f'path=/host/home/.android/avd/{avd_name}.avd\n'
+            f'path.rel=avd/{avd_name}.avd\n'
+            'target=android-34\n'
+        )
+
+      node = AndroidDockerNode(self.mock_client, avd_name=avd_name)
+      node.container = self.mock_container
+
+      captured = []
+
+      def record_cmd(cmd, **kwargs):
+        del kwargs
+        captured.append(cmd)
+        return SimpleNamespace(exit_code=0, output=b'')
+
+      self.mock_container.exec_run = record_cmd
+      node._prepare_local_avd(template_dir=template_dir, local_dir=local_dir)
+      node.container = None
+
+      self.assertEqual(len(captured), 1)
+      proc = subprocess.run(
+          shlex.split(captured[0]), capture_output=True, check=False
+      )
+      self.assertEqual(
+          proc.returncode, 0, proc.stderr.decode('utf-8', 'replace')
+      )
+      dst_avd = os.path.join(local_dir, f'{avd_name}.avd')
+      dst_ini = os.path.join(local_dir, f'{avd_name}.ini')
+
+      for img in ('system.img', 'userdata-qemu.img.qcow2'):
+        dst_img = os.path.join(dst_avd, img)
+        self.assertTrue(os.path.islink(dst_img), f'{img} should be symlinked')
+        self.assertEqual(os.readlink(dst_img), os.path.join(src_avd, img))
+
+      dst_cfg = os.path.join(dst_avd, 'config.ini')
+      self.assertTrue(os.path.isfile(dst_cfg))
+      self.assertFalse(os.path.islink(dst_cfg))
+      with open(dst_cfg, 'rb') as fp:
+        self.assertEqual(fp.read(), b'avd.ini.displayname=Pixel\n')
+
+      for lock in (
+          'hardware-qemu.ini.lock',
+          'multiinstance.lock',
+          'extra.lock123',
+      ):
+        self.assertFalse(
+            os.path.exists(os.path.join(dst_avd, lock)),
+            f'Lock file {lock} must not be copied',
+        )
+
+      with open(dst_ini, 'r', encoding='utf-8') as fp:
+        ini_text = fp.read()
+      self.assertIn(f'path={dst_avd}\n', ini_text)
+      self.assertIn(f'path.rel=avd/{avd_name}.avd\n', ini_text)
+      self.assertIn('target=android-34\n', ini_text)
+      self.assertNotIn('/host/home/.android/avd', ini_text)
+
+  def test_start_emulator_prepares_local_avd_before_cleaning_locks(self):
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+    call_order = []
+
+    node.setup_tap_device = MagicMock(
+        side_effect=lambda *a, **kw: call_order.append('setup_tap_device')
+    )
+    node._prepare_local_avd = MagicMock(
+        side_effect=lambda *a, **kw: call_order.append('_prepare_local_avd')
+    )
+    node._clean_avd_locks_and_runtime = MagicMock(
+        side_effect=lambda *a, **kw: call_order.append(
+            '_clean_avd_locks_and_runtime'
+        )
+    )
+    node._launch_emulator_process = MagicMock(
+        side_effect=lambda *a, **kw: call_order.append(
+            '_launch_emulator_process'
+        )
+    )
+    node.wait_for_boot = MagicMock(return_value=True)
+
+    self.assertTrue(node.start_emulator(timeout_sec=1.0))
+    self.assertEqual(
+        call_order,
+        [
+            'setup_tap_device',
+            '_prepare_local_avd',
+            '_clean_avd_locks_and_runtime',
+            '_launch_emulator_process',
+        ],
+    )
 
   def test_setup_tap_device(self):
     node = AndroidDockerNode(self.mock_client)

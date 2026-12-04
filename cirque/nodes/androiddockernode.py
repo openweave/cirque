@@ -372,9 +372,7 @@ class AndroidDockerNode(DockerNode):
         if self.sdk_path != '/opt/android/sdk':
           volumes.append(f'{self.sdk_path}:{self.sdk_path}:ro')
       if os.path.isdir(self.avd_path):
-        volumes.append(f'{self.avd_path}:/root/.android/avd:rw')
-        if self.avd_path != '/root/.android/avd':
-          volumes.append(f'{self.avd_path}:{self.avd_path}:rw')
+        volumes.append(f'{self.avd_path}:/opt/android/avd_template:ro')
       bt_android_dir = os.path.dirname(self.pty_bridge_bin)
       if os.path.isdir(bt_android_dir):
         volumes.append(f'{bt_android_dir}:/opt/virtual_bt_android:ro')
@@ -571,6 +569,56 @@ class AndroidDockerNode(DockerNode):
     )
     self.container.exec_run(f'sh -c "{cmd}"')
 
+  def _prepare_local_avd(
+      self,
+      template_dir: str = '/opt/android/avd_template',
+      local_dir: str = '/root/.android/avd',
+  ) -> None:
+    """Materializes an isolated container-local AVD from the read-only template.
+
+    Large disk images (*.img, *.qcow2) are symlinked back to the read-only host
+    template (compatible with emulator -read-only -no-snapshot), while non-lock
+    metadata files are copied into /root/.android/avd/<avd>.avd and the .ini
+    path= entry is rewritten to the container-local AVD directory.
+    """
+    if self.container is None:
+      return
+    src_avd = f'{template_dir}/{self.avd_name}.avd'
+    dst_avd = f'{local_dir}/{self.avd_name}.avd'
+    src_ini = f'{template_dir}/{self.avd_name}.ini'
+    dst_ini = f'{local_dir}/{self.avd_name}.ini'
+
+    q_src_avd = shlex.quote(src_avd)
+    q_local_dir = shlex.quote(local_dir)
+    q_dst_avd = shlex.quote(dst_avd)
+    q_src_ini = shlex.quote(src_ini)
+    q_dst_ini = shlex.quote(dst_ini)
+
+    script = (
+        f'if [ -d {q_src_avd} ]; then '
+        f'rm -rf {q_dst_avd} && mkdir -p {q_dst_avd}; '
+        f'for entry in {q_src_avd}/* {q_src_avd}/.*; do '
+        '[ -e "$entry" ] || [ -L "$entry" ] || continue; '
+        'base=$(basename "$entry"); '
+        'case "$base" in '
+        '.|..|*.lock|*.lock[0-9]*) continue ;; '
+        f'*.img|*.qcow2) ln -s "$entry" {q_dst_avd}/"$base" ;; '
+        f'*) cp -a "$entry" {q_dst_avd}/"$base" ;; '
+        'esac; '
+        'done; '
+        'fi; '
+        f'if [ -f {q_src_ini} ]; then '
+        f'mkdir -p {q_local_dir}; '
+        'while IFS= read -r line || [ -n "$line" ]; do '
+        'case "$line" in '
+        f'path=*) printf "path=%s\\n" {q_dst_avd} ;; '
+        '*) printf "%s\\n" "$line" ;; '
+        'esac; '
+        f'done < {q_src_ini} > {q_dst_ini}; '
+        'fi'
+    )
+    self.container.exec_run(f'sh -c {shlex.quote(script)}')
+
   def _clean_avd_locks_and_runtime(self) -> None:
     """Cleans stale AVD locks and runtime pid state inside container."""
     if self.container is None:
@@ -685,6 +733,7 @@ class AndroidDockerNode(DockerNode):
     if self.container is None:
       return False
     self.setup_tap_device(self.tap_interface)
+    self._prepare_local_avd()
     self._clean_avd_locks_and_runtime()
     self._launch_emulator_process()
     return self.wait_for_boot(timeout_sec=timeout_sec)
