@@ -465,18 +465,21 @@ def save_android_emulator_diagnostics(
         )
 
     adb_online = _is_adb_device_online(test_instance, dev_id)
+    coverage_enabled = os.environ.get('CIRQUE_COVERAGE') == '1'
     if (
         not adb_online
         and hasattr(test_instance, 'logger')
         and test_instance.logger
     ):
+      skipped = 'coverage and logcat' if coverage_enabled else 'logcat'
       test_instance.logger.warning(
-          'ADB device offline for %s; skipping coverage and logcat collection',
+          'ADB device offline for %s; skipping %s collection',
           short_id,
+          skipped,
       )
 
     # 5. LLVM coverage files: .profraw
-    if adb_online:
+    if adb_online and coverage_enabled:
       try:
         _save_android_coverage_files(test_instance, dev_id, short_id, log_dir)
       except Exception as e:  # pylint: disable=broad-except
@@ -484,6 +487,14 @@ def save_android_emulator_diagnostics(
           test_instance.logger.warning(
               'Failed to save coverage files for %s: %s', short_id, e
           )
+    elif (
+        adb_online and hasattr(test_instance, 'logger') and test_instance.logger
+    ):
+      test_instance.logger.debug(
+          'CIRQUE_COVERAGE is not set to 1; skipping coverage collection'
+          ' for %s',
+          short_id,
+      )
 
     # 2. logcat.log: bounded logcat output
     if adb_online:

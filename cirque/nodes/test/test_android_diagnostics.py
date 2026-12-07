@@ -90,12 +90,17 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
   def setUp(self):
     self.test_dir = tempfile.mkdtemp()
     self.original_env = os.environ.get('DEVICE_LOG_DIR')
+    self.original_coverage_env = os.environ.pop('CIRQUE_COVERAGE', None)
 
   def tearDown(self):
     if self.original_env is not None:
       os.environ['DEVICE_LOG_DIR'] = self.original_env
     else:
       os.environ.pop('DEVICE_LOG_DIR', None)
+    if self.original_coverage_env is not None:
+      os.environ['CIRQUE_COVERAGE'] = self.original_coverage_env
+    else:
+      os.environ.pop('CIRQUE_COVERAGE', None)
     if os.path.exists(self.test_dir):
       shutil.rmtree(self.test_dir)
 
@@ -137,7 +142,9 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     ] = '14\n'
 
     timestamp = 1791388126
-    save_android_emulator_diagnostics(fake_inst, timestamp)
+    with patch.dict(os.environ, {'CIRQUE_COVERAGE': '1'}):
+      with patch('cirque.nodes.android_diagnostics.time.sleep'):
+        save_android_emulator_diagnostics(fake_inst, timestamp)
 
     short_id = '3dc12c79'
     emu_file = f'android_emulator-{timestamp}-{short_id}-emulator.log'
@@ -417,7 +424,11 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
         'utf-8'
     )
 
-    save_android_emulator_diagnostics(fake_inst, 8000)
+    with patch.dict(os.environ, {'CIRQUE_COVERAGE': '1'}):
+      save_android_emulator_diagnostics(fake_inst, 8000)
+
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    self.assertTrue(any('DUMP_COVERAGE' in c for c in cmds))
 
     expected_profraw = os.path.join(
         self.test_dir, 'profraw', '3dc12c79-coverage_4521.profraw'
@@ -475,7 +486,8 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     )
 
     timestamp = 9000
-    save_android_emulator_diagnostics(fake_inst, timestamp)
+    with patch.dict(os.environ, {'CIRQUE_COVERAGE': '1'}):
+      save_android_emulator_diagnostics(fake_inst, timestamp)
 
     prefix = f'android_emulator-{timestamp}-deadbeef'
     self.assertTrue(
@@ -505,6 +517,64 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     self.assertNotIn(
         'timeout 10 adb shell getprop ro.build.version.release', cmds
     )
+
+  def _assert_skips_coverage_but_collects_logs(self, timestamp):
+    os.environ['DEVICE_LOG_DIR'] = self.test_dir
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{
+            'id': '3dc12c79fe62149dc7cd60cbd30f8fdf54e55326',
+            'type': 'android_emulator',
+        }]
+    )
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
+    fake_inst.scripted_stream['cat /tmp/emulator.log'] = b'emu log\n'
+    fake_inst.scripted_stream[CMD_LOGCAT_BOUNDED] = b'logcat line\n'
+    fake_inst.scripted_json['timeout 10 adb devices -l'] = (
+        'emulator-5554 device\n'
+    )
+    fake_inst.scripted_json[CMD_HOST_STATE] = 'loadavg\n'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop sys.boot_completed'
+    ] = '1\n'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop init.svc.bootanim'
+    ] = 'stopped\n'
+    fake_inst.scripted_json[
+        'timeout 10 adb shell getprop ro.build.version.release'
+    ] = '14\n'
+
+    save_android_emulator_diagnostics(fake_inst, timestamp)
+
+    prefix = f'android_emulator-{timestamp}-3dc12c79'
+    self.assertTrue(
+        os.path.exists(os.path.join(self.test_dir, f'{prefix}-emulator.log'))
+    )
+    self.assertTrue(
+        os.path.exists(os.path.join(self.test_dir, f'{prefix}-logcat.log'))
+    )
+    state_path = os.path.join(self.test_dir, f'{prefix}-emulator-state.log')
+    self.assertTrue(os.path.exists(state_path))
+    with open(state_path, 'rb') as fp:
+      state_content = fp.read().decode('utf-8')
+      self.assertIn('sys.boot_completed', state_content)
+      self.assertIn('init.svc.bootanim', state_content)
+      self.assertIn('ro.build.version.release', state_content)
+
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    self.assertIn(CMD_LOGCAT_BOUNDED, cmds)
+    self.assertIn('timeout 10 adb shell getprop sys.boot_completed', cmds)
+    self.assertIn('timeout 10 adb shell getprop init.svc.bootanim', cmds)
+    self.assertIn('timeout 10 adb shell getprop ro.build.version.release', cmds)
+    self.assertFalse(any('DUMP_COVERAGE' in c for c in cmds))
+    self.assertFalse(any('profraw_tmp' in c for c in cmds))
+
+  def test_save_diagnostics_skips_coverage_when_env_unset(self):
+    self.assertNotIn('CIRQUE_COVERAGE', os.environ)
+    self._assert_skips_coverage_but_collects_logs(9100)
+
+  def test_save_diagnostics_skips_coverage_when_env_zero(self):
+    with patch.dict(os.environ, {'CIRQUE_COVERAGE': '0'}):
+      self._assert_skips_coverage_but_collects_logs(9200)
 
 
 if __name__ == '__main__':
