@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 from cirque.nodes.android_diagnostics import _is_adb_device_online
 from cirque.nodes.android_diagnostics import _save_android_screen_recordings
+from cirque.nodes.android_diagnostics import CMD_HOST_STATE
 from cirque.nodes.android_diagnostics import CMD_LOGCAT_BOUNDED
 from cirque.nodes.android_diagnostics import save_android_emulator_diagnostics
 
@@ -56,6 +57,7 @@ class FakeTestInstance:
     self.executed_cmds = []
     self.scripted_stream = {}
     self.scripted_json = {}
+    self.scripted_return_codes = {}
     self.fail_stream_cmds = set()
     self.fail_all_cmds = set()
     self.logger = None
@@ -77,9 +79,10 @@ class FakeTestInstance:
       if cmd in self.scripted_stream:
         return FakeStreamResponse(self.scripted_stream[cmd])
       return FakeStreamResponse(b'')
+    rc = self.scripted_return_codes.get(cmd, '0')
     if cmd in self.scripted_json:
-      return {'return_code': 0, 'output': self.scripted_json[cmd]}
-    return {'return_code': 0, 'output': ''}
+      return {'return_code': rc, 'output': self.scripted_json[cmd]}
+    return {'return_code': rc, 'output': ''}
 
 
 class TestAndroidEmulatorLogs(unittest.TestCase):
@@ -163,6 +166,15 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
       self.assertIn('sys.boot_completed', state_content)
       self.assertIn('init.svc.bootanim', state_content)
       self.assertIn('ro.build.version.release', state_content)
+
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    self.assertIn(CMD_LOGCAT_BOUNDED, cmds)
+    self.assertTrue(any('DUMP_COVERAGE' in c for c in cmds))
+    self.assertIn('timeout 10 adb devices -l', cmds)
+    self.assertIn(CMD_HOST_STATE, cmds)
+    self.assertIn('timeout 10 adb shell getprop sys.boot_completed', cmds)
+    self.assertIn('timeout 10 adb shell getprop init.svc.bootanim', cmds)
+    self.assertIn('timeout 10 adb shell getprop ro.build.version.release', cmds)
 
   def test_streaming_fallback_to_json(self):
     os.environ['DEVICE_LOG_DIR'] = self.test_dir
@@ -420,8 +432,23 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     dev_id = '3dc12c79fe62149dc7cd60cbd30f8fdf54e55326'
     fake_inst = FakeTestInstance()
     fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
+    fake_inst.scripted_return_codes['timeout 5 adb get-state'] = '0'
     self.assertTrue(_is_adb_device_online(fake_inst, dev_id))
 
+    fake_inst.scripted_return_codes['timeout 5 adb get-state'] = 0
+    self.assertTrue(_is_adb_device_online(fake_inst, dev_id))
+
+    fake_inst.scripted_return_codes['timeout 5 adb get-state'] = None
+    self.assertTrue(_is_adb_device_online(fake_inst, dev_id))
+
+    for bad_rc in ('1', '124', 1, 'None', '', False, True):
+      fake_inst.scripted_return_codes['timeout 5 adb get-state'] = bad_rc
+      self.assertFalse(
+          _is_adb_device_online(fake_inst, dev_id),
+          f'Expected False for return_code={bad_rc!r}',
+      )
+
+    fake_inst.scripted_return_codes['timeout 5 adb get-state'] = '0'
     fake_inst.scripted_json['timeout 5 adb get-state'] = 'offline\n'
     self.assertFalse(_is_adb_device_online(fake_inst, dev_id))
 
@@ -472,9 +499,12 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     self.assertFalse(any('DUMP_COVERAGE' in c for c in cmds))
     self.assertFalse(any('profraw_tmp' in c for c in cmds))
     self.assertIn('timeout 10 adb devices -l', cmds)
-    self.assertIn('timeout 10 adb shell getprop sys.boot_completed', cmds)
-    self.assertIn('timeout 10 adb shell getprop init.svc.bootanim', cmds)
-    self.assertIn('timeout 10 adb shell getprop ro.build.version.release', cmds)
+    self.assertIn(CMD_HOST_STATE, cmds)
+    self.assertNotIn('timeout 10 adb shell getprop sys.boot_completed', cmds)
+    self.assertNotIn('timeout 10 adb shell getprop init.svc.bootanim', cmds)
+    self.assertNotIn(
+        'timeout 10 adb shell getprop ro.build.version.release', cmds
+    )
 
 
 if __name__ == '__main__':

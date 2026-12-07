@@ -595,13 +595,14 @@ class AndroidDockerNode(DockerNode):
     q_dst_ini = shlex.quote(dst_ini)
 
     script = (
+        'set -e; '
         f'if [ -d {q_src_avd} ]; then '
         f'rm -rf {q_dst_avd} && mkdir -p {q_dst_avd}; '
         f'for entry in {q_src_avd}/* {q_src_avd}/.*; do '
         '[ -e "$entry" ] || [ -L "$entry" ] || continue; '
         'base=$(basename "$entry"); '
         'case "$base" in '
-        '.|..|*.lock|*.lock[0-9]*) continue ;; '
+        '.|..|*.lock|*.lock[0-9]*|snapshots) continue ;; '
         f'*.img|*.qcow2) ln -s "$entry" {q_dst_avd}/"$base" ;; '
         f'*) cp -a "$entry" {q_dst_avd}/"$base" ;; '
         'esac; '
@@ -617,7 +618,22 @@ class AndroidDockerNode(DockerNode):
         f'done < {q_src_ini} > {q_dst_ini}; '
         'fi'
     )
-    self.container.exec_run(f'sh -c {shlex.quote(script)}')
+    res = self.container.exec_run(f'sh -c {shlex.quote(script)}')
+    exit_code = (
+        res[0] if isinstance(res, tuple) else getattr(res, 'exit_code', None)
+    )
+    if exit_code not in (0, None):
+      output = (
+          res[1] if isinstance(res, tuple) else getattr(res, 'output', b'')
+      )
+      if isinstance(output, bytes):
+        output = output.decode('utf-8', errors='replace')
+      self.logger.warning(
+          'Failed to prepare local AVD %s (exit_code=%s): %s',
+          self.avd_name,
+          exit_code,
+          output,
+      )
 
   def _clean_avd_locks_and_runtime(self) -> None:
     """Cleans stale AVD locks and runtime pid state inside container."""
