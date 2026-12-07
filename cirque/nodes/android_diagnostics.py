@@ -378,6 +378,7 @@ def _save_android_coverage_files(
             'Failed to pull coverage file %s: %s', remote_path, err
         )
 
+
 def _is_adb_device_online(test_instance: Any, dev_id: str) -> bool:
   """Returns True when adb reports the emulator in the 'device' state."""
   try:
@@ -386,8 +387,14 @@ def _is_adb_device_online(test_instance: Any, dev_id: str) -> bool:
     )
     if isinstance(res, dict):
       rc = res.get('return_code')
-      if rc is not None and rc != 0:
-        return False
+      if rc is not None:
+        if isinstance(rc, bool):
+          return False
+        try:
+          if int(rc) != 0:
+            return False
+        except (TypeError, ValueError):
+          return False
       out = res.get('output', '') or res.get('return_value', '')
     else:
       out = str(res)
@@ -507,10 +514,13 @@ def save_android_emulator_diagnostics(
       state_cmds = [
           'timeout 10 adb devices -l',
           CMD_HOST_STATE,
-          'timeout 10 adb shell getprop sys.boot_completed',
-          'timeout 10 adb shell getprop init.svc.bootanim',
-          'timeout 10 adb shell getprop ro.build.version.release',
       ]
+      if adb_online:
+        state_cmds.extend([
+            'timeout 10 adb shell getprop sys.boot_completed',
+            'timeout 10 adb shell getprop init.svc.bootanim',
+            'timeout 10 adb shell getprop ro.build.version.release',
+        ])
       state_outputs = []
       for cmd in state_cmds:
         try:

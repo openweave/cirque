@@ -116,6 +116,11 @@ class TestAndroidDockerNode(unittest.TestCase):
         with open(os.path.join(src_avd, fname), 'wb') as fp:
           fp.write(content)
 
+      snapshots_dir = os.path.join(src_avd, 'snapshots', 'default_boot')
+      os.makedirs(snapshots_dir)
+      with open(os.path.join(snapshots_dir, 'ram.bin'), 'wb') as fp:
+        fp.write(b'snapshot-ram')
+
       src_ini = os.path.join(template_dir, f'{avd_name}.ini')
       with open(src_ini, 'w', encoding='utf-8') as fp:
         fp.write(
@@ -160,14 +165,15 @@ class TestAndroidDockerNode(unittest.TestCase):
       with open(dst_cfg, 'rb') as fp:
         self.assertEqual(fp.read(), b'avd.ini.displayname=Pixel\n')
 
-      for lock in (
+      for skipped in (
           'hardware-qemu.ini.lock',
           'multiinstance.lock',
           'extra.lock123',
+          'snapshots',
       ):
         self.assertFalse(
-            os.path.exists(os.path.join(dst_avd, lock)),
-            f'Lock file {lock} must not be copied',
+            os.path.exists(os.path.join(dst_avd, skipped)),
+            f'Entry {skipped} must not be copied',
         )
 
       with open(dst_ini, 'r', encoding='utf-8') as fp:
@@ -176,6 +182,29 @@ class TestAndroidDockerNode(unittest.TestCase):
       self.assertIn(f'path.rel=avd/{avd_name}.avd\n', ini_text)
       self.assertIn('target=android-34\n', ini_text)
       self.assertNotIn('/host/home/.android/avd', ini_text)
+
+  def test_prepare_local_avd_logs_warning_on_nonzero_exit_code(self):
+    node = AndroidDockerNode(self.mock_client, avd_name='Pixel_API_34')
+    node.container = self.mock_container
+    node.logger = MagicMock()
+    self.mock_container.exec_run = MagicMock(
+        return_value=SimpleNamespace(exit_code=1, output=b'cp: No space left')
+    )
+
+    node._prepare_local_avd(
+        template_dir='/opt/android/avd_template',
+        local_dir='/root/.android/avd',
+    )
+    node.container = None
+
+    self.mock_container.exec_run.assert_called_once()
+    cmd = self.mock_container.exec_run.call_args[0][0]
+    self.assertIn('set -e;', cmd)
+    node.logger.warning.assert_called_once()
+    warn_args = node.logger.warning.call_args[0]
+    self.assertIn('Pixel_API_34', warn_args)
+    self.assertIn(1, warn_args)
+    self.assertIn('cp: No space left', warn_args)
 
   def test_start_emulator_prepares_local_avd_before_cleaning_locks(self):
     node = AndroidDockerNode(self.mock_client)
