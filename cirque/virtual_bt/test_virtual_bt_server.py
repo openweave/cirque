@@ -17,10 +17,11 @@ import os
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 
 from cirque.virtual_bt.controller import VirtualBluetoothController
@@ -365,23 +366,55 @@ class TestTcpToUnixRelayBind(unittest.TestCase):
     self.addCleanup(self.mgr.stop_all)
 
   def _start_relay(self):
+    """Runs the generated relay script's main() on a thread.
+
+    The script is executed in-process (not via sys.executable, which is unset
+    in some hermetic test runners). Its `socket` and `sys` globals are swapped
+    so the test can pass argv and shut the listener down afterwards.
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
       probe.bind(('127.0.0.1', 0))
       port = probe.getsockname()[1]
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            self.mgr.tcp_relay_path,
-            str(port),
-            os.path.join(self.runtime_dir, 'absent.sock'),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    with open(self.mgr.tcp_relay_path, encoding='utf-8') as f:
+      source = f.read()
+    relay_globals = {'__name__': 'bt_tcp_to_unix_relay'}
+    code = compile(source, self.mgr.tcp_relay_path, 'exec')
+    exec(code, relay_globals)  # pylint: disable=exec-used
+    created = []
+
+    class _RecordingSocketModule:
+      """Delegates to `socket` but remembers every socket the relay opens."""
+
+      def __getattr__(self, name):
+        return getattr(socket, name)
+
+      def socket(self, *args, **kwargs):
+        sock = socket.socket(*args, **kwargs)
+        created.append(sock)
+        return sock
+
+    relay_globals['socket'] = _RecordingSocketModule()
+    relay_globals['sys'] = types.SimpleNamespace(
+        argv=['relay', str(port), os.path.join(self.runtime_dir, 'absent.sock')]
     )
 
+    def _serve():
+      try:
+        relay_globals['main']()
+      except OSError:
+        pass  # The listener was shut down by _stop().
+
+    thread = threading.Thread(target=_serve, name='bt-relay-test', daemon=True)
+    thread.start()
+
     def _stop():
-      proc.kill()
-      proc.wait(timeout=5.0)
+      for sock in created:
+        try:
+          sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+          pass
+        sock.close()
+      thread.join(timeout=5.0)
 
     self.addCleanup(_stop)
     deadline = time.monotonic() + 5.0
@@ -390,7 +423,7 @@ class TestTcpToUnixRelayBind(unittest.TestCase):
         socket.create_connection(('127.0.0.1', port), timeout=0.5).close()
         return port
       except OSError:
-        if time.monotonic() >= deadline or proc.poll() is not None:
+        if time.monotonic() >= deadline or not thread.is_alive():
           self.fail('relay never started listening on 127.0.0.1')
         time.sleep(0.05)
 
