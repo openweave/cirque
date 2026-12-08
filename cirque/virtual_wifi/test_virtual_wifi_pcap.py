@@ -72,12 +72,23 @@ class TestVirtualWiFiPcap(unittest.TestCase):
 
     # Connect sta1 and sta2 data sockets to data_port
     sock1 = socket.create_connection(('127.0.0.1', self.server.data_port))
+    sock1.settimeout(2.0)
     sock1.sendall(struct.pack('!H', len('sta1')) + b'sta1')
 
     sock2 = socket.create_connection(('127.0.0.1', self.server.data_port))
+    sock2.settimeout(2.0)
     sock2.sendall(struct.pack('!H', len('sta2')) + b'sta2')
 
-    time.sleep(0.05)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+      if (
+          'sta1' in self.server._data_clients
+          and 'sta2' in self.server._data_clients
+      ):
+        break
+      time.sleep(0.01)
+    self.assertIn('sta1', self.server._data_clients)
+    self.assertIn('sta2', self.server._data_clients)
 
     # Send L2 Ethernet frame from sta1 to sta2
     dst_mac = bytes.fromhex(sta2.mac_addr.replace(':', ''))
@@ -103,7 +114,17 @@ class TestVirtualWiFiPcap(unittest.TestCase):
         'sta1', '02:00:00:00:01:00', sta1.mac_addr, eapol_dummy
     )
 
-    time.sleep(0.05)
+    eapol_hdr = sock1.recv(2)
+    self.assertEqual(len(eapol_hdr), 2)
+    eapol_flen = struct.unpack('!H', eapol_hdr)[0]
+    eapol_rx = sock1.recv(eapol_flen)
+    self.assertIn(eapol_dummy, eapol_rx)
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+      if len(read_pcap_records(medium_pcap)) >= 2:
+        break
+      time.sleep(0.01)
     sock1.close()
     sock2.close()
 

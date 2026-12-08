@@ -171,6 +171,10 @@ def decode_eapol_key_frame(data: bytes) -> EapolKeyFrame:
   rsc = struct.unpack('!Q', body[61:69])[0]
   mic = body[77:93]
   key_data_len = struct.unpack('!H', body[93:95])[0]
+  if 95 + key_data_len > len(body):
+    raise ValueError(
+        f'Truncated EAPOL key_data: {len(body) - 95} < {key_data_len}'
+    )
   key_data = body[95 : 95 + key_data_len]
 
   return EapolKeyFrame(

@@ -331,9 +331,11 @@ class TestMultiApL2L3Isolation(unittest.TestCase):
     joined_cmds = '\n'.join(exec_cmds)
     self.assertIn('dhcpcd -k -4 wlan0', joined_cmds)
     self.assertIn('rm -f /var/lib/dhcpcd/*wlan0*', joined_cmds)
-    self.assertIn('ip -6 route del fd11:22::/64 dev wlan0', joined_cmds)
+    self.assertIn('ip -6 route del "$1" dev wlan0', joined_cmds)
+    self.assertIn('fd11:22::/64', joined_cmds)
     self.assertIn('ip -6 addr flush dev wlan0 scope global', joined_cmds)
-    self.assertIn('fd11:22:0:2:0:ff:fe00:20b/64 dev wlan0', joined_cmds)
+    self.assertIn('ip -6 addr replace "$1" dev wlan0 nodad', joined_cmds)
+    self.assertIn('fd11:22:0:2:0:ff:fe00:20b/64', joined_cmds)
 
     # Check AP1's RA server emits from fe80::ff:fe00:102 and PIO prefix
     # bytes in the wire packet carry AP1's fd11:22:0:2::/64 prefix.
@@ -364,7 +366,8 @@ class TestMultiApL2L3Isolation(unittest.TestCase):
     self.assertEqual(res_rev['station']['ipv4_addr'], '10.0.1.11')
     self.assertEqual(res_rev['station']['ipv6_addr'], 'fd11:22::ff:fe00:20b')
     rev_cmds = '\n'.join(exec_cmds)
-    self.assertIn('ip -6 route del fd11:22:0:2::/64 dev wlan0', rev_cmds)
+    self.assertIn('ip -6 route del "$1" dev wlan0', rev_cmds)
+    self.assertIn('fd11:22:0:2::/64', rev_cmds)
     self.assertIn('ip -6 addr flush dev wlan0 scope global', rev_cmds)
 
     # 4. Failed AP switch must still flush prior AP0 L3 state (M12).
@@ -378,7 +381,8 @@ class TestMultiApL2L3Isolation(unittest.TestCase):
     self.assertEqual(self.mgr._station_ips['sta_sw'], ('', ''))
     bad_cmds = '\n'.join(exec_cmds)
     self.assertIn('dhcpcd -k -4 wlan0', bad_cmds)
-    self.assertIn('ip -6 route del fd11:22::/64 dev wlan0', bad_cmds)
+    self.assertIn('ip -6 route del "$1" dev wlan0', bad_cmds)
+    self.assertIn('fd11:22::/64', bad_cmds)
     self.assertIn('ip -6 addr flush dev wlan0 scope global', bad_cmds)
 
     # 5. Disconnect flushes dhcpcd, global IPv6, and clears node IPs.
@@ -1654,7 +1658,7 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
       mgr.setup_container_interface(
           'sta_sym', fake_node, mac_sym, ip4_sym, ip6_sym, auto_connect=False
       )
-      joined = '\n'.join(exec_cmds)
+      joined = '\n'.join(str(c) for c in exec_cmds)
       self.assertIn('rm -rf /var/run/wpa_supplicant', joined)
       self.assertIn(
           'ln -sfn /run/wpa_supplicant /var/run/wpa_supplicant', joined
@@ -1672,10 +1676,13 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
     )
     self.assertEqual(len(captured), 1)
     flush_cmd = captured[0]
-    self.assertIn('pkill -9 -x dhcpcd 2>/dev/null || true', flush_cmd)
-    self.assertNotIn("pkill -9 -f 'dhcpcd.*wlan0'", flush_cmd)
-    self.assertTrue(flush_cmd.startswith('sh -c "') and flush_cmd.endswith('"'))
-    inner_script = flush_cmd[len('sh -c "') : -1]
+    self.assertIsInstance(flush_cmd, list)
+    self.assertEqual(flush_cmd[:2], ['sh', '-c'])
+    inner_script = flush_cmd[2]
+    self.assertIn('pkill -9 -x dhcpcd 2>/dev/null || true', inner_script)
+    self.assertNotIn("pkill -9 -f 'dhcpcd.*wlan0'", inner_script)
+    self.assertIn('ip -6 route del "$1" dev wlan0', inner_script)
+    self.assertEqual(flush_cmd[3:], ['_', 'fd11:22::/64'])
 
     with tempfile.TemporaryDirectory() as stub_dir:
       for tool_name in ('dhcpcd', 'rm', 'ip'):
@@ -1686,7 +1693,7 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
       env = dict(os.environ)
       env['PATH'] = f"{stub_dir}:{env.get('PATH', '')}"
       proc = subprocess.run(
-          ['sh', '-c', f'{inner_script}; echo FLUSH_COMPLETED'],
+          ['sh', '-c', f'{inner_script}; echo FLUSH_COMPLETED', *flush_cmd[3:]],
           env=env,
           capture_output=True,
           text=True,
@@ -1794,6 +1801,17 @@ class TestMultiApL3FlushRegression(unittest.TestCase):
     def _exec_run(cmd, **kw):
       cmd_str = str(cmd)
       self.exec_cmds.append(cmd_str)
+      if not kw.get('detach') and isinstance(cmd, list) and cmd[:2] == ['sh', '-c']:
+        proc = subprocess.run(
+            cmd,
+            env=self.shell_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return SimpleNamespace(
+            exit_code=proc.returncode, output=proc.stdout.encode('utf-8')
+        )
       if (
           not kw.get('detach')
           and cmd_str.startswith('sh -c "')

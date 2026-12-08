@@ -154,13 +154,20 @@ class TestVirtualWiFiServerEdges(unittest.TestCase):
     self.assertFalse(res)
 
   def test_initiate_eapol_handshake_unknown_ap(self):
-    """Verify initiate_eapol_handshake returns None for unknown AP -> L608-609.
-    """
+    """Verify initiate_eapol_handshake rejects unknown AP without orphan STA."""
     res = self.server.initiate_eapol_handshake('sta_x', 'ap_nonexistent')
     self.assertIsNone(res)
-    sta = self.server.get_station('sta_x')
-    self.assertIsNotNone(sta)
-    self.assertEqual(sta.state, 'disconnected')
+    # Unknown AP must never mutate self._stations with an orphan station entry.
+    self.assertIsNone(self.server.get_station('sta_x'))
+
+    # Already-registered station is reset to disconnected on unknown AP.
+    existing = self.server.register_station('sta_existing')
+    existing.state = 'completed'
+    res2 = self.server.initiate_eapol_handshake(
+        'sta_existing', 'ap_nonexistent'
+    )
+    self.assertIsNone(res2)
+    self.assertEqual(existing.state, 'disconnected')
 
   def test_process_eapol_frame_edge_cases(self):
     """Verify process_eapol_frame failure branches."""
@@ -580,6 +587,288 @@ class TestVirtualWiFiServerEdges(unittest.TestCase):
     self.assertIs(self.server._data_clients.get('sta_multi'), a1)
     self.server._cleanup_data_client('sta_multi', a1)
     self.assertNotIn('sta_multi', self.server._data_clients)
+
+  def test_eapol_send_runs_outside_lock_and_handles_pcap_oserror_and_timeout(
+      self,
+  ):
+    """Verifies EAPOL Msg1/Msg3 sends and PCAP writes happen outside _lock."""
+    from cirque.virtual_wifi.wpa2_supplicant_sm import (
+        Wpa2SupplicantStateMachine,
+    )
+
+    ap = self.server.register_ap('LockTestAP', 'LockPass1234', ap_id='ap_lk')
+    sta = self.server.register_station(
+        'sta_lk', mac_addr='02:00:00:00:02:88'
+    )
+
+    lock_states_pcap = []
+    lock_states_sock = []
+
+    class _InspectingWriter:
+      filepath = ''
+
+      def __init__(self, srv, fail_oserror=False):
+        self._srv = srv
+        self._fail = fail_oserror
+
+      def write_frame(self, frame, ts=None):
+        del frame, ts
+        lock_states_pcap.append(self._srv._lock._is_owned())
+        if self._fail:
+          raise OSError('simulated disk full')
+
+      def close(self):
+        pass
+
+    class _InspectingSock:
+      def __init__(self, srv):
+        self._srv = srv
+        self.sent = []
+
+      def sendall(self, data):
+        lock_states_sock.append(self._srv._lock._is_owned())
+        self.sent.append(data)
+
+      def close(self):
+        pass
+
+    sock = _InspectingSock(self.server)
+    self.server._data_clients['sta_lk'] = sock
+    if self.server._pcap_medium_writer is not None:
+      self.server._pcap_medium_writer.close()
+    if self.server._pcap_ap_writer is not None:
+      self.server._pcap_ap_writer.close()
+    if 'sta_lk' in self.server._pcap_sta_writers:
+      self.server._pcap_sta_writers['sta_lk'].close()
+    self.server._pcap_medium_writer = _InspectingWriter(
+        self.server, fail_oserror=True
+    )
+    self.server._pcap_ap_writer = _InspectingWriter(self.server)
+    self.server._pcap_sta_writers['sta_lk'] = _InspectingWriter(self.server)
+
+    msg1 = self.server.initiate_eapol_handshake(
+        'sta_lk', ap.ap_id, send_data_client=True
+    )
+    self.assertIsNotNone(msg1)
+    self.assertTrue(lock_states_pcap)
+    self.assertTrue(lock_states_sock)
+    self.assertFalse(any(lock_states_pcap))
+    self.assertFalse(any(lock_states_sock))
+    self.assertEqual(len(sock.sent), 1)
+
+    # Drive Msg2 -> Msg3 and assert Msg3 send/PCAP also run outside _lock.
+    supp_frames = []
+    supp = Wpa2SupplicantStateMachine(
+        sta.mac_addr, on_send_frame=supp_frames.append
+    )
+    supp.start_association(ap.ssid, ap.psk, ap.bssid)
+    self.assertTrue(supp.handle_eapol_frame(msg1))
+    msg2 = supp_frames.pop(0)
+
+    lock_states_pcap.clear()
+    lock_states_sock.clear()
+    ok, msg3 = self.server.process_eapol_frame(
+        'sta_lk', msg2, send_data_client=True
+    )
+    self.assertTrue(ok)
+    self.assertIsNotNone(msg3)
+    self.assertTrue(lock_states_pcap)
+    self.assertTrue(lock_states_sock)
+    self.assertFalse(any(lock_states_pcap))
+    self.assertFalse(any(lock_states_sock))
+    self.assertEqual(len(sock.sent), 2)
+
+    # Verify bounded timeout skips stalled real socket instead of blocking.
+    s_a, s_b = socket.socketpair()
+    self.addCleanup(s_a.close)
+    self.addCleanup(s_b.close)
+    self.server._data_clients['sta_lk'] = s_a
+    self.server._station_sockets['sta_lk'] = [s_a]
+    with patch('cirque.virtual_wifi.server.select.select', return_value=([], [], [])):
+      sent = self.server._send_eapol_frame_to_station(
+          'sta_lk', ap.bssid, sta.mac_addr, msg1
+      )
+    self.assertFalse(sent)
+
+  def test_reassociate_station_does_not_complete_on_handshake_failure(self):
+    """Verifies reassociate_station never unlocks L2 on failed WPA2 handshake."""
+    self.server.register_ap('ReassocAP', 'ReassocPass1', ap_id='ap_ra')
+    sta = self.server.register_station(
+        'sta_ra', mac_addr='02:00:00:00:02:91'
+    )
+    peer = self.server.register_station(
+        'peer_ra', mac_addr='02:00:00:00:02:92', is_ap_bridge=True, ap_id='ap_ra'
+    )
+    p_a, p_b = socket.socketpair()
+    self.addCleanup(p_a.close)
+    self.addCleanup(p_b.close)
+    self.server._data_clients['peer_ra'] = p_a
+
+    # Fail Msg4 processing so handshake does not complete.
+    orig_proc = self.server.process_eapol_frame
+    call_idx = [0]
+
+    def _fail_msg4(station_id, eapol_bytes, send_data_client=True):
+      call_idx[0] += 1
+      if call_idx[0] == 2:
+        return False, None
+      return orig_proc(station_id, eapol_bytes, send_data_client=send_data_client)
+
+    with patch.object(self.server, 'process_eapol_frame', side_effect=_fail_msg4):
+      res_sta = self.server.reassociate_station('sta_ra', ap_id='ap_ra')
+    self.assertEqual(res_sta.state, 'disconnected')
+    self.assertEqual(res_sta.disconnect_reason, 'reassociate_handshake_failed')
+    self.assertNotIn('sta_ra', self.server._auth_states)
+
+    # L2 switch must keep dropping frames from sta_ra.
+    frame = (
+        bytes.fromhex(peer.mac_addr.replace(':', ''))
+        + bytes.fromhex(sta.mac_addr.replace(':', ''))
+        + b'\x08\x00'
+        + b'BLOCKED_DATA'
+    )
+    self.server._relay_l2_frame('sta_ra', frame)
+    p_b.settimeout(0.05)
+    with self.assertRaises(socket.timeout):
+      p_b.recv(1024)
+
+    # AP bridge reassociation still succeeds directly.
+    self.server.disconnect_station('peer_ra')
+    res_bridge = self.server.reassociate_station('peer_ra', ap_id='ap_ra')
+    self.assertEqual(res_bridge.state, 'completed')
+
+  def test_fix_ipv4_l4_checksum_rejects_malformed_ihl_lt_20(self):
+    """Verifies malformed IPv4 packets with ihl < 20 are returned unmodified."""
+    from cirque.virtual_wifi.server import fix_l4_checksum
+
+    eth4 = bytes.fromhex('0200000002020200000002010800')
+    for ver_ihl in (0x40, 0x41, 0x44):  # ihl = 0, 4, 16 bytes (< 20)
+      ip_hdr = bytearray(28)
+      ip_hdr[0] = ver_ihl
+      ip_hdr[2:4] = struct.pack('!H', 28)
+      ip_hdr[9] = 17  # UDP
+      ip_hdr[12:16] = socket.inet_aton('10.0.1.2')
+      ip_hdr[16:20] = socket.inet_aton('10.0.1.3')
+      ip_hdr[20:28] = struct.pack('!HHHH', 5540, 5540, 8, 0)
+      raw = eth4 + bytes(ip_hdr)
+      self.assertEqual(fix_l4_checksum(raw), raw)
+
+  def test_monotonic_ap_bssid_and_station_mac_no_collisions(self):
+    """Verifies monotonic counters prevent ID/BSSID/MAC reuse after unregister."""
+    ap0 = self.server.register_ap('MonAP0', 'Pass0000')
+    ap1 = self.server.register_ap('MonAP1', 'Pass1111')
+    self.assertEqual(ap0.ap_id, 'ap0')
+    self.assertEqual(ap1.ap_id, 'ap1')
+    self.assertNotEqual(ap0.bssid, ap1.bssid)
+    self.server.unregister_ap(ap0.ap_id)
+
+    ap2 = self.server.register_ap('MonAP2', 'Pass2222')
+    self.assertEqual(ap2.ap_id, 'ap2')
+    self.assertNotEqual(ap2.bssid, ap0.bssid)
+    self.assertNotEqual(ap2.bssid, ap1.bssid)
+
+    s1 = self.server.register_station('mon_s1')
+    s2 = self.server.register_station('mon_s2')
+    self.assertNotEqual(s1.mac_addr, s2.mac_addr)
+    self.server.unregister_station('mon_s1')
+    s3 = self.server.register_station('mon_s3')
+    self.assertNotEqual(s3.mac_addr, s1.mac_addr)
+    self.assertNotEqual(s3.mac_addr, s2.mac_addr)
+
+    # Updating station MAC removes stale MAC from _mac_to_station and
+    # _bss_mac_to_station.
+    old_mac_b = bytes.fromhex(s3.mac_addr.replace(':', ''))
+    self.assertEqual(self.server._mac_to_station.get(old_mac_b), 'mon_s3')
+    self.server.register_station('mon_s3', mac_addr='02:00:00:00:09:99')
+    new_mac_b = bytes.fromhex('020000000999')
+    self.assertNotIn(old_mac_b, self.server._mac_to_station)
+    self.assertEqual(self.server._mac_to_station.get(new_mac_b), 'mon_s3')
+
+    # Switching an existing station to non-learning clears its MAC entries.
+    self.server.register_station('mon_s3', is_non_learning=True)
+    self.assertNotIn(new_mac_b, self.server._mac_to_station)
+
+  def test_stop_closes_all_station_sockets_and_relay_pcap_oserror_resilient(
+      self,
+  ):
+    """Verifies stop() closes all _station_sockets and relay survives PCAP I/O error."""
+    class _BrokenWriter:
+      filepath = ''
+
+      def write_frame(self, frame, ts=None):
+        del frame, ts
+        raise OSError('disk error')
+
+      def close(self):
+        pass
+
+    self.server.register_ap('ErrAP', 'ErrPass123', ap_id='ap_err')
+    st1 = self.server.register_station('st_err1', ap_id='ap_err')
+    st2 = self.server.register_station('st_err2', ap_id='ap_err')
+    st1.state = 'completed'
+    st2.state = 'completed'
+
+    a1, a2 = socket.socketpair()
+    b1, b2 = socket.socketpair()
+    c1, c2 = socket.socketpair()
+    self.addCleanup(a2.close)
+    self.addCleanup(b2.close)
+    self.addCleanup(c2.close)
+    self.server._station_sockets['st_err1'] = [a1, b1]
+    self.server._data_clients['st_err1'] = b1
+    self.server._data_clients['st_err2'] = c1
+    if self.server._pcap_medium_writer is not None:
+      self.server._pcap_medium_writer.close()
+    if self.server._pcap_ap_writer is not None:
+      self.server._pcap_ap_writer.close()
+    for sid in ('st_err1', 'st_err2'):
+      if sid in self.server._pcap_sta_writers:
+        self.server._pcap_sta_writers[sid].close()
+    self.server._pcap_medium_writer = _BrokenWriter()
+    self.server._pcap_ap_writer = _BrokenWriter()
+    self.server._pcap_sta_writers['st_err1'] = _BrokenWriter()
+    self.server._pcap_sta_writers['st_err2'] = _BrokenWriter()
+
+    # EAPOL and data frames must not raise when PCAP writers raise OSError.
+    eapol_frame = b'\xff' * 6 + b'\x02\x00\x00\x00\x02\x01\x88\x8e\x01\x03\x00\x00'
+    self.server._relay_l2_frame('st_err1', eapol_frame)
+    data_frame = b'\xff' * 6 + b'\x02\x00\x00\x00\x02\x01\x08\x00' + b'DATA' * 8
+    self.server._relay_l2_frame('st_err1', data_frame)
+    c2.settimeout(1.0)
+    self.assertTrue(c2.recv(256))
+
+    # stop() must close BOTH a1 (only in _station_sockets) and b1/c1.
+    self.server.stop()
+    self.assertEqual(self.server._station_sockets, {})
+    self.assertEqual(a1.fileno(), -1)
+    self.assertEqual(b1.fileno(), -1)
+    self.assertEqual(c1.fileno(), -1)
+
+  def test_rpc_line_length_cap_closes_oversize_client(self):
+    """Verifies _process_json_stream caps line size at MAX_RPC_LINE_BYTES."""
+    orig_cap = self.server.MAX_RPC_LINE_BYTES
+    self.server.MAX_RPC_LINE_BYTES = 128
+    try:
+      # 1. Oversize line without newline closes connection with no response.
+      s_srv, s_cli = socket.socketpair()
+      self.addCleanup(s_cli.close)
+      s_cli.sendall(b'{' + b'A' * 200)
+      s_cli.shutdown(socket.SHUT_WR)
+      self.server._handle_json_client(s_srv)
+      s_cli.settimeout(1.0)
+      self.assertEqual(s_cli.recv(1024), b'')
+
+      # 2. Normal request within cap succeeds.
+      s_srv2, s_cli2 = socket.socketpair()
+      self.addCleanup(s_cli2.close)
+      s_cli2.sendall(b'{"cmd": "list_aps"}\n')
+      s_cli2.shutdown(socket.SHUT_WR)
+      self.server._handle_json_client(s_srv2)
+      s_cli2.settimeout(1.0)
+      resp = json.loads(s_cli2.recv(4096).decode('utf-8'))
+      self.assertTrue(resp['ok'])
+    finally:
+      self.server.MAX_RPC_LINE_BYTES = orig_cap
 
 
 if __name__ == '__main__':

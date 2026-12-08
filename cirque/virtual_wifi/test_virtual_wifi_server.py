@@ -670,14 +670,16 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
       mgr.setup_container_interface(
           'ap_br', fnode, '02:00:00:00:01:01', '10.0.1.1', 'fd11:22::1', True
       )
-      self.assertIn('ip addr replace 10.0.1.1/24 dev wlan0', exec_cmds[0])
-      self.assertIn(
-          'ip -6 addr replace fd11:22::1/64 dev wlan0 nodad', exec_cmds[0]
-      )
+      self.assertIsInstance(exec_cmds[0], list)
+      self.assertEqual(exec_cmds[0][:2], ['sh', '-c'])
+      self.assertIn('ip addr replace "$3" dev wlan0', exec_cmds[0][2])
+      self.assertIn('ip -6 addr replace "$4" dev wlan0 nodad', exec_cmds[0][2])
+      self.assertIn('10.0.1.1/24', exec_cmds[0][4:])
+      self.assertIn('fd11:22::1/64', exec_cmds[0][4:])
       exec_cmds.clear()
 
       mgr.setup_container_interface('wifi0', fnode, mac, ipv4, ipv6, False)
-      self.assertNotIn('ip addr replace', exec_cmds[0])
+      self.assertNotIn('ip addr replace', str(exec_cmds[0]))
 
       res_unreg = mgr.connect_station_to_ap(
           'non_existent', 'HomeSSID', 'HomePass123'
@@ -2445,25 +2447,31 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
           mock_dhcpcd.assert_not_called()
 
           # Verify container.exec_run invocations for tap interface
-          cmd_strings = [
+          raw_cmds = [
               call_args[0][0]
               for call_args in mock_container.exec_run.call_args_list
           ]
           self.assertTrue(
-              any('cirque_tap0 up' in c for c in cmd_strings),
-              f'Expected cirque_tap0 up in cmds: {cmd_strings}',
+              any(
+                  isinstance(c, list)
+                  and c[:2] == ['sh', '-c']
+                  and 'ip link set dev "$1" up' in c[2]
+                  and 'cirque_tap0' in c[4:]
+                  for c in raw_cmds
+              ),
+              f'Expected positional cirque_tap0 up in cmds: {raw_cmds}',
           )
           has_agent = any(
-              'vwifi_l2_agent.py' in c and 'cirque_tap0' in c
-              for c in cmd_strings
+              'vwifi_l2_agent.py' in str(c) and 'cirque_tap0' in str(c)
+              for c in raw_cmds
           )
           self.assertTrue(
               has_agent,
-              f'Expected vwifi_l2_agent on cirque_tap0 in cmds: {cmd_strings}',
+              f'Expected vwifi_l2_agent on cirque_tap0 in cmds: {raw_cmds}',
           )
           self.assertFalse(
-              any('vwifi_phy' in c for c in cmd_strings),
-              f'No vwifi_phy expected for tap station in: {cmd_strings}',
+              any('vwifi_phy' in str(c) for c in raw_cmds),
+              f'No vwifi_phy expected for tap station in: {raw_cmds}',
           )
       finally:
         mgr.stop_all()

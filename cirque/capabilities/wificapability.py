@@ -329,12 +329,14 @@ class WiFiCapability(BaseCapability):
             f"{mgr.wpa_cli_path}:/sbin/wpa_cli:ro",
             f"{mgr.wpa_cli_path}:/usr/sbin/wpa_cli:ro",
         ])
+      bin_dir = getattr(mgr, "bin_dir", os.path.join(mgr.runtime_dir, "bin"))
       volumes.extend([
           (
               f"{mgr.wpa_conf_path}:"
               "/etc/dbus-1/system.d/fi.w1.wpa_supplicant1.conf:ro"
           ),
           f"{mgr.runtime_dir}:/dev/virtual_wifi",
+          f"{bin_dir}:/dev/virtual_wifi/bin:ro",
           f"{mgr.iwlist_path}:/sbin/iwlist:ro",
           f"{mgr.iwlist_path}:/usr/sbin/iwlist:ro",
       ])
@@ -436,18 +438,40 @@ class WiFiCapability(BaseCapability):
 
   def disable_capability(self, docker_node):
     with WiFiCapability._SHARED_LOCK:
-      if self.station_id in WiFiCapability.WIFI_STATIONS_LIST:
-        WiFiCapability.WIFI_STATIONS_LIST.remove(self.station_id)
+      station_id = self.station_id
+      if station_id in WiFiCapability.WIFI_STATIONS_LIST:
+        WiFiCapability.WIFI_STATIONS_LIST.remove(station_id)
       wpa_dbus = WiFiCapability._SHARED_WPA_DBUS
       mgr = WiFiCapability._SHARED_DOCKER_MANAGER
+      server = WiFiCapability._SHARED_VIRTUAL_SERVER
       no_stations_left = not WiFiCapability.WIFI_STATIONS_LIST
     if self.use_virtual_wifi_tcp:
-      if wpa_dbus is not None and hasattr(wpa_dbus, "detach_station"):
-        wpa_dbus.detach_station(self.station_id)
-      if mgr is not None:
-        mgr.unregister_station(self.station_id)
+      self._shared_bt_adapt = None
+      if station_id:
+        if wpa_dbus is not None and hasattr(wpa_dbus, "detach_station"):
+          try:
+            wpa_dbus.detach_station(station_id)
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            self.logger.debug("detach_station(%s) failed: %s", station_id, exc)
+        if mgr is not None:
+          try:
+            mgr.unregister_station(station_id)
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            self.logger.debug(
+                "unregister_station(%s) failed: %s", station_id, exc
+            )
+        elif server is not None:
+          try:
+            server.unregister_station(station_id)
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            self.logger.debug(
+                "server.unregister_station(%s) failed: %s", station_id, exc
+            )
       if no_stations_left:
-        WiFiCapability.stop_virtual_server()
+        with WiFiCapability._SHARED_LOCK:
+          should_stop = not WiFiCapability.WIFI_STATIONS_LIST
+        if should_stop:
+          WiFiCapability.stop_virtual_server()
       return
     try:
       docker_node.container.exec_run("killall wpa_supplicant")
@@ -582,7 +606,7 @@ class WiFiCapability(BaseCapability):
         os.path.join(self.RUNTIME_NAMESPACE, docker_node.name)
     ):
       return
-    phy_device = getattr(docker_node, "phy_device", None)
+    phy_device = getattr(docker_node, "wlan_phy_device", None)
     if (
         phy_device
         and NetNS is not None

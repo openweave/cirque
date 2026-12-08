@@ -24,6 +24,7 @@ import ipaddress
 import json
 import logging
 import os
+import select
 import socket
 import struct
 import threading
@@ -55,6 +56,9 @@ from cirque.virtual_wifi.wpa2_crypto import (
 )
 
 logger = logging.getLogger('VirtualWiFiServer')
+
+MAX_RPC_LINE_BYTES = 1024 * 1024
+EAPOL_SEND_TIMEOUT_S = 2.0
 
 # In-process distribution-system pseudo-stations (VirtualDhcpServer,
 # VirtualRaServer). They transmit with the AP MAC (02:00:00:00:01:01) but are
@@ -196,6 +200,8 @@ def _fix_ipv4_l4_checksum(frame: bytes) -> bytes:
     - Bytes 14+ihl : L4 segment start
   """
   ihl = (frame[14] & 0x0F) * 4
+  if ihl < 20:
+    return frame
   total_len = struct.unpack('!H', frame[16:18])[0]
   if 14 + total_len > len(frame) or total_len < ihl:
     return frame
@@ -398,6 +404,9 @@ class VirtualWiFiAuthState:
 class VirtualWiFiServer:
   """3-port TCP Virtual Wi-Fi Medium Server (Control, 802.11 Mgmt, L2 Data)."""
 
+  MAX_RPC_LINE_BYTES = MAX_RPC_LINE_BYTES
+  EAPOL_SEND_TIMEOUT_S = EAPOL_SEND_TIMEOUT_S
+
   def __init__(
       self,
       host: str = '127.0.0.1',
@@ -415,6 +424,9 @@ class VirtualWiFiServer:
     self._running = False
     self._aps: Dict[str, VirtualWiFiApState] = {}
     self._stations: Dict[str, VirtualWiFiStationState] = {}
+    self._next_ap_id: int = 0
+    self._next_bssid_seq: int = 1
+    self._next_station_mac_seq: int = 1
     self._mac_to_station: Dict[bytes, str] = {}
     self._bss_mac_to_station: Dict[Tuple[str, bytes], str] = {}
     self._data_clients: Dict[str, socket.socket] = {}
@@ -570,7 +582,12 @@ class VirtualWiFiServer:
     with self._lock:
       self._running = False
       to_close = list(self._data_clients.values())
+      for sock_list in self._station_sockets.values():
+        for s in sock_list:
+          if all(existing is not s for existing in to_close):
+            to_close.append(s)
       self._data_clients.clear()
+      self._station_sockets.clear()
       self._data_client_gen.clear()
       self._socket_send_locks.clear()
       self._mac_to_station.clear()
@@ -756,18 +773,23 @@ class VirtualWiFiServer:
         if ap_id is not None:
           resolved_id = str(ap_id)
         else:
-          slot_id = 0
-          while f'ap{slot_id}' in self._aps:
-            slot_id += 1
-          resolved_id = f'ap{slot_id}'
+          while f'ap{self._next_ap_id}' in self._aps:
+            self._next_ap_id += 1
+          resolved_id = f'ap{self._next_ap_id}'
+          self._next_ap_id += 1
         used_bssids = {a.bssid.lower() for a in self._aps.values()}
         if bssid is not None:
           resolved_bssid = str(bssid)
         else:
-          b_slot = 1
-          while f'02:00:00:00:01:{b_slot:02x}' in used_bssids:
-            b_slot += 1
-          resolved_bssid = f'02:00:00:00:01:{b_slot:02x}'
+          while True:
+            seq = self._next_bssid_seq
+            self._next_bssid_seq += 1
+            b4 = (0x01 + (seq // 256)) & 0xFF
+            b5 = seq & 0xFF
+            cand_bssid = f'02:00:00:00:{b4:02x}:{b5:02x}'
+            if cand_bssid not in used_bssids:
+              resolved_bssid = cand_bssid
+              break
         used_v4 = {a.ipv4_subnet for a in self._aps.values()}
         used_v6 = {a.ipv6_prefix for a in self._aps.values()}
         v4_sub, v4_gw, v6_pfx, v6_gw = resolve_ap_network_config(
@@ -849,8 +871,9 @@ class VirtualWiFiServer:
       existing = self._stations.get(station_id)
       target_ap = self._aps.get(str(ap_id)) if ap_id else None
       if existing is not None:
-        if mac_addr:
+        if mac_addr or (resolved_non_learning and not existing.is_non_learning):
           self._clear_station_mac_learning(station_id)
+        if mac_addr:
           existing.mac_addr = mac_addr
         if resolved_non_learning:
           existing.is_non_learning = True
@@ -874,8 +897,19 @@ class VirtualWiFiServer:
           existing.state = 'completed'
           existing.disconnect_reason = ''
         return existing
-      idx = len(self._stations) + 1
-      resolved_mac = mac_addr or f'02:00:00:00:02:{idx:02x}'
+      if mac_addr:
+        resolved_mac = mac_addr
+      else:
+        used_macs = {s.mac_addr.lower() for s in self._stations.values()}
+        while True:
+          seq = self._next_station_mac_seq
+          self._next_station_mac_seq += 1
+          b4 = (0x02 + (seq // 256)) & 0xFF
+          b5 = seq & 0xFF
+          cand_mac = f'02:00:00:00:{b4:02x}:{b5:02x}'
+          if cand_mac not in used_macs:
+            resolved_mac = cand_mac
+            break
       mac_bytes = bytes.fromhex(resolved_mac.replace(':', ''))
       resolved_ap_id = str(ap_id) if ap_id else ''
       station = VirtualWiFiStationState(
@@ -1015,14 +1049,15 @@ class VirtualWiFiServer:
         sta_mac + ap_mac + struct.pack('!H', ETHERTYPE_EAPOL) + eapol_bytes
     )
     pkt = struct.pack('!H', len(eth_frame)) + eth_frame
-    if self._pcap_medium_writer is not None:
-      self._pcap_medium_writer.write_frame(eth_frame)
-    if self._pcap_ap_writer is not None:
-      self._pcap_ap_writer.write_frame(eth_frame)
-    sta_w = self._get_or_create_sta_pcap_writer(station_id)
-    if sta_w is not None:
-      sta_w.write_frame(eth_frame)
+    writers: List[Any] = []
     with self._lock:
+      if self._pcap_medium_writer is not None:
+        writers.append(self._pcap_medium_writer)
+      if self._pcap_ap_writer is not None:
+        writers.append(self._pcap_ap_writer)
+      sta_w = self._get_or_create_sta_pcap_writer(station_id)
+      if sta_w is not None:
+        writers.append(sta_w)
       st = self._stations.get(station_id)
       if st is not None:
         st.tx_packets += 1
@@ -1030,14 +1065,28 @@ class VirtualWiFiServer:
       primary = self._data_clients.get(station_id)
       if primary is not None and all(s is not primary for s in socks):
         socks.append(primary)
+    for writer in writers:
+      try:
+        writer.write_frame(eth_frame)
+      except OSError as exc:
+        logger.debug('EAPOL PCAP write_frame failed: %s', exc)
     sent_any = False
     for sock in socks:
       send_lock = self._get_socket_send_lock(sock)
       try:
         with send_lock:
+          if isinstance(sock, socket.socket):
+            _, writable, _ = select.select(
+                [], [sock], [], self.EAPOL_SEND_TIMEOUT_S
+            )
+            if not writable:
+              logger.warning(
+                  'Timed out sending EAPOL frame to station %s', station_id
+              )
+              continue
           sock.sendall(pkt)
           sent_any = True
-      except OSError:
+      except (OSError, ValueError):
         pass
     return sent_any
 
@@ -1062,13 +1111,15 @@ class VirtualWiFiServer:
   ) -> Optional[bytes]:
     """Initiates WPA2 4-way handshake on AP: creates state and returns Msg1."""
     with self._lock:
+      target_ap = self._aps.get(ap_id)
+      if target_ap is None:
+        existing = self._stations.get(station_id)
+        if existing is not None:
+          self._reset_station_association(existing)
+        return None
       station = self._stations.get(station_id) or self.register_station(
           station_id
       )
-      target_ap = self._aps.get(ap_id)
-      if target_ap is None:
-        self._reset_station_association(station)
-        return None
 
       if station.associated_ap_id != target_ap.ap_id:
         station.ipv4_addr = ''
@@ -1111,11 +1162,14 @@ class VirtualWiFiServer:
           key_data=b'',
       )
       msg1_bytes = msg1.encode()
-      if send_data_client:
-        self._send_eapol_frame_to_station(
-            station_id, target_ap.bssid, station.mac_addr, msg1_bytes
-        )
-      return msg1_bytes
+      ap_bssid = target_ap.bssid
+      sta_mac = station.mac_addr
+
+    if send_data_client:
+      self._send_eapol_frame_to_station(
+          station_id, ap_bssid, sta_mac, msg1_bytes
+      )
+    return msg1_bytes
 
   def process_eapol_frame(
       self, station_id: str, eapol_bytes: bytes, send_data_client: bool = True
@@ -1124,6 +1178,7 @@ class VirtualWiFiServer:
 
     Returns (success, response_eapol_bytes).
     """
+    msg3_to_send: Optional[Tuple[str, str, bytes]] = None
     with self._lock:
       station = self._stations.get(station_id)
       auth_state = self._auth_states.get(station_id)
@@ -1216,12 +1271,7 @@ class VirtualWiFiServer:
         msg3_zeroed = msg3.encode_with_zeroed_mic()
         msg3.mic = compute_mic(ptk.kck, msg3_zeroed)
         msg3_bytes = msg3.encode()
-
-        if send_data_client:
-          self._send_eapol_frame_to_station(
-              station_id, target_ap.bssid, station.mac_addr, msg3_bytes
-          )
-        return True, msg3_bytes
+        msg3_to_send = (target_ap.bssid, station.mac_addr, msg3_bytes)
 
       elif auth_state.state == 'WAIT_MSG4':
         # Msg4: Pairwise, MIC, Secure, Replay Counter matches Msg3
@@ -1255,11 +1305,18 @@ class VirtualWiFiServer:
             target_ap.ap_id,
         )
         return True, None
+      else:
+        logger.warning(
+            'Unrecognized or out-of-order EAPOL frame from %s', station_id
+        )
+        return False, None
 
-      logger.warning(
-          'Unrecognized or out-of-order EAPOL frame from %s', station_id
+    ap_bssid, sta_mac, msg3_bytes = msg3_to_send
+    if send_data_client:
+      self._send_eapol_frame_to_station(
+          station_id, ap_bssid, sta_mac, msg3_bytes
       )
-      return False, None
+    return True, msg3_bytes
 
   def authenticate_and_associate(
       self, station_id: str, ssid: str, psk: str
@@ -1302,8 +1359,6 @@ class VirtualWiFiServer:
           else next(iter(self._aps.values()), None)
       )
       mac_bytes = bytes.fromhex(station.mac_addr.replace(':', ''))
-      if not self._is_non_learning_station(station_id, station):
-        self._mac_to_station[mac_bytes] = station_id
       if target_ap is None or station.is_ap_bridge:
         station.state = 'completed'
         station.disconnect_reason = ''
@@ -1312,6 +1367,7 @@ class VirtualWiFiServer:
           station.associated_ssid = target_ap.ssid
           station.associated_bssid = target_ap.bssid
         if not self._is_non_learning_station(station_id, station):
+          self._mac_to_station[mac_bytes] = station_id
           self._bss_mac_to_station[(station.associated_ap_id, mac_bytes)] = (
               station_id
           )
@@ -1326,6 +1382,7 @@ class VirtualWiFiServer:
         Wpa2SupplicantStateMachine,
     )
 
+    handshake_ok = False
     msg1 = self.initiate_eapol_handshake(
         station_id, resolved_ap_id, send_data_client=False
     )
@@ -1343,16 +1400,25 @@ class VirtualWiFiServer:
         if ok2 and msg3 is not None and supp.handle_eapol_frame(msg3):
           if sent_frames:
             msg4 = sent_frames.pop(0)
-            self.process_eapol_frame(station_id, msg4, send_data_client=False)
+            ok4, _ = self.process_eapol_frame(
+                station_id, msg4, send_data_client=False
+            )
+            handshake_ok = bool(ok4 and supp.state == 'completed')
     with self._lock:
-      station.state = 'completed'
-      station.disconnect_reason = ''
-      station.associated_ap_id = resolved_ap_id
-      station.associated_ssid = ssid
-      station.associated_bssid = bssid
-      if not self._is_non_learning_station(station_id, station):
-        self._mac_to_station[mac_bytes] = station_id
-        self._bss_mac_to_station[(resolved_ap_id, mac_bytes)] = station_id
+      if handshake_ok:
+        station.state = 'completed'
+        station.disconnect_reason = ''
+        station.associated_ap_id = resolved_ap_id
+        station.associated_ssid = ssid
+        station.associated_bssid = bssid
+        if not self._is_non_learning_station(station_id, station):
+          self._mac_to_station[mac_bytes] = station_id
+          self._bss_mac_to_station[(resolved_ap_id, mac_bytes)] = station_id
+      else:
+        self._auth_states.pop(station_id, None)
+        self._reset_station_association(
+            station, reason='reassociate_handshake_failed'
+        )
       return station
 
   def _accept_loop(self, srv: socket.socket, handler) -> None:
@@ -1393,13 +1459,20 @@ class VirtualWiFiServer:
     # Intercept EAPOL frames (Ethertype 0x888E) at offset 12..14
     if len(frame) >= 14 and frame[12:14] == b'\x88\x8e':
       eapol_payload = frame[14:]
-      if self._pcap_medium_writer is not None:
-        self._pcap_medium_writer.write_frame(frame)
-      if self._pcap_ap_writer is not None:
-        self._pcap_ap_writer.write_frame(frame)
-      sta_w = self._get_or_create_sta_pcap_writer(station_id)
-      if sta_w is not None:
-        sta_w.write_frame(frame)
+      eapol_writers: List[Any] = []
+      with self._lock:
+        if self._pcap_medium_writer is not None:
+          eapol_writers.append(self._pcap_medium_writer)
+        if self._pcap_ap_writer is not None:
+          eapol_writers.append(self._pcap_ap_writer)
+        sta_w = self._get_or_create_sta_pcap_writer(station_id)
+        if sta_w is not None:
+          eapol_writers.append(sta_w)
+      for w in eapol_writers:
+        try:
+          w.write_frame(frame)
+        except OSError as exc:
+          logger.debug('EAPOL PCAP write_frame failed: %s', exc)
       self.process_eapol_frame(station_id, eapol_payload)
       return
 
@@ -1546,7 +1619,7 @@ class VirtualWiFiServer:
     for w in writers_to_record:
       try:
         w.write_frame(fixed_frame)
-      except Exception as exc:  # pylint: disable=broad-exception-caught
+      except OSError as exc:
         logger.debug('PCAP write_frame failed: %s', exc)
 
     for peer_sock in target_socks:
@@ -1624,12 +1697,21 @@ class VirtualWiFiServer:
       self._cleanup_data_client(station_id, client_sock)
 
   def _process_json_stream(self, client_sock: socket.socket) -> None:
-    f_in = client_sock.makefile('r', encoding='utf-8')
-    for raw_line in f_in:
-      line = raw_line.strip()
-      if line:
-        resp = self._dispatch_rpc(json.loads(line))
-        client_sock.sendall((json.dumps(resp) + '\n').encode('utf-8'))
+    max_bytes = self.MAX_RPC_LINE_BYTES
+    with client_sock.makefile('rb') as f_in:
+      while True:
+        raw_line = f_in.readline(max_bytes + 1)
+        if not raw_line:
+          break
+        if len(raw_line) > max_bytes and not raw_line.endswith(b'\n'):
+          logger.warning(
+              'Closing RPC client: line exceeded %d bytes', max_bytes
+          )
+          return
+        line = raw_line.decode('utf-8').strip()
+        if line:
+          resp = self._dispatch_rpc(json.loads(line))
+          client_sock.sendall((json.dumps(resp) + '\n').encode('utf-8'))
 
   def _handle_json_client(self, client_sock: socket.socket) -> None:
     try:

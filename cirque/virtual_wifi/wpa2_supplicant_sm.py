@@ -199,8 +199,12 @@ class Wpa2SupplicantStateMachine:
 
   def _handle_msg3(self, msg3: EapolKeyFrame) -> bool:
     """Processes EAPOL Msg3 from AP, verifies MIC & replay counter, sends Msg4."""
-    if self.ptk is None:
-      logger.error('Cannot process Msg3: PTK not established')
+    if self.ptk is None or self.anonce is None:
+      logger.error('Cannot process Msg3: PTK or ANonce not established')
+      return False
+
+    if msg3.nonce != self.anonce:
+      logger.warning('Msg3 ANonce mismatch')
       return False
 
     # Check replay counter strictly greater than msg1
@@ -218,16 +222,19 @@ class Wpa2SupplicantStateMachine:
       logger.warning('Msg3 MIC verification failed')
       return False
 
-    self.last_replay_counter = msg3.replay_counter
+    # WPA2-PSK Msg3 must carry encrypted GTK KDE
+    if not msg3.encrypted_key_data or not msg3.key_data:
+      logger.warning('Msg3 missing required encrypted GTK key data')
+      return False
 
-    # Unwrap GTK from Key Data if encrypted key data bit is set
-    if msg3.encrypted_key_data and msg3.key_data:
-      try:
-        decrypted_key_data = aes_key_unwrap(self.ptk.kek, msg3.key_data)
-        self.gtk = parse_gtk_from_kde(decrypted_key_data)
-      except Exception as e:
-        logger.warning('Failed to decrypt/parse GTK from Msg3: %s', e)
-        return False
+    try:
+      decrypted_key_data = aes_key_unwrap(self.ptk.kek, msg3.key_data)
+      self.gtk = parse_gtk_from_kde(decrypted_key_data)
+    except Exception as e:
+      logger.warning('Failed to decrypt/parse GTK from Msg3: %s', e)
+      return False
+
+    self.last_replay_counter = msg3.replay_counter
 
     # Build Msg4
     # Key Info: Pairwise (bit 3), MIC (bit 8), Secure (bit 9), Version 2
