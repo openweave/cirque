@@ -23,6 +23,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from cirque.virtual_wifi import wpa_dbus_daemon
 from cirque.virtual_wifi.docker_wifi_bridge import DockerVirtualWiFiManager
 from cirque.virtual_wifi.server import VirtualWiFiServer
 from cirque.virtual_wifi.wpa_dbus_daemon import (
@@ -426,6 +427,26 @@ class TestWpaDbusDaemonSaveConfigAndErrorGuard(unittest.TestCase):
       self.service.stop()
       proc.terminate()
       proc.wait(timeout=3)
+
+  def test_start_and_attach_gracefully_noop_when_glib_or_gio_unavailable(self):
+    """Verifies start() and attach_container_bus() return False without PyGObject."""
+    self.service.stop()
+    with mock.patch.object(wpa_dbus_daemon, 'GLib', None):
+      self.assertFalse(self.service.start())
+      self.assertFalse(self.service._running)
+      self.assertFalse(
+          self.service.attach_container_bus(
+              'wifi0', '/nonexistent/dbus.sock', timeout_s=0.1
+          )
+      )
+    with mock.patch.object(wpa_dbus_daemon, 'Gio', None):
+      self.assertFalse(
+          self.service.attach_container_bus(
+              'wifi0', '/nonexistent/dbus.sock', timeout_s=0.1
+          )
+      )
+    # stop() remains safe after no-op start().
+    self.service.stop()
 
 
 if __name__ == '__main__':
