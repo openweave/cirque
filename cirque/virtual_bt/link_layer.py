@@ -28,6 +28,8 @@ from cirque.connectivity.rf_channel_simulator import RfChannelSimulator
 
 logger = logging.getLogger('VirtualBtLinkLayer')
 
+MAX_FRAME_LEN = 1024 * 1024
+
 
 class LinkLayerPduType(str, Enum):
   """Simulated Bluetooth LE Link Layer / Baseband PDU Types."""
@@ -118,9 +120,9 @@ class LinkLayerStreamReader:
     frames: List[LinkLayerFrame] = []
     while len(self._buffer) >= 4:
       msg_len = struct.unpack_from('!I', self._buffer, 0)[0]
-      if msg_len > 1024 * 1024:
-        del self._buffer[:4]
-        continue
+      if msg_len > MAX_FRAME_LEN:
+        self._buffer.clear()
+        raise ValueError(f'Oversized LinkLayer frame: {msg_len} bytes')
       if len(self._buffer) < 4 + msg_len:
         break
       raw_json = bytes(self._buffer[4 : 4 + msg_len])
@@ -150,6 +152,7 @@ class LinkLayerHub:
     self._lock = threading.RLock()
     self._local_listeners: Dict[str, Callable[[LinkLayerFrame], None]] = {}
     self._peer_sockets: Dict[int, socket.socket] = {}
+    self._peer_send_locks: Dict[int, threading.Lock] = {}
     self._rssi_matrix: Dict[Tuple[str, str], int] = {}
     self._default_rssi: int = -45
     self._packet_loss_rate: float = 0.0
@@ -206,11 +209,17 @@ class LinkLayerHub:
     with self._lock:
       fd = sock.fileno()
       self._peer_sockets[fd] = sock
+      self._peer_send_locks[fd] = threading.Lock()
       return fd
 
-  def remove_peer_socket(self, fd: int) -> None:
+  def remove_peer_socket(
+      self, fd: int, sock: Optional[socket.socket] = None
+  ) -> None:
     with self._lock:
+      if sock is not None and self._peer_sockets.get(fd) is not sock:
+        return
       self._peer_sockets.pop(fd, None)
+      self._peer_send_locks.pop(fd, None)
 
   def set_rssi(self, src_bd_addr: str, dst_bd_addr: str, rssi: int) -> None:
     with self._lock:
@@ -340,7 +349,7 @@ class LinkLayerHub:
           local_targets.append((target_addr, cb))
 
       peer_socks = [
-          (fd, s)
+          (fd, s, self._peer_send_locks.get(fd))
           for fd, s in self._peer_sockets.items()
           if fd != exclude_peer_fd
       ]
@@ -399,15 +408,24 @@ class LinkLayerHub:
         logger.warning('Error in LinkLayer frame delivery callback: %s', exc)
 
     wire = frame.to_wire_bytes()
-    dead_fds = []
-    for fd, sock in peer_socks:
+    dead_peers = []
+    for entry in peer_socks:
+      if len(entry) == 3:
+        fd, sock, peer_lock = entry
+      else:
+        fd, sock = entry
+        peer_lock = None
+      if peer_lock is None:
+        with self._lock:
+          peer_lock = self._peer_send_locks.setdefault(fd, threading.Lock())
       try:
-        sock.sendall(wire)
+        with peer_lock:
+          sock.sendall(wire)
       except OSError as exc:
         logger.warning(
             'Error sending wire bytes to peer socket %d: %s', fd, exc
         )
-        dead_fds.append(fd)
+        dead_peers.append((fd, sock))
 
-    for fd in dead_fds:
-      self.remove_peer_socket(fd)
+    for fd, sock in dead_peers:
+      self.remove_peer_socket(fd, sock)

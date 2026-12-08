@@ -23,6 +23,8 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger('VirtualBtClient')
 
+MAX_CONTROL_LINE_BYTES = 1024 * 1024
+
 from cirque.virtual_bt.hci_h4 import (
     H4Packet,
     H4PacketType,
@@ -56,7 +58,16 @@ class VirtualBtControlClient:
         if not chunk:
           break
         buf += chunk
-      return json.loads(buf.decode('utf-8').strip())
+        if len(buf) > MAX_CONTROL_LINE_BYTES:
+          raise ValueError(
+              f'Control response exceeds {MAX_CONTROL_LINE_BYTES} bytes'
+          )
+      line = buf.split(b'\n', 1)[0]
+      if len(line) > MAX_CONTROL_LINE_BYTES:
+        raise ValueError(
+            f'Control response exceeds {MAX_CONTROL_LINE_BYTES} bytes'
+        )
+      return json.loads(line.decode('utf-8').strip())
 
   def create_controller(
       self,
@@ -154,6 +165,7 @@ class H4TcpClient:
     self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     self.parser = H4StreamParser()
     self._lock = threading.RLock()
+    self._tx_lock = threading.Lock()
     self._events: List[H4Packet] = []
     self._acl_packets: List[Tuple[int, int, bytes]] = []
     self._adv_reports: List[Dict[str, object]] = []
@@ -163,7 +175,8 @@ class H4TcpClient:
     self._running = True
 
     if bind_controller_id:
-      self.sock.sendall(f'BIND {bind_controller_id}\n'.encode('utf-8'))
+      with self._tx_lock:
+        self.sock.sendall(f'BIND {bind_controller_id}\n'.encode('utf-8'))
 
     self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
     self._rx_thread.start()
@@ -171,9 +184,15 @@ class H4TcpClient:
   def close(self) -> None:
     self._running = False
     try:
+      self.sock.shutdown(socket.SHUT_RDWR)
+    except OSError as exc:
+      logger.debug('Error shutting down client socket: %s', exc)
+    try:
       self.sock.close()
     except OSError as exc:
       logger.debug('Error closing client socket: %s', exc)
+    with self._cv:
+      self._cv.notify_all()
 
   def _ingest_rx_packets(self, packets: List[H4Packet]) -> None:
     with self._cv:
@@ -182,7 +201,11 @@ class H4TcpClient:
           self._events.append(pkt)
           self._parse_le_meta(pkt.payload)
         elif pkt.packet_type == H4PacketType.ACL_DATA:
-          acl = parse_acl_packet(pkt.payload)
+          try:
+            acl = parse_acl_packet(pkt.payload)
+          except ValueError as exc:
+            logger.warning('Skipping malformed H4 ACL packet: %s', exc)
+            continue
           cinfo = self._connections.get(acl[0])
           self._acl_packets.append(
               AclPacket(acl, cinfo.get('generation') if cinfo else None)
@@ -190,14 +213,19 @@ class H4TcpClient:
       self._cv.notify_all()
 
   def _rx_loop(self) -> None:
-    while self._running:
-      try:
-        chunk = self.sock.recv(4096)
-        if not chunk:
+    try:
+      while self._running:
+        try:
+          chunk = self.sock.recv(4096)
+          if not chunk:
+            break
+          self._ingest_rx_packets(self.parser.feed(chunk))
+        except OSError:
           break
-        self._ingest_rx_packets(self.parser.feed(chunk))
-      except OSError:
-        break
+    finally:
+      with self._cv:
+        self._running = False
+        self._cv.notify_all()
 
   def _parse_le_meta(self, event_payload: bytes) -> None:
     if len(event_payload) < 3:
@@ -207,7 +235,7 @@ class H4TcpClient:
       subcode = event_payload[2]
       if (
           subcode == LeSubEventCode.ADVERTISING_REPORT
-          and len(event_payload) >= 12
+          and len(event_payload) >= 13
       ):
         data_len = event_payload[12]
         adv_data = event_payload[13 : 13 + data_len]
@@ -269,7 +297,8 @@ class H4TcpClient:
     """Sends an H4 HCI Command and waits for Command_Complete or Status."""
     cmd_payload = struct.pack('<HB', opcode, len(params)) + params
     pkt = H4Packet(H4PacketType.COMMAND, cmd_payload)
-    self.sock.sendall(pkt.to_bytes())
+    with self._tx_lock:
+      self.sock.sendall(pkt.to_bytes())
 
     deadline = time.time() + timeout
     with self._cv:
@@ -404,11 +433,12 @@ class H4TcpClient:
       expected_generation: Optional[int] = None,
   ) -> bool:
     raw = build_acl_packet(handle, l2cap_cid, l2cap_payload).to_bytes()
-    with self._cv:
+    with self._tx_lock:
       if expected_generation is not None:
-        cinfo = self._connections.get(handle)
-        if cinfo is None or cinfo.get('generation') != expected_generation:
-          return False
+        with self._cv:
+          cinfo = self._connections.get(handle)
+          if cinfo is None or cinfo.get('generation') != expected_generation:
+            return False
       self.sock.sendall(raw)
       return True
 

@@ -42,6 +42,7 @@ __all__ = [
 logger = logging.getLogger('VirtualBtServer')
 
 _H4_SINK_QUEUE_MAX = 4096
+MAX_CONTROL_LINE_BYTES = 1024 * 1024
 
 # Optional ASCII preamble of a shared-port H4 stream: `BIND <controller_id>\n`.
 _BIND_PREAMBLE_PREFIX = b'BIND '
@@ -385,25 +386,41 @@ class VirtualBluetoothServer:
     with self._lock:
       ctrls = list(self._controllers.values())
     for ctrl in ctrls:
-      with ctrl._lock:
-        ctrl.state.adv_enabled = False
-        ctrl.state.scan_enabled = False
-        ctrl.state.connections.clear()
-        ctrl._peer_to_handle.clear()
-        ctrl._next_handle = 0x0040
+      ctrl.reset_state()
     if hasattr(self, 'phy_hub') and self.phy_hub is not None:
       self.phy_hub.reset_medium()
 
-  def connect_remote_phy(self, remote_host: str, remote_port: int) -> bool:
+  def connect_remote_phy(
+      self, remote_host: str, remote_port: int, timeout: float = 5.0
+  ) -> bool:
     """Bridges this server's Link Layer PHY bus with a remote PHY port."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    sock.connect((remote_host, remote_port))
+    if not isinstance(remote_host, str):
+      raise ValueError('remote_host must be a non-empty string')
+    host = remote_host.strip()
+    if not host or any(c.isspace() or ord(c) < 32 for c in host):
+      raise ValueError(f'Invalid remote PHY host: {remote_host!r}')
+    if isinstance(remote_port, bool):
+      raise ValueError(f'Invalid remote PHY port: {remote_port!r}')
+    try:
+      port = int(remote_port)
+    except (TypeError, ValueError) as exc:
+      raise ValueError(f'Invalid remote PHY port: {remote_port!r}') from exc
+    if not 1 <= port <= 65535:
+      raise ValueError(f'Invalid remote PHY port (must be 1..65535): {port}')
+    if timeout <= 0:
+      raise ValueError(f'Invalid remote PHY timeout: {timeout}')
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+      sock.settimeout(None)
+      sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+      sock.close()
+      raise
     with self._lock:
       self._remote_phy_socks.append(sock)
     threading.Thread(
         target=self._handle_phy_client,
-        args=(sock, (remote_host, remote_port)),
+        args=(sock, (host, port)),
         daemon=True,
     ).start()
     return True
@@ -412,10 +429,18 @@ class VirtualBluetoothServer:
     """Processes complete newline-delimited JSON commands from buf."""
     while b'\n' in buf:
       line, buf = buf.split(b'\n', 1)
+      if len(line) > MAX_CONTROL_LINE_BYTES:
+        raise ValueError(
+            f'Control line exceeds {MAX_CONTROL_LINE_BYTES} bytes'
+        )
       line_str = line.decode('utf-8', errors='ignore').strip()
       if line_str:
         resp = self._execute_control_command(line_str)
         conn.sendall((json.dumps(resp) + '\n').encode('utf-8'))
+    if len(buf) > MAX_CONTROL_LINE_BYTES:
+      raise ValueError(
+          f'Control line exceeds {MAX_CONTROL_LINE_BYTES} bytes without newline'
+      )
     return buf
 
   def _handle_control_client(
@@ -428,6 +453,8 @@ class VirtualBluetoothServer:
         if not chunk:
           break
         buf = self._drain_control_buffer(conn, buf + chunk)
+    except ValueError as exc:
+      logger.warning('Closing control client %s: %s', _addr, exc)
     except OSError:
       pass
     finally:
@@ -466,11 +493,14 @@ class VirtualBluetoothServer:
       self.phy_hub.set_isolated(bd_addr, isolated)
       return {'status': 'ok', 'bd_addr': bd_addr, 'isolated': isolated}
     if cmd == 'bridge_remote_phy':
-      r_host, r_port = str(req.get('host', '127.0.0.1')), int(
-          req.get('port', 0)
-      )
-      self.connect_remote_phy(r_host, r_port)
-      return {'status': 'ok', 'bridged_to': f'{r_host}:{r_port}'}
+      r_host = req.get('host', '127.0.0.1')
+      r_port = req.get('port', 0)
+      r_timeout = req.get('timeout', 5.0)
+      try:
+        self.connect_remote_phy(r_host, r_port, timeout=float(r_timeout))
+      except (ValueError, TypeError, OSError) as exc:
+        return {'status': 'error', 'error': str(exc)}
+      return {'status': 'ok', 'bridged_to': f'{r_host.strip()}:{int(r_port)}'}
     if cmd == 'inject_advertisement':
       self.phy_hub.transmit(
           LinkLayerFrame(
@@ -696,10 +726,12 @@ class VirtualBluetoothServer:
           break
         for frame in reader.feed(chunk):
           self.phy_hub.transmit(frame, exclude_peer_fd=fd)
+    except ValueError as exc:
+      logger.warning('Closing PHY peer %s due to framing error: %s', _addr, exc)
     except OSError:
       pass
     finally:
-      self.phy_hub.remove_peer_socket(fd)
+      self.phy_hub.remove_peer_socket(fd, conn)
       try:
         conn.close()
       except OSError:

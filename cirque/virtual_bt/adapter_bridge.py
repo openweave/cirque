@@ -32,24 +32,23 @@ from cirque.virtual_bt.att_db import (
     ATT_OP_ERROR_RSP,
     ATT_OP_EXCHANGE_MTU_REQ,
     ATT_OP_EXCHANGE_MTU_RSP,
+    ATT_OP_EXECUTE_WRITE_REQ,
+    ATT_OP_EXECUTE_WRITE_RSP,
     ATT_OP_FIND_BY_TYPE_VALUE_REQ,
+    ATT_OP_FIND_BY_TYPE_VALUE_RSP,
     ATT_OP_FIND_INFO_REQ,
     ATT_OP_FIND_INFO_RSP,
     ATT_OP_HANDLE_VALUE_CFM,
-    ATT_OP_EXECUTE_WRITE_REQ,
-    ATT_OP_EXECUTE_WRITE_RSP,
-    ATT_OP_HANDLE_VALUE_CFM,
     ATT_OP_HANDLE_VALUE_IND,
     ATT_OP_HANDLE_VALUE_NTF,
-    ATT_OP_READ_BY_GROUP_TYPE_REQ,
-    ATT_OP_READ_BY_GROUP_TYPE_RSP,
-    ATT_OP_READ_BY_TYPE_REQ,
-    ATT_OP_READ_BY_TYPE_RSP,
-    ATT_OP_READ_REQ,
     ATT_OP_PREPARE_WRITE_REQ,
     ATT_OP_PREPARE_WRITE_RSP,
     ATT_OP_READ_BLOB_REQ,
     ATT_OP_READ_BLOB_RSP,
+    ATT_OP_READ_BY_GROUP_TYPE_REQ,
+    ATT_OP_READ_BY_GROUP_TYPE_RSP,
+    ATT_OP_READ_BY_TYPE_REQ,
+    ATT_OP_READ_BY_TYPE_RSP,
     ATT_OP_READ_REQ,
     ATT_OP_READ_RSP,
     ATT_OP_WRITE_CMD,
@@ -58,6 +57,7 @@ from cirque.virtual_bt.att_db import (
     AttDatabase,
     AttServer,
     CCCD_INDICATE,
+    GATT_CHARACTERISTIC_UUID16,
     GATT_CLIENT_CHAR_CONFIG_UUID16,
     GATT_PRIMARY_SERVICE_UUID16,
     uuid_matches,
@@ -278,6 +278,7 @@ class VirtualBluezAdapterBridge:
     # a leaf lock; bridge locks are never acquired while holding it.
     # Reentrant because ATT server callbacks run inside the apply step.
     self._sync_lock = threading.RLock()
+    self._deferred_att_callbacks: Optional[List[Tuple[str, tuple]]] = None
     self._running = False
     self._poll_thread: Optional[threading.Thread] = None
 
@@ -289,6 +290,9 @@ class VirtualBluezAdapterBridge:
     return self._profile
 
   def _on_att_server_cccd(self, handle: int, cccd_val: int) -> None:
+    if self._deferred_att_callbacks is not None:
+      self._deferred_att_callbacks.append(('cccd', (handle, cccd_val)))
+      return
     if self.on_cccd_callback is not None:
       try:
         self.on_cccd_callback(handle, cccd_val)
@@ -299,6 +303,9 @@ class VirtualBluezAdapterBridge:
     del handle
     self.rx_writes.append(data)
     self.att_write_count += 1
+    if self._deferred_att_callbacks is not None:
+      self._deferred_att_callbacks.append(('write', (data,)))
+      return
     if self.on_write_callback is not None:
       try:
         self.on_write_callback(data)
@@ -328,27 +335,42 @@ class VirtualBluezAdapterBridge:
     self._running = False
     with self._att_cv:
       self._att_cv.notify_all()
-    if self.h4_client is not None:
-      self.h4_client.close()
-      self.h4_client = None
+    h4 = self.h4_client
+    if h4 is not None:
+      h4.close()
+    poll_thread = self._poll_thread
+    if (
+        poll_thread is not None
+        and poll_thread.is_alive()
+        and poll_thread is not threading.current_thread()
+    ):
+      poll_thread.join(timeout=2.0)
+    self._poll_thread = None
+    with self._sync_lock:
+      if self.h4_client is h4:
+        self.h4_client = None
 
   def reset(self) -> None:
     """Resets bridge connection tracking and underlying H4 controller state."""
-    with self._lock:
-      self.connected_handles.clear()
-      self.discovered_peripherals.clear()
-      self.rx_writes.clear()
-      self.rx_indications.clear()
-      self.discovered_gatt.clear()
-      with self._att_cv:
-        self._h4_conn_generations.clear()
-        self._retired_h4_conn_generations.clear()
-        self._pending_att_responses.clear()
-        self._pending_att_response_gens.clear()
-        self._att_timed_out_bearers.clear()
-      self.att_server.reset_connection_state()
-    if self.h4_client is not None:
-      self.h4_client.reset()
+    with self._sync_lock:
+      h4 = self.h4_client
+      try:
+        if h4 is not None:
+          h4.reset()
+      finally:
+        with self._lock:
+          self.connected_handles.clear()
+          self.discovered_peripherals.clear()
+          self.rx_writes.clear()
+          self.rx_indications.clear()
+          self.discovered_gatt.clear()
+          with self._att_cv:
+            self._h4_conn_generations.clear()
+            self._retired_h4_conn_generations.clear()
+            self._pending_att_responses.clear()
+            self._pending_att_response_gens.clear()
+            self._att_timed_out_bearers.clear()
+          self.att_server.reset_connection_state()
 
   def _h4_conn_state(
       self, conn_handle: int
@@ -696,10 +718,12 @@ class VirtualBluezAdapterBridge:
       scan_rsp_data: bytes = b'',
       bd_addr: Optional[str] = None,
   ) -> None:
-    self._custom_adv_params = (bytes(adv_data), bytes(scan_rsp_data), bd_addr)
-    if self.h4_client is None:
+    with self._lock:
+      self._custom_adv_params = (bytes(adv_data), bytes(scan_rsp_data), bd_addr)
+    h4 = self.h4_client
+    if h4 is None:
       return
-    self.h4_client.start_advertising(
+    h4.start_advertising(
         adv_data, scan_rsp_data=scan_rsp_data, bd_addr=bd_addr
     )
 
@@ -723,6 +747,10 @@ class VirtualBluezAdapterBridge:
     expected_resp_opcodes = {
         ATT_OP_EXCHANGE_MTU_REQ: {ATT_OP_EXCHANGE_MTU_RSP, ATT_OP_ERROR_RSP},
         ATT_OP_FIND_INFO_REQ: {ATT_OP_FIND_INFO_RSP, ATT_OP_ERROR_RSP},
+        ATT_OP_FIND_BY_TYPE_VALUE_REQ: {
+            ATT_OP_FIND_BY_TYPE_VALUE_RSP,
+            ATT_OP_ERROR_RSP,
+        },
         ATT_OP_READ_BY_TYPE_REQ: {ATT_OP_READ_BY_TYPE_RSP, ATT_OP_ERROR_RSP},
         ATT_OP_READ_REQ: {ATT_OP_READ_RSP, ATT_OP_ERROR_RSP},
         ATT_OP_READ_BY_GROUP_TYPE_REQ: {
@@ -852,7 +880,11 @@ class VirtualBluezAdapterBridge:
     mtu_rsp = self.send_att_request(conn_handle, mtu_req, timeout=timeout)
     server_mtu = (
         struct.unpack('<H', mtu_rsp[1:3])[0]
-        if mtu_rsp[0] == ATT_OP_EXCHANGE_MTU_RSP
+        if (
+            mtu_rsp
+            and len(mtu_rsp) >= 3
+            and mtu_rsp[0] == ATT_OP_EXCHANGE_MTU_RSP
+        )
         else 23
     )
     effective_mtu = max(23, min(247, server_mtu))
@@ -870,7 +902,7 @@ class VirtualBluezAdapterBridge:
         break
       elem_len = svc_rsp[1]
       raw_services = svc_rsp[2:]
-      if elem_len <= 0 or len(raw_services) < elem_len:
+      if elem_len < 4 or len(raw_services) < elem_len:
         break
       last_end_h = svc_cur_start
       for offset in range(0, len(raw_services), elem_len):
@@ -910,7 +942,7 @@ class VirtualBluezAdapterBridge:
         break
       char_elem_len = char_rsp[1]
       raw_chars = char_rsp[2:]
-      if char_elem_len <= 0 or len(raw_chars) < char_elem_len:
+      if char_elem_len < 5 or len(raw_chars) < char_elem_len:
         break
       last_val_h = cur_start
       for offset in range(0, len(raw_chars), char_elem_len):
@@ -957,27 +989,30 @@ class VirtualBluezAdapterBridge:
       if desc_rsp[0] != ATT_OP_FIND_INFO_RSP or len(desc_rsp) < 2:
         break
       fmt = desc_rsp[1]
+      if fmt not in (0x01, 0x02):
+        break
       raw_descs = desc_rsp[2:]
       unit_len = 4 if fmt == 0x01 else 18
-      if unit_len <= 0 or len(raw_descs) < unit_len:
+      if len(raw_descs) < unit_len:
         break
       last_desc_h = cur_start
+      stop_desc_scan = False
       for offset in range(0, len(raw_descs), unit_len):
         chunk = raw_descs[offset : offset + unit_len]
         if len(chunk) < unit_len:
           break
         d_h = struct.unpack_from('<H', chunk, 0)[0]
         last_desc_h = max(last_desc_h, d_h)
-        d_u16 = None
-        if fmt == 0x01:
-          d_u16 = struct.unpack_from('<H', chunk, 2)[0]
-        else:
-          if uuid_matches(chunk[2:18], GATT_CLIENT_CHAR_CONFIG_UUID16):
-            d_u16 = 0x2902
-        if d_u16 == 0x2902:
+        d_uuid_raw = chunk[2:4] if fmt == 0x01 else chunk[2:18]
+        if uuid_matches(d_uuid_raw, GATT_CHARACTERISTIC_UUID16) or uuid_matches(
+            d_uuid_raw, GATT_PRIMARY_SERVICE_UUID16
+        ):
+          stop_desc_scan = True
+          break
+        if uuid_matches(d_uuid_raw, GATT_CLIENT_CHAR_CONFIG_UUID16):
           ind_cccd_h = d_h
           break
-      if ind_cccd_h is not None:
+      if ind_cccd_h is not None or stop_desc_scan:
         break
       if last_desc_h < cur_start:
         break
@@ -1057,10 +1092,12 @@ class VirtualBluezAdapterBridge:
       ind_val_h = ind_info[1]
       cccd_h = self.att_server.database.find_cccd_for_char(ind_val_h)
       if cccd_h is not None and not self.att_server.is_indication_enabled(
-          cccd_h
+          cccd_h, conn_handle=handle
       ):
-        self.att_server.cccd_states[cccd_h] = 0x0002
-      if cccd_h is None or not self.att_server.is_indication_enabled(cccd_h):
+        self.att_server.get_cccd_states(handle)[cccd_h] = 0x0002
+      if cccd_h is None or not self.att_server.is_indication_enabled(
+          cccd_h, conn_handle=handle
+      ):
         logger.warning(
             'Cannot send indication on handle 0x%04X: CCCD 0x%04X not enabled',
             ind_val_h,
@@ -1117,6 +1154,7 @@ class VirtualBluezAdapterBridge:
           ATT_OP_ERROR_RSP,
           ATT_OP_EXCHANGE_MTU_RSP,
           ATT_OP_FIND_INFO_RSP,
+          ATT_OP_FIND_BY_TYPE_VALUE_RSP,
           ATT_OP_READ_BY_TYPE_RSP,
           ATT_OP_PREPARE_WRITE_RSP,
           ATT_OP_EXECUTE_WRITE_RSP,
@@ -1201,17 +1239,11 @@ class VirtualBluezAdapterBridge:
             attr = self.att_server.database.attributes.get(attr_h)
             if attr is not None and attr.is_cccd:
               continue
-          saved_mtu = self.att_server.effective_mtu
-          saved_cccd = dict(self.att_server.cccd_states)
-          # pylint: disable=protected-access
-          saved_prep = list(self.att_server._prepare_write_queue)
+          snapshot = self.att_server.snapshot_connection_state(handle)
           try:
             self.att_server.handle_request(handle, att_pdu)
           finally:
-            self.att_server.effective_mtu = saved_mtu
-            self.att_server.cccd_states = saved_cccd
-            # pylint: disable=protected-access
-            self.att_server._prepare_write_queue = saved_prep
+            self.att_server.restore_connection_state(handle, snapshot)
           continue
         rsp = self.att_server.handle_request(handle, att_pdu)
         if rsp is not None:
@@ -1229,6 +1261,7 @@ class VirtualBluezAdapterBridge:
       new_inds: List[bytes],
       new_cfms: int = 0,
       new_conns: Optional[List[Tuple[int, str]]] = None,
+      att_callbacks: Optional[List[Tuple[str, tuple]]] = None,
   ) -> None:
     """Invokes registered callbacks without swallowing unexpected failures."""
     if self.on_connection_callback is not None and new_conns:
@@ -1243,6 +1276,18 @@ class VirtualBluezAdapterBridge:
           self.on_discovery_callback(addr, info)
         except Exception as exc:
           logger.warning('on_discovery_callback error: %s', exc)
+    if att_callbacks:
+      for kind, args in att_callbacks:
+        if kind == 'write' and self.on_write_callback is not None:
+          try:
+            self.on_write_callback(*args)
+          except Exception as exc:
+            logger.warning('on_write_callback exception: %s', exc)
+        elif kind == 'cccd' and self.on_cccd_callback is not None:
+          try:
+            self.on_cccd_callback(*args)
+          except Exception as exc:
+            logger.warning('on_cccd_callback exception: %s', exc)
     if self.on_write_callback is not None:
       for val in new_writes:
         try:
@@ -1266,15 +1311,18 @@ class VirtualBluezAdapterBridge:
     if self.h4_client is None:
       return
     # Snapshots must be applied in the order taken; see _sync_lock.
+    readvertise_params = None
+    deferred_att_callbacks: List[Tuple[str, tuple]] = []
     with self._sync_lock:
-      with self.h4_client._cv:
-        advs = list(self.h4_client._adv_reports)
-        conns = dict(self.h4_client._connections)
-        snapshot_seq = getattr(
-            self.h4_client, '_conn_generation_seq', None
-        )
-        acls = list(self.h4_client._acl_packets)
-        self.h4_client._acl_packets.clear()
+      h4 = self.h4_client
+      if h4 is None:
+        return
+      with h4._cv:
+        advs = list(h4._adv_reports)
+        conns = dict(h4._connections)
+        snapshot_seq = getattr(h4, '_conn_generation_seq', None)
+        acls = list(h4._acl_packets)
+        h4._acl_packets.clear()
 
       new_discoveries = []
       with self._lock:
@@ -1319,19 +1367,33 @@ class VirtualBluezAdapterBridge:
             and self.auto_readvertise_on_disconnect
             and self._custom_adv_params is not None
         ):
-          self.start_custom_advertising(*self._custom_adv_params)
+          readvertise_params = self._custom_adv_params
         new_conns = []
         for h, cinfo in conns.items():
           p_addr = str(cinfo['peer_bd_addr'])
           h4_gen = cinfo.get('generation')
           if self._set_connected_handle(h, p_addr, h4_gen=h4_gen):
             new_conns.append((h, p_addr))
-        if stale_handles or new_conns:
-          self.att_server.reset_connection_state()
-        new_writes, new_inds, new_cfms = self._process_acl_att_packets(acls)
+        for reset_h in set(stale_handles) | {h for h, _ in new_conns}:
+          self.att_server.reset_connection_state(reset_h)
+        self._deferred_att_callbacks = deferred_att_callbacks
+        try:
+          new_writes, new_inds, new_cfms = self._process_acl_att_packets(acls)
+        finally:
+          self._deferred_att_callbacks = None
 
+    if readvertise_params is not None:
+      try:
+        self.start_custom_advertising(*readvertise_params)
+      except Exception as exc:
+        logger.warning('Auto-readvertise after disconnect failed: %s', exc)
     self._dispatch_bridge_callbacks(
-        new_discoveries, new_writes, new_inds, new_cfms, new_conns
+        new_discoveries,
+        new_writes,
+        new_inds,
+        new_cfms,
+        new_conns,
+        att_callbacks=deferred_att_callbacks,
     )
 
   def _poll_events_loop(self) -> None:

@@ -199,17 +199,25 @@ class VirtualBluetoothController:
     elif packet.packet_type == H4PacketType.ACL_DATA:
       self._handle_hci_acl_data(packet.payload)
 
+  def reset_state(self) -> None:
+    """Clears controller advertising, scanning, initiation, filter, and links."""
+    with self._lock:
+      self.state.adv_enabled = False
+      self.state.scan_enabled = False
+      self.state.initiating = False
+      self.state.initiating_params.clear()
+      self.state.filter_accept_list.clear()
+      self.state.connections.clear()
+      self._peer_to_handle.clear()
+      self._acl_rx_reassembly.clear()
+      self._next_handle = 0x0040
+
   def _handle_info_or_baseband_command(
       self, opcode: int, params: bytes
   ) -> bool:
     """Handles informational, baseband, and LE capability read HCI opcodes."""
     if opcode == HciOpcode.RESET:
-      with self._lock:
-        self.state.adv_enabled = False
-        self.state.scan_enabled = False
-        self.state.connections.clear()
-        self._peer_to_handle.clear()
-        self._next_handle = 0x0040
+      self.reset_state()
       self.emit_h4(build_command_complete_event(opcode, 0x00))
       return True
     reply = build_static_hci_reply(opcode, self.state)
@@ -481,6 +489,7 @@ class VirtualBluetoothController:
         conn = self.state.connections.pop(handle, None)
         peer_addr = str(conn.get('peer_bd_addr', '')) if conn else ''
         self._peer_to_handle.pop(peer_addr, None)
+        self._acl_rx_reassembly.pop(handle, None)
         if not self.state.connections:
           self._next_handle = 0x0040
       if peer_addr:
@@ -599,6 +608,9 @@ class VirtualBluetoothController:
         else:
           buf.extend(data)
           data = bytes(buf)
+      else:
+        # Start fragment (PB=0b00 or 0b10): replace any stale partial buffer.
+        self._acl_rx_reassembly.pop(handle, None)
       l2cap_pdu = None
       if len(data) >= 4:
         l2cap_len = struct.unpack_from('<H', data, 0)[0]
@@ -607,6 +619,9 @@ class VirtualBluetoothController:
           self._acl_rx_reassembly.pop(handle, None)
         else:
           self._acl_rx_reassembly[handle] = bytearray(data)
+      elif data:
+        # Buffer < 4-byte start/partial fragments until L2CAP header completes.
+        self._acl_rx_reassembly[handle] = bytearray(data)
       if l2cap_pdu is not None:
         self._update_acl_att_stats(payload[:4] + l2cap_pdu)
     self.emit_h4(build_number_of_completed_packets_event(handle, 1))
@@ -821,6 +836,7 @@ class VirtualBluetoothController:
           handle = next(iter(self.state.connections))
         if handle is not None:
           self.state.connections.pop(handle, None)
+          self._acl_rx_reassembly.pop(handle, None)
         if not self.state.connections:
           self._next_handle = 0x0040
       if handle is not None:

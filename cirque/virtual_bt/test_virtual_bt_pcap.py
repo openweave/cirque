@@ -85,11 +85,19 @@ class TestVirtualBluetoothPcap(unittest.TestCase):
     ctrl0.state.adv_data = b'\x02\x01\x06\x09\x09CirqueBT'
     ctrl0.broadcast_advertising_once()
 
-    time.sleep(0.1)
+    # Poll until H4 and LinkLayer PCAP records are flushed to disk.
+    deadline = time.monotonic() + 2.0
+    h4_records = []
+    ll_records = []
+    while time.monotonic() < deadline:
+      h4_records = read_pcap_records(hci0_pcap)
+      ll_records = read_pcap_records(medium_pcap)
+      if len(h4_records) >= 2 and len(ll_records) >= 1:
+        break
+      time.sleep(0.01)
     client.close()
 
     # Assertions on HCI H4 PCAP
-    h4_records = read_pcap_records(hci0_pcap)
     self.assertGreaterEqual(len(h4_records), 2)
     # First record: host -> controller (direction 0)
     dir_host_to_ctrl = struct.unpack('!I', h4_records[0][1][:4])[0]
@@ -99,7 +107,6 @@ class TestVirtualBluetoothPcap(unittest.TestCase):
     self.assertEqual(dir_ctrl_to_host, 1)
 
     # Assertions on LinkLayer PHY medium PCAP
-    ll_records = read_pcap_records(medium_pcap)
     self.assertGreaterEqual(len(ll_records), 1)
 
     # Verify hci1 has zero frames and remains exactly 24 bytes header-only
@@ -125,6 +132,18 @@ class TestVirtualBluetoothPcap(unittest.TestCase):
       self.assertTrue(ok, f'tshark failed on hci1_pcap: {msg}')
       ok, msg = verify_pcap_with_tshark(medium_pcap)
       self.assertTrue(ok, f'tshark failed on medium_pcap: {msg}')
+
+  def test_pcap_filename_sanitizes_traversal_controller_id(self):
+    """Controller IDs with path traversal stay confined inside pcap_dir."""
+    traversal_cid = '../../escape_hci'
+    ctrl = self.server.create_controller(traversal_cid, dedicated_port=False)
+    self.assertIsNotNone(ctrl.pcap_writer)
+    pcap_path = os.path.abspath(ctrl.pcap_writer.filepath)
+    root_dir = os.path.abspath(self.temp_dir)
+    self.assertEqual(os.path.dirname(pcap_path), root_dir)
+    self.assertNotIn('..', os.path.basename(pcap_path))
+    self.assertTrue(os.path.basename(pcap_path).startswith('bt_hci_'))
+    self.assertTrue(os.path.exists(pcap_path))
 
 
 if __name__ == '__main__':
