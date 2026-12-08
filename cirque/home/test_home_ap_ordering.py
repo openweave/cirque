@@ -11,21 +11,41 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests device creation ordering in CirqueHome.create_home."""
+"""Tests device creation ordering and core contracts in CirqueHome."""
 
+import atexit
+import os
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from cirque.connectivity.homelan import HomeLan
 from cirque.home.home import CirqueHome
 
 
 class TestHomeApOrdering(unittest.TestCase):
-  """Verifies that create_home creates wifi_ap nodes before stations."""
+  """Verifies device ordering, network normalization, capabilities, and teardown."""
+
+  def setUp(self):
+    super().setUp()
+    self._homes = []
+
+  def tearDown(self):
+    for home in reversed(self._homes):
+      home.destroy_home()
+      CirqueHome._ACTIVE_HOMES.discard(home)
+    self._homes.clear()
+    super().tearDown()
+
+  def _make_home(self, home_id='test_home', mock_docker=None):
+    client = mock_docker or mock.MagicMock()
+    with mock.patch('docker.from_env', return_value=client):
+      home = CirqueHome(home_id=home_id)
+    self._homes.append(home)
+    return home
 
   def test_wifi_ap_created_first_stable_order_preserved(self):
-    mock_docker = mock.MagicMock()
-    with mock.patch('docker.from_env', return_value=mock_docker):
-      home = CirqueHome(home_id='test_home_order')
+    home = self._make_home(home_id='test_home_order')
 
     added_devices = []
 
@@ -71,9 +91,6 @@ class TestHomeApOrdering(unittest.TestCase):
     )
 
   def test_homelan_ipv6_inspects_and_cleans_up_on_close(self):
-    from types import SimpleNamespace
-    from cirque.connectivity.homelan import HomeLan
-
     inspect_json = (
         b'[{"IPAM": {"Config": ['
         b'{"Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1"}, '
@@ -100,12 +117,177 @@ class TestHomeApOrdering(unittest.TestCase):
       lan.close()
       self.assertIsNone(lan.subnet)
       self.assertIn(rm_cmd, commands)
-      self.assertIn('ip6tables -t nat -F', commands)
+      self.assertIn(
+          [
+              'ip6tables', '-t', 'nat', '-D', 'POSTROUTING',
+              '-s', '2001:470:9a1a::/48', '!', '-o', 'docker0',
+              '-j', 'MASQUERADE',
+          ],
+          commands,
+      )
+      self.assertNotIn('ip6tables -t nat -F', commands)
+      self.assertFalse(
+          any(isinstance(c, list) and '-F' in c for c in commands)
+      )
 
       # Second close() (e.g. from __del__) is a no-op.
       rm_count_before = commands.count(rm_cmd)
       lan.close()
       self.assertEqual(commands.count(rm_cmd), rm_count_before)
+
+  def test_docker_network_case_insensitive_with_lan_access(self):
+    """Verifies internal/Internal/ipv6/ipvlan normalize consistently."""
+    for net_value in ('internal', 'Internal', 'INTERNAL'):
+      with self.subTest(docker_network=net_value):
+        home = self._make_home(home_id=f'home_{net_value}')
+        fake_lan = SimpleNamespace(
+            name=f'{home.home_id}_internal',
+            subnet='172.30.0.0/16',
+            logger=home.logger,
+            close=mock.MagicMock(),
+        )
+        with (
+            mock.patch('cirque.home.home.HomeLan', return_value=fake_lan) as m_lan,
+            mock.patch('cirque.home.home.LanAccessCapability') as m_lac,
+        ):
+          caps = []
+          cfg = {'docker_network': net_value, 'capability': ['LanAccess']}
+          home._append_docker_network_capability(cfg, caps)
+          home._make_lan_access_capability('LanAccess', cfg)
+
+        m_lan.assert_called_once_with(
+            f'{home.home_id}_internal', internal=True
+        )
+        self.assertIs(home.internal_lan, fake_lan)
+        self.assertIsNone(home.external_lan)
+        # LanAccessCapability MUST receive the non-None internal HomeLan.
+        m_lac.assert_called_once_with(fake_lan)
+
+  def test_thread_capability_passes_allocated_unique_petition_id(self):
+    """Verifies allocated ThreadSimPipe petition_id is passed, not raw 0."""
+    home1 = self._make_home(home_id='thread_home_1')
+    home2 = self._make_home(home_id='thread_home_2')
+
+    with (
+        mock.patch(
+            'cirque.home.home.ThreadSimPipe.get_next_petition',
+            side_effect=[101, 102, 103],
+        ),
+        mock.patch('cirque.home.home.ThreadCapability') as mock_tc,
+    ):
+      home1._make_thread_capability('Thread', {})
+      home1._make_thread_capability('Thread', {'daemons': ('otbr-agent',)})
+      home2._make_thread_capability(
+          'Thread', {'thread_daemon': ['wpantund'], 'rcp_mode': True}
+      )
+      home1._make_thread_capability('Thread', {'thread_petition': 5})
+      # Backward-compat alias still returns sequential integer node_id.
+      self.assertEqual(home1._CirqueHome__next_thread_node_id(0), 3)
+
+    self.assertEqual(
+        mock_tc.call_args_list,
+        [
+            mock.call(1, 101, daemons=['wpantund'], rcp=False),
+            mock.call(2, 101, daemons=['otbr-agent'], rcp=False),
+            mock.call(1, 102, daemons=['wpantund'], rcp=True),
+            mock.call(1, 103, daemons=['wpantund'], rcp=False),
+        ],
+    )
+
+  def test_grpc_aligned_bluetooth_and_wifi_config_keys(self):
+    """Verifies home.py accepts both native and gRPC config key names."""
+    home = self._make_home(home_id='home_keys')
+
+    with mock.patch('cirque.home.home.BlueToothCapability') as mock_bt:
+      mock_bt._SHARED_VIRTUAL_SERVER = None
+      home._make_bluetooth_capability(
+          'Bluetooth',
+          {
+              'num_btvirts': 4,
+              'bt_control_port': 5100,
+              'bt_hci_port': 5101,
+              'bt_phy_port': 5102,
+              'bd_addr': 'AA:BB:CC:DD:EE:FF',
+          },
+      )
+      mock_bt.assert_called_once_with(
+          num_btvirts=4,
+          use_virtual_bt_tcp=True,
+          control_port=5100,
+          hci_port=5101,
+          phy_port=5102,
+          bd_addr='AA:BB:CC:DD:EE:FF',
+      )
+
+    with mock.patch('cirque.home.home.WiFiCapability') as mock_wifi:
+      mock_wifi._SHARED_VIRTUAL_SERVER = None
+      home._make_wifi_capability(
+          'WiFi',
+          {
+              'type': 'generic_node',
+              'wifi_control_port': 6100,
+              'wifi_mgmt_port': 6101,
+              'wifi_data_port': 6102,
+          },
+      )
+      mock_wifi.assert_called_once_with(
+          use_virtual_wifi_tcp=True,
+          auto_connect=False,
+          is_ap=False,
+          control_port=6100,
+          mgmt_port=6101,
+          data_port=6102,
+          ssid=None,
+          psk=None,
+          ap_id=None,
+          ipv4_subnet=None,
+          ipv6_prefix=None,
+      )
+
+  def test_destroy_home_resilient_unregisters_atexit_and_skips_global_prune(self):
+    """Verifies destroy_home tolerates stop/close errors and avoids global prune."""
+    mock_docker = mock.MagicMock()
+    home = self._make_home(home_id='home_teardown', mock_docker=mock_docker)
+
+    bad_node = mock.MagicMock()
+    bad_node.stop.side_effect = RuntimeError('container stop failed')
+    good_node = mock.MagicMock()
+    home.home['devices'] = {'bad': bad_node, 'good': good_node}
+
+    bad_lan = mock.MagicMock()
+    bad_lan.close.side_effect = RuntimeError('lan close failed')
+    good_lan = mock.MagicMock()
+    home.external_lan = bad_lan
+    home.internal_lan = good_lan
+
+    with (
+        mock.patch.object(atexit, 'unregister', wraps=atexit.unregister) as m_unreg,
+        mock.patch.dict(os.environ, {}, clear=False),
+    ):
+      os.environ.pop('CIRQUE_GLOBAL_PRUNE', None)
+      home_id = home.destroy_home()
+
+    self.assertEqual(home_id, 'home_teardown')
+    self.assertIsNone(home.home)
+    self.assertNotIn(home, CirqueHome._ACTIVE_HOMES)
+    m_unreg.assert_called_once_with(home.destroy_home)
+    bad_node.stop.assert_called_once()
+    good_node.stop.assert_called_once()
+    bad_lan.close.assert_called_once()
+    good_lan.close.assert_called_once()
+    mock_docker.containers.prune.assert_not_called()
+    mock_docker.networks.prune.assert_not_called()
+
+  def test_destroy_home_prunes_only_when_explicitly_requested(self):
+    """Verifies prune=True triggers docker prune unless skip env is set."""
+    mock_docker = mock.MagicMock()
+    home = self._make_home(home_id='home_prune', mock_docker=mock_docker)
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop('CIRQUE_SKIP_GLOBAL_PRUNE', None)
+      home.destroy_home(prune=True)
+
+    mock_docker.containers.prune.assert_called_once()
+    mock_docker.networks.prune.assert_called_once()
 
 
 if __name__ == '__main__':

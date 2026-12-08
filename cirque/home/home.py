@@ -63,9 +63,7 @@ class CirqueHome:
     CirqueHome._ACTIVE_HOMES.add(self)
 
   def _next_thread_node_id(self, petition):
-    if petition in self.thread_petitions:
-      petition_id = self.thread_petitions[petition]['petition_id']
-    else:
+    if petition not in self.thread_petitions:
       petition_id = ThreadSimPipe.get_next_petition()
       self.thread_petitions[petition] = {
           'petition_id': petition_id,
@@ -116,16 +114,16 @@ class CirqueHome:
     )
     if use_legacy_btvirt:
       return
-    net_type = device_config.get('docker_network')
-    if net_type == 'Internal':
+    net_type = (device_config.get('docker_network') or '').lower()
+    if net_type == 'internal':
       if not self.internal_lan:
         self.internal_lan = HomeLan(f'{self.home_id}_internal', internal=True)
       capabilities.append(self._make_internal_network_capability())
-    elif net_type == 'Ipv6':
+    elif net_type == 'ipv6':
       if not self.ipv6_lan:
         self.ipv6_lan = HomeLan(f'{self.home_id}_ipv6', ipv6=True)
       capabilities.append(self._make_ipv6_network_capability())
-    elif net_type == 'IpvLan':
+    elif net_type == 'ipvlan':
       if not self.ipvlan_lan:
         self.ipvlan_lan = HomeLan(f'{self.home_id}_ipvlan')
       capabilities.append(self._make_ipvlan_network_capability())
@@ -266,11 +264,19 @@ class CirqueHome:
     )
 
   def _make_bluetooth_capability(self, capability, device_config):
-    num_infs = device_config.get('num_infs', 2)
+    num_infs = device_config.get(
+        'num_infs', device_config.get('num_btvirts', 2)
+    )
     use_virtual_bt_tcp = device_config.get('use_virtual_bt_tcp', True)
-    control_port = device_config.get('virtual_bt_control_port', 0)
-    hci_port = device_config.get('virtual_bt_hci_port', 0)
-    phy_port = device_config.get('virtual_bt_phy_port', 0)
+    control_port = device_config.get(
+        'virtual_bt_control_port', device_config.get('bt_control_port', 0)
+    )
+    hci_port = device_config.get(
+        'virtual_bt_hci_port', device_config.get('bt_hci_port', 0)
+    )
+    phy_port = device_config.get(
+        'virtual_bt_phy_port', device_config.get('bt_phy_port', 0)
+    )
     bd_addr = device_config.get('bd_addr', None)
     cap = BlueToothCapability(
         num_btvirts=num_infs,
@@ -292,12 +298,13 @@ class CirqueHome:
     return InteractiveCapability()
 
   def _make_lan_access_capability(self, capability, device_config):
-    if (
-        'docker_network' in device_config
-        and device_config['docker_network'] == 'internal'
-    ):
+    if (device_config.get('docker_network') or '').lower() == 'internal':
+      if not self.internal_lan:
+        self.internal_lan = HomeLan(f'{self.home_id}_internal', internal=True)
       home_lan = self.internal_lan
     else:
+      if not self.external_lan:
+        self.external_lan = HomeLan(f'{self.home_id}_external')
       home_lan = self.external_lan
     return LanAccessCapability(home_lan)
 
@@ -331,14 +338,18 @@ class CirqueHome:
         if 'thread_petition' in device_config
         else 0
     )
-    daemons = (
-        device_config['thread_daemon']
-        if 'thread_daemon' in device_config
-        else ['wpantund']
-    )
+    if 'thread_daemon' in device_config:
+      daemons = list(device_config['thread_daemon'])
+    elif 'daemons' in device_config:
+      daemons = list(device_config['daemons'])
+    else:
+      daemons = ['wpantund']
     rcp = 'rcp_mode' in device_config and device_config['rcp_mode']
     node_id = self._next_thread_node_id(petition)
-    return ThreadCapability(node_id, petition, daemons=daemons, rcp=rcp)
+    petition_id = self.thread_petitions.get(petition, {}).get(
+        'petition_id', petition
+    )
+    return ThreadCapability(node_id, petition_id, daemons=daemons, rcp=rcp)
 
   def _make_trafficcontrolcapability(self, capability, device_config):
     tc_cfg = device_config.get('traffic_control') or {}
@@ -370,6 +381,9 @@ class CirqueHome:
         use_virtual_wifi_tcp=device_config.get('use_virtual_wifi_tcp', True),
         auto_connect=device_config.get('wifi_auto_connect', False),
         is_ap=is_ap,
+        control_port=device_config.get('wifi_control_port', 0),
+        mgmt_port=device_config.get('wifi_mgmt_port', 0),
+        data_port=device_config.get('wifi_data_port', 0),
         ssid=device_config.get('wifi_ssid') or device_config.get('ssid'),
         psk=device_config.get('wifi_psk') or device_config.get('psk'),
         ap_id=device_config.get('ap_id'),
@@ -447,18 +461,33 @@ class CirqueHome:
       return ''
     return self.home['devices'][node_id].get_device_log(tail)
 
-  def destroy_home(self):
+  def destroy_home(self, prune=False):
+    atexit.unregister(self.destroy_home)
     CirqueHome._ACTIVE_HOMES.discard(self)
     if not self.home:
       return
-    for node in self.home['devices'].values():
-      node.stop()
-    for lan in ('external_lan', 'internal_lan', 'ipv6_lan', 'ipvlan_lan'):
-      if getattr(self, lan):
-        getattr(self, lan).close()
-    if os.environ.get('CIRQUE_SKIP_GLOBAL_PRUNE') != '1':
-      self.docker_client.containers.prune()
-      self.docker_client.networks.prune()
+    for node_id, node in list(self.home['devices'].items()):
+      try:
+        node.stop()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.error('Failed to stop device %s: %s', node_id, exc)
+    for lan_attr in ('external_lan', 'internal_lan', 'ipv6_lan', 'ipvlan_lan'):
+      lan = getattr(self, lan_attr, None)
+      if lan is not None:
+        try:
+          lan.close()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          self.logger.error('Failed to close %s: %s', lan_attr, exc)
+        setattr(self, lan_attr, None)
+    should_prune = (
+        prune or os.environ.get('CIRQUE_GLOBAL_PRUNE') == '1'
+    ) and os.environ.get('CIRQUE_SKIP_GLOBAL_PRUNE') != '1'
+    if should_prune:
+      try:
+        self.docker_client.containers.prune()
+        self.docker_client.networks.prune()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.error('Failed to prune docker resources: %s', exc)
     self.home = None
     return self.home_id
 

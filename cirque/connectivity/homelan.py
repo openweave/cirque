@@ -28,6 +28,57 @@ def _first_host(subnet):
   return str(network.network_address + 1)
 
 
+def _parse_default_route(output):
+  """Extracts (interface, gateway) from `ip route show default` output."""
+  interface = ''
+  gateway = ''
+  for raw_line in output.splitlines():
+    tokens = raw_line.split()
+    if not tokens or tokens[0] != 'default':
+      continue
+    line_gw = ''
+    line_dev = ''
+    for idx, tok in enumerate(tokens):
+      if tok == 'via' and idx + 1 < len(tokens):
+        line_gw = tokens[idx + 1]
+      elif tok == 'dev' and idx + 1 < len(tokens):
+        line_dev = tokens[idx + 1]
+    if line_dev and line_gw:
+      return line_dev, line_gw
+    if not interface and line_dev:
+      interface = line_dev
+    if not gateway and line_gw:
+      gateway = line_gw
+  return interface, gateway
+
+
+def _parse_ipv4_subnet(output):
+  """Extracts the primary IPv4 subnet CIDR from `ip addr show` output."""
+  for raw_line in output.splitlines():
+    tokens = raw_line.split()
+    if len(tokens) >= 2 and tokens[0] == 'inet':
+      cidr = tokens[1]
+      try:
+        return str(ipaddress.IPv4Network(cidr, strict=False))
+      except ValueError:
+        return cidr
+  return ''
+
+
+def _ipv6_masquerade_rule(subnet):
+  """Returns the ip6tables POSTROUTING NAT rule spec for `subnet`."""
+  return [
+      'POSTROUTING',
+      '-s',
+      subnet,
+      '!',
+      '-o',
+      'docker0',
+      '-j',
+      'MASQUERADE',
+  ]
+
+
 class HomeLan:
 
   def __init__(self, name, internal=False, ipv6=False):
@@ -37,6 +88,7 @@ class HomeLan:
     self.__ipv6 = ipv6
     self.subnet = None
     self.gateway = None
+    self._ipv6_nat_subnet = None
     if 'ipvlan' in self.__name:
       self._create_ipvlan_network()
     else:
@@ -90,35 +142,50 @@ class HomeLan:
       self.logger.error(
           'Failed to create home lan %s: %s', self.__name, ret.stderr
       )
+      return
 
     if self.__ipv6:
       self._enable_ipv6_external_access(used_subnet)
 
   def _create_ipvlan_network(self):
-    interface_command = "route | awk '/default / {print $8}'"
-    ret = host_run(self.logger, interface_command)
+    ret = host_run(self.logger, ['ip', 'route', 'show', 'default'])
     if ret.returncode != 0:
       self.logger.error(
-          'Failed to get network interface for creating ipvlan %s: %s',
+          'Failed to get default route for creating ipvlan %s: %s',
           self.__name, ret.stderr)
-    interface = ret.stdout.rstrip().decode('utf-8')
-    subnet_command = "ip addr show %s | awk '/inet / {print $2}'" % interface
-    ret = host_run(self.logger, subnet_command)
+      return
+    interface, gateway = _parse_default_route(
+        ret.stdout.decode('utf-8', errors='replace')
+    )
+    if not interface or not gateway:
+      self.logger.error(
+          'Failed to parse default interface/gateway for creating ipvlan %s',
+          self.__name)
+      return
+    ret = host_run(self.logger, ['ip', 'addr', 'show', interface])
     if ret.returncode != 0:
       self.logger.error(
-          'Failed to get subnetwork for create ipvalen %s: %s',
+          'Failed to get subnetwork for creating ipvlan %s: %s',
           self.__name, ret.stderr)
-    subnet = ret.stdout.rstrip().decode('utf-8')
-    gateway_command = "ip r | awk '/default via/ {print $3}'"
-    ret = host_run(self.logger, gateway_command)
-    if ret.returncode != 0:
+      return
+    subnet = _parse_ipv4_subnet(ret.stdout.decode('utf-8', errors='replace'))
+    if not subnet:
       self.logger.error(
-          'Failed to retrieve gateway for create ipvalen %s: %s',
-          self.__name, ret.stderr)
-    gateway = ret.stdout.rstrip().decode('utf-8')
-    ipvlan_command = 'docker network create -d ipvlan --subnet=%s'\
-        ' --gateway=%s -o parent=%s %s' % (
-            subnet, gateway, interface, self.__name)
+          'Failed to parse subnetwork on %s for creating ipvlan %s',
+          interface, self.__name)
+      return
+    ipvlan_command = [
+        'docker',
+        'network',
+        'create',
+        '-d',
+        'ipvlan',
+        f'--subnet={subnet}',
+        f'--gateway={gateway}',
+        '-o',
+        f'parent={interface}',
+        self.__name,
+    ]
     ret = host_run(self.logger, ipvlan_command)
     if ret.returncode != 0:
       self.logger.error(
@@ -136,17 +203,29 @@ class HomeLan:
                                     'ACCEPT')
 
   def _disable_ipv6_external_access(self):
-    flush_command = "ip6tables -t nat -F"
-    ret = host_run(self.logger, flush_command)
+    target_subnet = self._ipv6_nat_subnet or self.subnet or IPV6_SUBNET
+    delete_command = [
+        'ip6tables',
+        '-t',
+        'nat',
+        '-D',
+        *_ipv6_masquerade_rule(target_subnet),
+    ]
+    ret = host_run(self.logger, delete_command)
     if ret.returncode != 0:
-      self.logger.debug("Unable to flush nat rule from ipv6...")
+      self.logger.debug("Unable to delete nat rule from ipv6...")
+    self._ipv6_nat_subnet = None
 
   def _enable_ipv6_external_access(self, subnet=None):
     target_subnet = subnet or self.subnet or IPV6_SUBNET
-    ip6tables_command = " ".join([
-        "ip6tables -t nat -A POSTROUTING -s {}".format(target_subnet),
-        "! -o docker0 -j MASQUERADE",
-    ])
+    self._ipv6_nat_subnet = target_subnet
+    ip6tables_command = [
+        'ip6tables',
+        '-t',
+        'nat',
+        '-A',
+        *_ipv6_masquerade_rule(target_subnet),
+    ]
     ret = host_run(self.logger, ip6tables_command)
     if ret.returncode != 0:
       self.logger.debug("Fail to setup ipv6 external access in ip6tables")
@@ -184,14 +263,15 @@ class HomeLan:
       self.gateway = _first_host(self.subnet)
 
   def close(self):
-    if not self.subnet:
+    if not self.subnet and not self._ipv6_nat_subnet:
       return
-    cmd = ['docker', 'network', 'rm', self.__name]
-    if host_run(self.logger, cmd).returncode != 0:
-      self.logger.error('Failed to remove home lan %s', self.__name)
+    if self.subnet:
+      cmd = ['docker', 'network', 'rm', self.__name]
+      if host_run(self.logger, cmd).returncode != 0:
+        self.logger.error('Failed to remove home lan %s', self.__name)
     if self.__ipv6:
       self._disable_ipv6_external_access()
-    if all(nwk not in self.__name for nwk in ('ipv6', 'ipvlan')):
+    if self.subnet and all(nwk not in self.__name for nwk in ('ipv6', 'ipvlan')):
       manipulate_iptable_src_dst_rule(
           self.logger, self.subnet, self.subnet, 'DROP', add=False)
       manipulate_iptable_src_dst_rule(
