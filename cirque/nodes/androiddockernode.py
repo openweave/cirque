@@ -23,6 +23,7 @@ the guest sees cirque's medium as plain Ethernet frames.
 import base64
 from functools import reduce
 import io
+import ipaddress
 import logging
 import os
 import re
@@ -87,6 +88,133 @@ def _guest_shell_arg(value: str) -> str:
   quoted once for the guest shell and once more for the host-side split.
   """
   return shlex.quote(shlex.quote(str(value)))
+
+
+_AVD_NAME_STRICT_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+_AVD_NAME_INIT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._' -]{0,127}\Z")
+_IFNAME_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,14}\Z')
+_MAC_ADDR_RE = re.compile(r'\A([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\Z')
+_SIZE_RE = re.compile(r'\A[1-9]\d{0,4}x[1-9]\d{0,4}\Z')
+_BIND_ID_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
+_ANDROID_PKG_RE = re.compile(r'\A[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+\Z')
+_ANDROID_PERM_RE = re.compile(r'\A[A-Za-z][A-Za-z0-9_.]*\Z')
+_ANDROID_ACTIVITY_RE = re.compile(r'\A[A-Za-z][A-Za-z0-9_.]*/[A-Za-z0-9_.$]+\Z')
+_EXTRA_KEY_RE = re.compile(r'\A[A-Za-z0-9_.-]+\Z')
+_SAFE_UNQUOTED_EXTRA_RE = re.compile(r'\A[A-Za-z0-9_./:-]+\Z')
+
+
+def _validate_avd_name(avd_name: str, *, strict: bool = True) -> str:
+  """Validates an Android AVD name against traversal and shell injection."""
+  if not isinstance(avd_name, str) or '..' in avd_name:
+    raise ValueError(f'Invalid avd_name: {avd_name!r}')
+  pattern = _AVD_NAME_STRICT_RE if strict else _AVD_NAME_INIT_RE
+  if not pattern.fullmatch(avd_name):
+    raise ValueError(f'Invalid avd_name: {avd_name!r}')
+  return avd_name
+
+
+def _validate_ifname(ifname: str) -> str:
+  """Validates a Linux network interface name."""
+  if (
+      not isinstance(ifname, str)
+      or '..' in ifname
+      or not _IFNAME_RE.fullmatch(ifname)
+  ):
+    raise ValueError(f'Invalid interface name: {ifname!r}')
+  return ifname
+
+
+def _validate_mac_address(mac_address: str) -> str:
+  """Validates a colon-separated 48-bit MAC address."""
+  if not isinstance(mac_address, str) or not _MAC_ADDR_RE.fullmatch(
+      mac_address
+  ):
+    raise ValueError(f'Invalid MAC address: {mac_address!r}')
+  return mac_address
+
+
+def _validate_ipv4_address(addr: str) -> str:
+  """Validates a dotted-quad IPv4 address via ipaddress.IPv4Address."""
+  if not isinstance(addr, str):
+    raise ValueError(f'Invalid IPv4 address: {addr!r}')
+  return str(ipaddress.IPv4Address(addr))
+
+
+def _validate_port(port: int) -> int:
+  """Validates a TCP/UDP port number in [1, 65535]."""
+  if isinstance(port, bool) or not isinstance(port, int):
+    raise ValueError(f'Invalid port: {port!r}')
+  if not 1 <= port <= 65535:
+    raise ValueError(f'Port out of range [1, 65535]: {port!r}')
+  return port
+
+
+def _validate_bind_id(bind_id: str) -> str:
+  """Validates a VirtualBluetoothServer controller bind_id."""
+  if (
+      not isinstance(bind_id, str)
+      or '..' in bind_id
+      or not _BIND_ID_RE.fullmatch(bind_id)
+  ):
+    raise ValueError(f'Invalid bind_id: {bind_id!r}')
+  return bind_id
+
+
+def _validate_screen_size(size: str) -> str:
+  """Validates an Android screenrecord WxH resolution string."""
+  if not isinstance(size, str) or not _SIZE_RE.fullmatch(size):
+    raise ValueError(f'Invalid screenrecord size: {size!r}')
+  return size
+
+
+def _validate_android_package(package_name: str) -> str:
+  """Validates an Android application package name."""
+  if not isinstance(package_name, str) or not _ANDROID_PKG_RE.fullmatch(
+      package_name
+  ):
+    raise ValueError(f'Invalid Android package name: {package_name!r}')
+  return package_name
+
+
+def _validate_android_permission(permission: str) -> str:
+  """Validates an Android runtime permission identifier."""
+  if not isinstance(permission, str) or not _ANDROID_PERM_RE.fullmatch(
+      permission
+  ):
+    raise ValueError(f'Invalid Android permission: {permission!r}')
+  return permission
+
+
+def _validate_android_activity(activity: str) -> str:
+  """Validates an Android component/activity identifier (pkg/class)."""
+  if not isinstance(activity, str) or not _ANDROID_ACTIVITY_RE.fullmatch(
+      activity
+  ):
+    raise ValueError(f'Invalid Android activity: {activity!r}')
+  return activity
+
+
+def _validate_extra_key(key: str) -> str:
+  """Validates an Android intent extra key."""
+  if not isinstance(key, str) or not _EXTRA_KEY_RE.fullmatch(key):
+    raise ValueError(f'Invalid intent extra key: {key!r}')
+  return key
+
+
+def _env_to_dict(env_val: Any) -> Dict[str, str]:
+  """Normalizes Docker environment specs (dict or list of KEY=VAL) to dict."""
+  if isinstance(env_val, dict):
+    return {str(k): str(v) for k, v in env_val.items()}
+  result: Dict[str, str] = {}
+  if isinstance(env_val, list):
+    for entry in env_val:
+      entry_str = str(entry)
+      if '=' in entry_str:
+        k, v = entry_str.split('=', 1)
+        result[k] = v
+      elif entry_str:
+        result[entry_str] = ''
+  return result
 
 
 class UiAutomatorHelper:
@@ -257,15 +385,19 @@ class AndroidDockerNode(DockerNode):
         base_image=base_image,
         labels=labels,
     )
-    self.avd_name = avd_name
-    self.adb_port = adb_port
+    self.avd_name = _validate_avd_name(avd_name, strict=False)
+    self.adb_port = _validate_port(adb_port)
     self.enable_kvm = enable_kvm
     self.preferred_mode = preferred_mode
-    self.adb_serial = f'emulator-{adb_port}'
-    self.tap_interface = tap_interface
+    self.adb_serial = f'emulator-{self.adb_port}'
+    self.tap_interface = _validate_ifname(tap_interface)
     self.is_tap_station = is_tap_station
-    self.mac_address = mac_address
-    self.ipv4_addr = ipv4_addr
+    self.mac_address = (
+        _validate_mac_address(mac_address) if mac_address is not None else None
+    )
+    self.ipv4_addr = (
+        _validate_ipv4_address(ipv4_addr) if ipv4_addr is not None else None
+    )
     self.extra_apks = extra_apks or []
     self.radio_feature_flags = EMULATOR_RADIO_FEATURE_FLAGS
     self.use_real_emulator = use_real_emulator
@@ -351,15 +483,25 @@ class AndroidDockerNode(DockerNode):
 
     def merge_capapblity_arg(arg0, arg1):
       for key, item in arg1.items():
-        if key not in arg0:
-          arg0[key] = item
+        if key == 'environment':
+          merged_env = _env_to_dict(arg0.get('environment'))
+          merged_env.update(_env_to_dict(item))
+          arg0['environment'] = merged_env
           continue
-        if isinstance(item, list):
+        if key not in arg0:
+          if isinstance(item, list):
+            arg0[key] = list(item)
+          elif isinstance(item, dict):
+            arg0[key] = dict(item)
+          else:
+            arg0[key] = item
+          continue
+        if isinstance(item, list) and isinstance(arg0[key], list):
           arg0[key] += item
-        elif isinstance(item, dict):
+        elif isinstance(item, dict) and isinstance(arg0[key], dict):
           arg0[key].update(item)
         elif key == 'privileged':
-          arg0[key] |= item
+          arg0[key] |= bool(item)
       return arg0
 
     capability_run_args = [
@@ -377,10 +519,13 @@ class AndroidDockerNode(DockerNode):
       if os.path.isdir(bt_android_dir):
         volumes.append(f'{bt_android_dir}:/opt/virtual_bt_android:ro')
 
+    merged_initial_env = _env_to_dict(self.environment)
+    if 'environment' in kwargs:
+      merged_initial_env.update(_env_to_dict(kwargs['environment']))
     initial_args = {
         'privileged': True,
         'cap_add': ['SYS_TIME', 'NET_ADMIN'],
-        'environment': dict(self.environment),
+        'environment': merged_initial_env,
         'volumes': volumes,
     }
     if getattr(self, 'labels', None):
@@ -424,8 +569,12 @@ class AndroidDockerNode(DockerNode):
     from cirque.capabilities.wificapability import WiFiCapability
 
     station_id = self.get_wifi_station_id()
-    preboot_mac = getattr(self, 'mac_address', None) or '02:15:b2:00:00:00'
-    node_ipv4 = getattr(self, 'ipv4_addr', None) or '10.0.1.5'
+    preboot_mac = _validate_mac_address(
+        getattr(self, 'mac_address', None) or '02:15:b2:00:00:00'
+    )
+    node_ipv4 = _validate_ipv4_address(
+        getattr(self, 'ipv4_addr', None) or '10.0.1.5'
+    )
     if (
         WiFiCapability._SHARED_VIRTUAL_SERVER is not None
         and hasattr(WiFiCapability._SHARED_VIRTUAL_SERVER, 'register_station')
@@ -476,12 +625,13 @@ class AndroidDockerNode(DockerNode):
       return {'status': 'failed', 'error': 'start_pty_bridge failed'}
 
     if getattr(self, 'mac_address', None) and self.container is not None:
-      self.container.exec_run(
-          'adb shell "ip link set dev wlan0 down 2>/dev/null || true; '
-          f'ip link set dev wlan0 address {self.mac_address} '
-          '2>/dev/null || true; '
-          'ip link set dev wlan0 up 2>/dev/null || true"'
+      safe_mac = _validate_mac_address(self.mac_address)
+      mac_cmd = (
+          'ip link set dev wlan0 down 2>/dev/null || true; '
+          f'ip link set dev wlan0 address {safe_mac} 2>/dev/null || true; '
+          'ip link set dev wlan0 up 2>/dev/null || true'
       )
+      self.container.exec_run(f'adb shell {shlex.quote(mac_cmd)}')
 
     guest_mac = self.get_guest_wlan_mac('wlan0')
     if (
@@ -520,10 +670,9 @@ class AndroidDockerNode(DockerNode):
       guest_ip = self.setup_guest_wifi('wlan0', timeout_sec=20.0)
 
     if guest_ip is None and self.container is not None:
-      fallback_ip = node_ipv4
-      self.container.exec_run(
-          'adb shell "settings put global captive_portal_mode 0 '
-          '2>/dev/null || true; '
+      fallback_ip = _validate_ipv4_address(node_ipv4)
+      fallback_cmd = (
+          'settings put global captive_portal_mode 0 2>/dev/null || true; '
           'settings put global captive_portal_detection_enabled 0 '
           '2>/dev/null || true; '
           'svc wifi enable 2>/dev/null || true; '
@@ -531,8 +680,9 @@ class AndroidDockerNode(DockerNode):
           'cmd wifi connect-network AndroidWifi open 2>/dev/null || true; '
           'ip link set dev wlan0 up 2>/dev/null || true; '
           f'ip -4 addr replace {fallback_ip}/24 brd 10.0.1.255 dev wlan0 '
-          '2>/dev/null || true"'
+          '2>/dev/null || true'
       )
+      self.container.exec_run(f'adb shell {shlex.quote(fallback_cmd)}')
       self._apply_guest_wifi_routes('wlan0', fallback_ip)
       guest_ip = fallback_ip
 
@@ -553,21 +703,23 @@ class AndroidDockerNode(DockerNode):
     """Sets up TAP device inside container for emulator virtio-wifi."""
     if self.container is None:
       return
-    ifname = tap_ifname or self.tap_interface
+    ifname = _validate_ifname(tap_ifname or self.tap_interface)
+    q_ifname = shlex.quote(ifname)
     # Keep IPv6 enabled with its fe80 link-local address: QEMU resolves its
     # ::1 chardevs with AI_ADDRCONFIG, and Docker disables IPv6 on eth0 of
     # IPv4-only networks. Silence autoconf/RA to keep the kernel quiet on TAP.
     cmd = (
-        f'ip link set dev {ifname} up 2>/dev/null || '
-        f'(ip tuntap add dev {ifname} mode tap && ip link set dev {ifname} up);'
-        f' ip link set dev {ifname} promisc on 2>/dev/null || true;'
+        f'ip link set dev {q_ifname} up 2>/dev/null || '
+        f'(ip tuntap add dev {q_ifname} mode tap && '
+        f'ip link set dev {q_ifname} up);'
+        f' ip link set dev {q_ifname} promisc on 2>/dev/null || true;'
         f' sysctl -w net.ipv6.conf.{ifname}.accept_ra=0'
         f' net.ipv6.conf.{ifname}.autoconf=0'
         f' net.ipv6.conf.{ifname}.router_solicitations=0'
         ' >/dev/null 2>&1 || true;'
-        f' ethtool -K {ifname} tx off rx off >/dev/null 2>&1 || true'
+        f' ethtool -K {q_ifname} tx off rx off >/dev/null 2>&1 || true'
     )
-    self.container.exec_run(f'sh -c "{cmd}"')
+    self.container.exec_run(f'sh -c {shlex.quote(cmd)}')
 
   def _prepare_local_avd(
       self,
@@ -583,10 +735,11 @@ class AndroidDockerNode(DockerNode):
     """
     if self.container is None:
       return
-    src_avd = f'{template_dir}/{self.avd_name}.avd'
-    dst_avd = f'{local_dir}/{self.avd_name}.avd'
-    src_ini = f'{template_dir}/{self.avd_name}.ini'
-    dst_ini = f'{local_dir}/{self.avd_name}.ini'
+    avd_name = _validate_avd_name(self.avd_name, strict=False)
+    src_avd = f'{template_dir}/{avd_name}.avd'
+    dst_avd = f'{local_dir}/{avd_name}.avd'
+    src_ini = f'{template_dir}/{avd_name}.ini'
+    dst_ini = f'{local_dir}/{avd_name}.ini'
 
     q_src_avd = shlex.quote(src_avd)
     q_local_dir = shlex.quote(local_dir)
@@ -639,33 +792,37 @@ class AndroidDockerNode(DockerNode):
     """Cleans stale AVD locks and runtime pid state inside container."""
     if self.container is None:
       return
-    clean_cmd = (
-        'sh -c "'
-        'pkill -9 -f '
-        "'[q]emu-system|/opt/android/sdk/emulator/[e]mulator' "
+    avd_name = _validate_avd_name(self.avd_name, strict=True)
+    avd_dir = shlex.quote(f'/root/.android/avd/{avd_name}.avd')
+    script = (
+        "pkill -9 -f '[q]emu-system|/opt/android/sdk/emulator/[e]mulator' "
         '2>/dev/null || true; '
-        f'rm -rf /root/.android/avd/{self.avd_name}.avd/*.lock '
-        f'/root/.android/avd/{self.avd_name}.avd/*.lock[0-9]* '
-        '/root/.android/avd/running/* /tmp/emulator.log 2>/dev/null || true"'
+        f'rm -rf {avd_dir}/*.lock {avd_dir}/*.lock[0-9]* '
+        '/root/.android/avd/running/* /tmp/emulator.log 2>/dev/null || true'
     )
-    self.container.exec_run(clean_cmd)
+    self.container.exec_run(f'sh -c {shlex.quote(script)}')
 
   def _launch_emulator_process(self) -> None:
     """Launches headless Android emulator background process in container."""
     if self.container is None:
       return
+    avd_name = _validate_avd_name(self.avd_name, strict=True)
+    tap_if = _validate_ifname(self.tap_interface)
+    safe_radio_flags = ' '.join(
+        shlex.quote(tok) for tok in shlex.split(self.radio_feature_flags)
+    )
     emu_cmd = (
         'export ANDROID_HOME=/opt/android/sdk '
         'ANDROID_SDK_ROOT=/opt/android/sdk; '
-        f'/opt/android/sdk/emulator/emulator -avd {self.avd_name} '
+        f'/opt/android/sdk/emulator/emulator -avd {shlex.quote(avd_name)} '
         '-no-window -no-audio -no-boot-anim -gpu swiftshader_indirect '
         '-read-only -no-snapshot '
-        f'{self.radio_feature_flags} '
-        f'-wifi-tap {self.tap_interface} > /tmp/emulator.log 2>&1 &'
+        f'{safe_radio_flags} '
+        f'-wifi-tap {shlex.quote(tap_if)} > /tmp/emulator.log 2>&1 &'
     )
     self._reported_hang_lines.clear()
     self._reported_chardev_lines.clear()
-    self.container.exec_run(f'sh -c "{emu_cmd}"', detach=True)
+    self.container.exec_run(f'sh -c {shlex.quote(emu_cmd)}', detach=True)
 
   def _check_emulator_crashed(self) -> Tuple[bool, str]:
     """Inspects container emulator log and process state for early crash.
@@ -926,7 +1083,7 @@ class AndroidDockerNode(DockerNode):
           '/chip-vbt/out' + apk[idx + len('/connectedhomeip/out') :]
       )
     for cand in candidates:
-      if self.container.exec_run(f'test -f {cand}').exit_code == 0:
+      if self.container.exec_run(f'test -f {shlex.quote(cand)}').exit_code == 0:
         target_apk = cand
         break
 
@@ -947,8 +1104,6 @@ class AndroidDockerNode(DockerNode):
       if not cp_success:
         with open(apk, 'rb') as f:
           data = f.read()
-        import io
-        import tarfile
 
         tar_stream = io.BytesIO()
         with tarfile.open(fileobj=tar_stream, mode='w') as tar:
@@ -960,7 +1115,9 @@ class AndroidDockerNode(DockerNode):
 
     success = False
     for attempt in range(3):
-      res = self.container.exec_run(f'adb install -r -g {target_apk}')
+      res = self.container.exec_run(
+          f'adb install -r -g {shlex.quote(target_apk)}'
+      )
       out_bytes = getattr(res, 'output', b'') or b''
       if isinstance(out_bytes, str):
         out_bytes = out_bytes.encode('utf-8', errors='replace')
@@ -993,6 +1150,8 @@ class AndroidDockerNode(DockerNode):
       package_name: str = 'com.google.chip.chiptool',
   ) -> bool:
     """Installs an application APK into guest Android via adb."""
+    if package_name:
+      package_name = _validate_android_package(package_name)
     success = self.install_chiptool(apk_path=apk_path)
     if success and package_name and package_name != 'com.google.chip.chiptool':
       self.grant_app_runtime_permissions(package_name)
@@ -1006,6 +1165,7 @@ class AndroidDockerNode(DockerNode):
     """Grants runtime permissions to the specified package."""
     if self.container is None:
       return False
+    pkg = _validate_android_package(package_name)
     perms = permissions or [
         'android.permission.ACCESS_FINE_LOCATION',
         'android.permission.ACCESS_COARSE_LOCATION',
@@ -1015,7 +1175,10 @@ class AndroidDockerNode(DockerNode):
         'android.permission.CAMERA',
     ]
     for p in perms:
-      self.container.exec_run(f'adb shell pm grant {package_name} {p}')
+      perm = _validate_android_permission(p)
+      self.container.exec_run(
+          f'adb shell pm grant {_guest_shell_arg(pkg)} {_guest_shell_arg(perm)}'
+      )
     return True
 
   def start_app_activity(
@@ -1026,15 +1189,21 @@ class AndroidDockerNode(DockerNode):
     """Starts an Android Activity via adb shell am start."""
     if self.container is None:
       return False
-    cmd = f'adb shell am start -n {activity}'
+    safe_activity = _validate_android_activity(activity)
+    cmd = f'adb shell am start -n {_guest_shell_arg(safe_activity)}'
     if extras:
       for k, v in extras.items():
+        safe_key = _validate_extra_key(k)
         if isinstance(v, bool):
-          cmd += f' --ez {k} {str(v).lower()}'
+          cmd += f' --ez {safe_key} {str(v).lower()}'
         elif isinstance(v, int):
-          cmd += f' --ei {k} {v}'
+          cmd += f' --ei {safe_key} {int(v)}'
         else:
-          cmd += f' --es {k} "{v}"'
+          val_str = str(v)
+          if _SAFE_UNQUOTED_EXTRA_RE.fullmatch(val_str):
+            cmd += f' --es {safe_key} "{val_str}"'
+          else:
+            cmd += f' --es {safe_key} {_guest_shell_arg(val_str)}'
     res = self.container.exec_run(cmd)
     return getattr(res, 'exit_code', 1) == 0
 
@@ -1081,13 +1250,18 @@ class AndroidDockerNode(DockerNode):
     """Pushes and runs pty_bridge in guest connecting to virtual BT."""
     if self.container is None:
       return False
+    bt_port = _validate_port(bt_port)
+    host_ip = _validate_ipv4_address(host_ip)
+    bind_id = _validate_bind_id(bind_id)
     bin_path = self.ensure_pty_bridge_binary()
     # Push binary to guest
     push_res = self.container.exec_run(
         'adb push /opt/virtual_bt_android/pty_bridge /data/local/tmp/pty_bridge'
     )
     if push_res.exit_code != 0:
-      self.container.exec_run(f'adb push {bin_path} /data/local/tmp/pty_bridge')
+      self.container.exec_run(
+          f'adb push {shlex.quote(bin_path)} /data/local/tmp/pty_bridge'
+      )
     self.container.exec_run('adb shell chmod 755 /data/local/tmp/pty_bridge')
 
     # Detect container default gateway (host IP on docker network)
@@ -1102,11 +1276,16 @@ class AndroidDockerNode(DockerNode):
       for line in out_text.splitlines():
         if line.startswith('default via '):
           parts = line.split()
-          if len(parts) >= 3 and re.match(r'^\d+\.\d+\.\d+\.\d+$', parts[2]):
-            gw_ip = parts[2]
-            break
+          if len(parts) >= 3:
+            try:
+              gw_ip = _validate_ipv4_address(parts[2])
+              break
+            except ValueError:
+              continue
 
-    target_host = gw_ip if (gw_ip and host_ip == '10.0.2.2') else host_ip
+    target_host = _validate_ipv4_address(
+        gw_ip if (gw_ip and host_ip == '10.0.2.2') else host_ip
+    )
     if isinstance(getattr(self.container, 'id', None), str):
       sock_chk = self.container.exec_run(
           'test -S /dev/virtual_bt/shared_hci.sock '
@@ -1141,13 +1320,14 @@ class AndroidDockerNode(DockerNode):
     self.container.exec_run('adb shell setenforce 0')
     # Pin target_host via eth0 so pty_bridge connection never breaks
     # even when guest wlan0 is default route.
+    q_target_host = shlex.quote(target_host)
     pin_cmd = (
-        f'ip route replace {target_host}/32 via 10.0.2.2 dev eth0 '
+        f'ip route replace {q_target_host}/32 via 10.0.2.2 dev eth0 '
         '2>/dev/null || true; '
-        f'ip rule add to {target_host}/32 lookup main pref 100 '
+        f'ip rule add to {q_target_host}/32 lookup main pref 100 '
         '2>/dev/null || true'
     )
-    self.container.exec_run(f'adb shell "{pin_cmd}"')
+    self.container.exec_run(f'adb shell {shlex.quote(pin_cmd)}')
 
     # 2. Launch in the guest background and wait until /dev/bluetooth0
     # resolves to /dev/pts/N. pty_bridge only publishes the symlink after
@@ -1155,8 +1335,9 @@ class AndroidDockerNode(DockerNode):
     # readiness signal. A bounded number of relaunches covers the adbd
     # restart race and a transiently refused TCP connect.
     run_cmd = (
-        f'/data/local/tmp/pty_bridge /dev/bluetooth0 {target_host} {bt_port} '
-        f'{bind_id} > /data/local/tmp/pty_bridge.log 2>&1 &'
+        f'/data/local/tmp/pty_bridge /dev/bluetooth0 {q_target_host} '
+        f'{bt_port} {shlex.quote(bind_id)} '
+        '> /data/local/tmp/pty_bridge.log 2>&1 &'
     )
     from cirque.capabilities.bluetoothcapability import BlueToothCapability
 
@@ -1211,7 +1392,7 @@ class AndroidDockerNode(DockerNode):
       self.container.exec_run(
           'adb shell rm -f /data/local/tmp/pty_bridge.log'
       )
-      self.container.exec_run(f'adb shell "{run_cmd}"', detach=True)
+      self.container.exec_run(f'adb shell {shlex.quote(run_cmd)}', detach=True)
       for _ in range(20):
         time.sleep(0.5)
         rl_out = self._adb_text('adb shell readlink /dev/bluetooth0')
@@ -1278,15 +1459,18 @@ class AndroidDockerNode(DockerNode):
     )
     if fwd_pids:
       fwd_pid = fwd_pids.split()[0]
-      fd_res = self.container.exec_run(f'adb shell ls -l /proc/{fwd_pid}/fd')
-      fd_out = (
-          fd_res.output.decode('utf-8', errors='replace')
-          if fd_res.output
-          else ''
-      )
-      logging.info(
-          'bt_vhci_forwarder (PID %s) fds:\n%s', fwd_pid, fd_out
-      )
+      if fwd_pid.isdigit():
+        fd_res = self.container.exec_run(
+            f'adb shell ls -l /proc/{fwd_pid}/fd'
+        )
+        fd_out = (
+            fd_res.output.decode('utf-8', errors='replace')
+            if fd_res.output
+            else ''
+        )
+        logging.info(
+            'bt_vhci_forwarder (PID %s) fds:\n%s', fwd_pid, fd_out
+        )
 
   @staticmethod
   def _wait_for_controller_bound(bt_server, bind_id: str) -> bool:
@@ -1372,7 +1556,10 @@ class AndroidDockerNode(DockerNode):
     """Retrieves MAC address of guest interface, or default fallback."""
     if self.container is None:
       return '02:15:b2:00:00:00'
-    res = self.container.exec_run(f'adb shell ip link show dev {interface}')
+    iface = _validate_ifname(interface)
+    res = self.container.exec_run(
+        f'adb shell ip link show dev {_guest_shell_arg(iface)}'
+    )
     out = (
         res.output.decode('utf-8', errors='replace')
         if isinstance(res.output, (bytes, bytearray))
@@ -1435,6 +1622,8 @@ class AndroidDockerNode(DockerNode):
     """Applies IPv4/IPv6 routes, policy rules, and netfilter rules on wlan0."""
     if self.container is None:
       return
+    interface = _validate_ifname(interface)
+    leased_ip = _validate_ipv4_address(leased_ip)
     rule_list = [
         f'sysctl -w net.ipv6.conf.{interface}.accept_ra=0 '
         f'net.ipv6.conf.{interface}.autoconf=0 >/dev/null 2>&1 || true',
@@ -1565,6 +1754,7 @@ class AndroidDockerNode(DockerNode):
     """Re-verifies guest wlan0 carrier, IPv4 address, and routing rules."""
     if self.container is None:
       return
+    interface = _validate_ifname(interface)
     addr_result = self.container.exec_run(
         'adb shell "settings put global captive_portal_mode 0 '
         '2>/dev/null || true; '
@@ -1622,6 +1812,7 @@ class AndroidDockerNode(DockerNode):
     """
     if self.container is None:
       return None
+    interface = _validate_ifname(interface)
 
     self.container.exec_run(
         'adb shell "killall dhcpclient 2>/dev/null || true; '
@@ -1713,6 +1904,9 @@ class AndroidDockerNode(DockerNode):
     """
     if self.container is None:
       return False
+    interface = _validate_ifname(interface)
+    if expected_ip is not None:
+      expected_ip = _validate_ipv4_address(expected_ip)
 
     self.container.exec_run(
         'adb shell "settings put global captive_portal_mode 0 '
@@ -1948,13 +2142,13 @@ class AndroidDockerNode(DockerNode):
 
   def _chiptool_logcat_contains(self, needle: str) -> bool:
     """Returns True when `needle` appears in the guest logcat buffer."""
-    res = self.container.exec_run(
-        f'adb shell "logcat -d | grep -F \'{needle}\'"'
-    )
+    needle_str = str(needle)
+    guest_cmd = f'logcat -d | grep -F -- {shlex.quote(needle_str)}'
+    res = self.container.exec_run(f'adb shell {shlex.quote(guest_cmd)}')
     output = res.output if res.output is not None else b''
     if isinstance(output, str):
       output = output.encode('utf-8', errors='replace')
-    return needle.encode('utf-8') in output
+    return needle_str.encode('utf-8') in output
 
   def _wait_for_chiptool_commissioning(
       self, timeout_sec: float
@@ -1969,7 +2163,7 @@ class AndroidDockerNode(DockerNode):
       res = self.container.exec_run(
           'adb shell "logcat -d | grep -E '
           '\'onCommissioningComplete|Device commissioning completed|'
-          'Commissioning completed|Commissioning complete\'"'
+          'Commissioning completed|Commissioning complete|CHIP Error\'"'
       )
       logcat_out = (
           res.output.decode('utf-8', errors='replace')
@@ -1982,10 +2176,7 @@ class AndroidDockerNode(DockerNode):
           or 'Commissioning complete' in logcat_out
           or 'Device commissioning completed' in logcat_out
       ):
-        if (
-            'CHIP Error' in logcat_out
-            and 'CHIP Error 0x00000000' not in logcat_out
-        ):
+        if re.search(r'CHIP Error(?!\s+0x00000000\b)', logcat_out):
           success = False
           break
         success = True
@@ -2094,11 +2285,15 @@ class AndroidDockerNode(DockerNode):
   ) -> Dict[str, object]:
     """Starts screen recording on guest Android via adb screenrecord."""
     clean_name = os.path.basename(name).strip()
-    clean_name = re.sub(r'[^A-Za-z0-9._-]', '_', clean_name)
+    clean_name = re.sub(r'[^A-Za-z0-9._-]', '_', clean_name).lstrip('.-')
     if not clean_name:
       clean_name = 'screenrecord.mp4'
     if not clean_name.endswith('.mp4'):
       clean_name = f'{clean_name}.mp4'
+
+    size_arg = ''
+    if size is not None and size != '':
+      size_arg = f' --size {_validate_screen_size(size)}'
 
     if self._active_screen_recording is not None:
       logging.info(
@@ -2116,7 +2311,6 @@ class AndroidDockerNode(DockerNode):
     guest_path = f'/sdcard/{clean_name}'
     container_dir = '/tmp/cirque_videos'
     container_path = f'{container_dir}/{clean_name}'
-    size_arg = f' --size {size}' if size else ''
 
     cmd = (
         f'mkdir -p {container_dir} && rm -f {container_path} && '
@@ -2994,7 +3188,7 @@ class AndroidDockerNode(DockerNode):
     if self.container is None:
       return 1, 'Container is not running'
     if isinstance(subcommand_args, (list, tuple)):
-      args_str = ' '.join(str(a) for a in subcommand_args)
+      args_str = ' '.join(shlex.quote(str(a)) for a in subcommand_args)
     else:
       args_str = str(subcommand_args)
 
@@ -3012,13 +3206,17 @@ class AndroidDockerNode(DockerNode):
         found_bin = None
         for candidate in candidates:
           if candidate:
-            chk = self.container.exec_run(f'test -x {candidate}', user=user)
+            chk = self.container.exec_run(
+                f'test -x {shlex.quote(candidate)}', user=user
+            )
             if chk.exit_code == 0:
               found_bin = candidate
               break
         chip_tool_bin = found_bin if found_bin else 'chip-tool'
 
-    return self.container.exec_run(f'{chip_tool_bin} {args_str}', user=user)
+    return self.container.exec_run(
+        f'{shlex.quote(chip_tool_bin)} {args_str}', user=user
+    )
 
   def run_chiptool_ble_wifi_commission(
       self,
@@ -3032,21 +3230,25 @@ class AndroidDockerNode(DockerNode):
       chip_tool_bin: Optional[str] = None,
   ):
     """Executes BLE-to-Wi-Fi commissioning using chip-tool."""
+    norm_node_id = (
+        int(node_id, 0)
+        if isinstance(node_id, str)
+        else int(node_id)
+    )
     cmd_parts = [
         'pairing',
         'ble-wifi',
-        str(node_id),
+        str(norm_node_id),
         str(ssid),
         str(psk),
-        str(setup_pin_code),
-        str(discriminator),
+        str(int(setup_pin_code)),
+        str(int(discriminator)),
     ]
     if ble_controller is not None:
-      cmd_parts.append(f'--ble-controller {ble_controller}')
+      cmd_parts.extend(['--ble-controller', str(int(ble_controller))])
     if bypass_attestation_verifier:
-      cmd_parts.append('--bypass-attestation-verifier true')
-    cmd = ' '.join(cmd_parts)
-    return self.run_chiptool(cmd, chip_tool_bin=chip_tool_bin)
+      cmd_parts.extend(['--bypass-attestation-verifier', 'true'])
+    return self.run_chiptool(cmd_parts, chip_tool_bin=chip_tool_bin)
 
   @property
   def description(self) -> Dict[str, object]:

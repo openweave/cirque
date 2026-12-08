@@ -16,6 +16,7 @@
 
 import base64
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -23,6 +24,7 @@ import unittest
 from unittest.mock import patch
 
 from cirque.nodes.android_diagnostics import _is_adb_device_online
+from cirque.nodes.android_diagnostics import _save_android_coverage_files
 from cirque.nodes.android_diagnostics import _save_android_screen_recordings
 from cirque.nodes.android_diagnostics import CMD_HOST_STATE
 from cirque.nodes.android_diagnostics import CMD_LOGCAT_BOUNDED
@@ -219,12 +221,35 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
         ]
     )
     fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
+    fake_inst.scripted_json['timeout 10 adb devices -l'] = (
+        'emulator-5554 device\n'
+    )
     fake_inst.fail_all_cmds.add('cat /tmp/emulator.log')
     fake_inst.fail_all_cmds.add(CMD_LOGCAT_BOUNDED)
 
     # Must not raise an exception
     timestamp = 2000
     save_android_emulator_diagnostics(fake_inst, timestamp)
+
+    prefix = f'android_emulator-{timestamp}-deadbeef'
+    emu_path = os.path.join(self.test_dir, f'{prefix}-emulator.log')
+    logcat_path = os.path.join(self.test_dir, f'{prefix}-logcat.log')
+    state_path = os.path.join(self.test_dir, f'{prefix}-emulator-state.log')
+
+    self.assertTrue(os.path.exists(emu_path))
+    self.assertTrue(os.path.exists(logcat_path))
+    self.assertTrue(os.path.exists(state_path))
+    with open(emu_path, 'rb') as fp:
+      self.assertEqual(fp.read(), b'')
+    with open(logcat_path, 'rb') as fp:
+      self.assertEqual(fp.read(), b'')
+    with open(state_path, 'r', encoding='utf-8') as fp:
+      self.assertIn('emulator-5554 device', fp.read())
+
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    self.assertIn('cat /tmp/emulator.log', cmds)
+    self.assertIn(CMD_LOGCAT_BOUNDED, cmds)
+    self.assertIn('timeout 10 adb devices -l', cmds)
 
   def test_device_log_dir_unset_path_only_warns(self):
     os.environ.pop('DEVICE_LOG_DIR', None)
@@ -575,6 +600,100 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
   def test_save_diagnostics_skips_coverage_when_env_zero(self):
     with patch.dict(os.environ, {'CIRQUE_COVERAGE': '0'}):
       self._assert_skips_coverage_but_collects_logs(9200)
+
+  def test_screen_recording_stop_runs_in_android_guest_via_adb_shell(self):
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{'id': '1122334455667788', 'type': 'android_emulator'}]
+    )
+    _save_android_screen_recordings(
+        fake_inst, '1122334455667788', 'prefix', self.test_dir
+    )
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    stop_cmds = [c for c in cmds if 'screenrecord' in c]
+    self.assertTrue(stop_cmds, f'Expected screenrecord stop command in {cmds}')
+    for stop_cmd in stop_cmds:
+      self.assertIn('adb shell', stop_cmd)
+      self.assertIn('pkill -INT screenrecord', stop_cmd)
+      self.assertFalse(
+          stop_cmd.startswith("sh -c 'kill"),
+          f'Stop fallback must run inside guest via adb shell: {stop_cmd}',
+      )
+
+  def test_screen_recording_rejects_unsafe_filenames(self):
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{'id': 'aabbccdd11223344', 'type': 'android_emulator'}]
+    )
+    fake_inst.scripted_json[
+        "sh -c 'ls -1 /tmp/cirque_videos/*.mp4 2>/dev/null || true'"
+    ] = (
+        "/tmp/cirque_videos/evil';id;'.mp4\n"
+        '/tmp/cirque_videos/..evil.mp4\n'
+        '/tmp/cirque_videos/space name.mp4\n'
+        '/tmp/cirque_videos/valid_video-1.mp4\n'
+    )
+    mp4_bytes = b'SAFE_MP4_DATA'
+    valid_cmd = (
+        "sh -c 'base64 -w 0 /tmp/cirque_videos/valid_video-1.mp4"
+        " 2>/dev/null || base64 /tmp/cirque_videos/valid_video-1.mp4"
+        " 2>/dev/null'"
+    )
+    fake_inst.scripted_json[valid_cmd] = base64.b64encode(mp4_bytes).decode(
+        'ascii'
+    )
+
+    _save_android_screen_recordings(
+        fake_inst, 'aabbccdd11223344', 'prefix', self.test_dir
+    )
+
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    self.assertFalse(any('evil' in c for c in cmds))
+    self.assertFalse(any('space name' in c for c in cmds))
+    self.assertEqual(os.listdir(self.test_dir), ['valid_video-1.mp4'])
+
+  def test_coverage_files_quote_remote_path_and_skip_unsafe_basename(self):
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{'id': '3dc12c79fe62149d', 'type': 'android_emulator'}]
+    )
+    tricky_dir_path = "/tmp/profraw_tmp/sub'dir with space/cov_1.profraw"
+    unsafe_base_path = "/tmp/profraw_tmp/evil';id;.profraw"
+    pull_ls_cmd = (
+        "sh -c 'rm -rf /tmp/profraw_tmp && mkdir -p /tmp/profraw_tmp && "
+        'adb pull /data/user/0/com.google.chip.chiptool/files/ '
+        '/tmp/profraw_tmp/ >/dev/null 2>&1; '
+        'find /tmp/profraw_tmp -type f -name "*.profraw" 2>/dev/null || true\''
+    )
+    fake_inst.scripted_json[pull_ls_cmd] = (
+        f'{tricky_dir_path}\n{unsafe_base_path}\n'
+    )
+    payload = b'\xfflprofrMOCK'
+    q_tricky = shlex.quote(tricky_dir_path)
+    expected_gzip_cmd = (
+        'sh -c '
+        + shlex.quote(f'gzip -c {q_tricky} 2>/dev/null | base64 -w 0 2>/dev/null')
+    )
+    fake_inst.scripted_json[expected_gzip_cmd] = base64.b64encode(
+        payload
+    ).decode('ascii')
+
+    with patch('cirque.nodes.android_diagnostics.time.sleep'):
+      _save_android_coverage_files(
+          fake_inst, '3dc12c79fe62149d', '3dc12c79', self.test_dir
+      )
+
+    cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]
+    self.assertIn(expected_gzip_cmd, cmds)
+    self.assertFalse(any('evil' in c for c in cmds))
+    # Verify outer sh -c splits into a single quoted script whose tokens
+    # keep tricky_dir_path intact as one argument to gzip.
+    outer = shlex.split(expected_gzip_cmd)
+    self.assertEqual(outer[:2], ['sh', '-c'])
+    inner_tokens = shlex.split(outer[2])
+    self.assertIn(tricky_dir_path, inner_tokens)
+
+    saved = os.path.join(self.test_dir, 'profraw', '3dc12c79-cov_1.profraw')
+    self.assertTrue(os.path.exists(saved))
+    with open(saved, 'rb') as fp:
+      self.assertEqual(fp.read(), payload)
 
 
 if __name__ == '__main__':

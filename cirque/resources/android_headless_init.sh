@@ -13,8 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+EMULATOR_PID=""
+
 cleanup() {
-  pkill -TERM -f emulator 2>/dev/null || true
+  if [ -n "${EMULATOR_PID:-}" ]; then
+    kill -TERM "$EMULATOR_PID" 2>/dev/null || true
+    wait "$EMULATOR_PID" 2>/dev/null || true
+  else
+    pkill -TERM -f emulator 2>/dev/null || true
+  fi
   exit 0
 }
 
@@ -43,7 +50,7 @@ if ip link show tap0 >/dev/null 2>&1 && ip link show wlan0 >/dev/null 2>&1; then
     || ip link set dev br0 type bridge mcast_snooping 0 2>/dev/null || true
 fi
 
-cat <<EOT >> /etc/dnsmasq.conf
+cat <<EOT > /etc/dnsmasq.conf
 interface=br0
 bind-interfaces
 dhcp-option=3,$base_ipaddr.1

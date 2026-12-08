@@ -13,9 +13,11 @@
 # limitations under the License.
 """Native Model Context Protocol (MCP) Server for Cirque Virtual Home."""
 
+import ast
 import base64
 from dataclasses import asdict
 import glob
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -23,6 +25,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -63,6 +66,60 @@ RF_FAULT_RECIPES: Tuple[str, ...] = (
     'clear_all_faults',
 )
 
+_PROMPT_ARG_ID_RE = re.compile(r'\A[A-Za-z0-9_.:-]{1,64}\Z')
+_PYTHON_MODULE_NAME_RE = re.compile(
+    r'\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\Z'
+)
+_DANGEROUS_MOUNT_PREFIXES: Tuple[str, ...] = (
+    '/etc',
+    '/proc',
+    '/sys',
+    '/dev',
+    '/boot',
+    '/root',
+    '/bin',
+    '/sbin',
+    '/usr',
+    '/lib',
+    '/lib64',
+    '/var/run',
+    '/run',
+)
+
+
+def _file_declares_extension_entrypoint(file_path: str) -> bool:
+  """Statically checks that a file defines register_cirque_extension."""
+  with open(file_path, 'r', encoding='utf-8') as f:
+    tree = ast.parse(f.read(), filename=file_path)
+  for node in tree.body:
+    if (
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == 'register_cirque_extension'
+    ):
+      return True
+    if isinstance(node, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id == 'register_cirque_extension'
+        for t in node.targets
+    ):
+      return True
+    if isinstance(node, ast.ImportFrom) and any(
+        (alias.asname or alias.name) in ('register_cirque_extension', '*')
+        for alias in node.names
+    ):
+      return True
+  return False
+
+
+def _is_dangerous_host_path(path: str) -> bool:
+  """Returns True if canonicalized path targets root or sensitive host dirs."""
+  real = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+  if real == '/':
+    return True
+  return any(
+      real == prefix or real.startswith(prefix + '/')
+      for prefix in _DANGEROUS_MOUNT_PREFIXES
+  )
+
 
 class CirqueMcpServer:
   """Cirque Virtual Home Model Context Protocol (MCP) JSON-RPC 2.0 Server."""
@@ -71,6 +128,8 @@ class CirqueMcpServer:
       self,
       homes_provider: Optional[Callable[[], Dict[str, CirqueHome]]] = None,
       pcap_dir: Optional[str] = None,
+      allow_dynamic_extensions: Optional[bool] = None,
+      allow_unsafe_mounts: bool = False,
   ) -> None:
     self._external_homes_provider = homes_provider
     self._local_homes: Dict[str, CirqueHome] = {}
@@ -79,8 +138,15 @@ class CirqueMcpServer:
         pcap_dir
         or os.environ.get('CIRQUE_PCAP_DIR')
         or os.environ.get('DEVICE_LOG_DIR')
-        or '/tmp/cirque_pcaps'
+        or os.path.join(tempfile.gettempdir(), 'cirque_pcaps')
     )
+    if allow_dynamic_extensions is None:
+      self._allow_dynamic_extensions = (
+          os.environ.get('CIRQUE_MCP_ALLOW_EXTENSIONS', '').strip() == '1'
+      )
+    else:
+      self._allow_dynamic_extensions = bool(allow_dynamic_extensions)
+    self._allow_unsafe_mounts = bool(allow_unsafe_mounts)
     self._initialized = False
 
     # Cross-Layer Flow Event Recording & Pluggable Dissectors
@@ -132,6 +198,102 @@ class CirqueMcpServer:
 
   def _get_home(self, home_id: str) -> Optional[CirqueHome]:
     return self.homes.get(home_id)
+
+  def _resolve_allowed_path(
+      self, raw_path: str, param_name: str = 'path'
+  ) -> str:
+    """Confines path arguments under canonicalized PCAP or temp roots."""
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path.strip()
+        or '\x00' in raw_path
+    ):
+      raise ValueError(f'Invalid {param_name}: {raw_path!r}')
+    if '..' in raw_path.replace('\\', '/').split('/'):
+      raise ValueError(
+          f'{param_name} must not contain parent traversal: {raw_path}'
+      )
+    candidate = os.path.realpath(os.path.abspath(raw_path))
+    allowed_roots = (
+        os.path.realpath(os.path.abspath(self._pcap_dir)),
+        os.path.realpath(tempfile.gettempdir()),
+    )
+    if not any(
+        os.path.commonpath([root, candidate]) == root for root in allowed_roots
+    ):
+      raise ValueError(
+          f'{param_name} must reside within allowed base directory: {raw_path}'
+      )
+    return candidate
+
+  def _validate_custom_home_config(self, custom_config: Any) -> None:
+    """Rejects unsafe Mount/Weave host paths and bind-spec ':' injection."""
+    if not isinstance(custom_config, dict):
+      raise ValueError('Custom home config must be a JSON object.')
+    if self._allow_unsafe_mounts:
+      return
+    for dev_name, dev_cfg in custom_config.items():
+      if not isinstance(dev_cfg, dict):
+        raise ValueError(f'Device config for {dev_name!r} must be an object.')
+      caps = dev_cfg.get('capability', [])
+      if not isinstance(caps, list):
+        raise ValueError(
+            f'Device capabilities for {dev_name!r} must be a list.'
+        )
+      if 'Mount' in caps or 'mount_pairs' in dev_cfg:
+        mount_pairs = dev_cfg.get('mount_pairs')
+        if not isinstance(mount_pairs, list):
+          raise ValueError(
+              f'Mount capability for {dev_name!r} requires a mount_pairs list.'
+          )
+        for pair in mount_pairs:
+          if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError(f'Invalid mount pair in {dev_name!r}: {pair!r}')
+          host_path, target_path = pair
+          for p_val in (host_path, target_path):
+            if (
+                not isinstance(p_val, str)
+                or not p_val.strip()
+                or ':' in p_val
+                or '\x00' in p_val
+            ):
+              raise ValueError(
+                  f'Invalid Mount path in {dev_name!r}: {p_val!r}'
+              )
+          if (
+              not os.path.isabs(host_path)
+              or '..' in host_path.replace('\\', '/').split('/')
+              or _is_dangerous_host_path(host_path)
+          ):
+            raise ValueError(
+                f'Disallowed Mount host path in {dev_name!r}: {host_path!r}'
+            )
+      if (
+          'Weave' in caps
+          or 'weave_config_file' in dev_cfg
+          or 'weave_config_target_path' in dev_cfg
+      ):
+        weave_file = dev_cfg.get('weave_config_file')
+        if weave_file is not None and (
+            not isinstance(weave_file, str)
+            or not weave_file.strip()
+            or ':' in weave_file
+            or '\x00' in weave_file
+            or _is_dangerous_host_path(weave_file)
+        ):
+          raise ValueError(
+              f'Disallowed Weave config path in {dev_name!r}: {weave_file!r}'
+          )
+        weave_target = dev_cfg.get('weave_config_target_path')
+        if weave_target is not None and (
+            not isinstance(weave_target, str)
+            or not weave_target.strip()
+            or ':' in weave_target
+            or '\x00' in weave_target
+        ):
+          raise ValueError(
+              f'Invalid Weave target path in {dev_name!r}: {weave_target!r}'
+          )
 
   # ---------------------------------------------------------------------------
   # Dynamic Extension Registration API
@@ -280,32 +442,57 @@ class CirqueMcpServer:
     """Dynamically loads and registers a Cirque extension module or object."""
     mod = None
     ext_name = 'unknown'
+    loaded_mod_name = None
     if isinstance(module_or_path, str):
-      ext_name = module_or_path
-      if os.path.isfile(module_or_path):
-        mod_name = f'cirque_ext_{abs(hash(module_or_path))}'
-        spec = importlib.util.spec_from_file_location(mod_name, module_or_path)
+      ext_name = module_or_path.strip()
+      if not ext_name:
+        raise ValueError('Extension module or path must be non-empty.')
+      if os.path.isfile(ext_name):
+        resolved_path = os.path.realpath(ext_name)
+        if not _file_declares_extension_entrypoint(resolved_path):
+          raise AttributeError(
+              f'Extension {ext_name} does not define'
+              ' register_cirque_extension(server).'
+          )
+        digest = hashlib.sha256(resolved_path.encode('utf-8')).hexdigest()[:16]
+        loaded_mod_name = f'cirque_ext_{digest}'
+        spec = importlib.util.spec_from_file_location(
+            loaded_mod_name, resolved_path
+        )
         if spec is None or spec.loader is None:
           raise ImportError(
               f'Cannot create module spec from path: {module_or_path}'
           )
         mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
+        sys.modules[loaded_mod_name] = mod
+        try:
+          spec.loader.exec_module(mod)
+        except Exception:
+          sys.modules.pop(loaded_mod_name, None)
+          raise
       else:
-        mod = importlib.import_module(module_or_path)
+        if not _PYTHON_MODULE_NAME_RE.fullmatch(ext_name):
+          raise ValueError(f'Invalid extension module name: {ext_name!r}')
+        mod = importlib.import_module(ext_name)
     else:
       mod = module_or_path
       ext_name = getattr(mod, '__name__', str(mod))
 
     init_fn = getattr(mod, 'register_cirque_extension', None)
     if init_fn is None or not callable(init_fn):
+      if loaded_mod_name:
+        sys.modules.pop(loaded_mod_name, None)
       raise AttributeError(
           f'Extension {ext_name} does not define a callable'
           ' register_cirque_extension(server).'
       )
 
-    init_fn(self)
+    try:
+      init_fn(self)
+    except Exception:
+      if loaded_mod_name:
+        sys.modules.pop(loaded_mod_name, None)
+      raise
     with self._lock:
       self._loaded_extensions[ext_name] = mod
     logger.info('Successfully activated Cirque MCP extension: %s', ext_name)
@@ -378,7 +565,22 @@ class CirqueMcpServer:
 
     req_id = req.get('id')
     method = req.get('method')
-    params = req.get('params') or {}
+    raw_params = req.get('params')
+    if raw_params is None:
+      params = {}
+    elif not isinstance(raw_params, dict):
+      if 'id' not in req:
+        return None
+      return {
+          'jsonrpc': '2.0',
+          'id': req_id,
+          'error': {
+              'code': -32602,
+              'message': 'Invalid params: expected JSON object',
+          },
+      }
+    else:
+      params = raw_params
 
     resp = self._dispatch_method(req_id, method, params)
     # JSON-RPC 2.0 section 4.1: a request without an "id" member is a
@@ -531,6 +733,7 @@ class CirqueMcpServer:
                         ),
                     },
                 },
+                'required': ['home_id'],
                 'additionalProperties': False,
             },
         },
@@ -805,7 +1008,20 @@ class CirqueMcpServer:
       self, req_id: Any, params: Dict[str, Any]
   ) -> Dict[str, Any]:
     tool_name = params.get('name')
-    arguments = params.get('arguments') or {}
+    raw_args = params.get('arguments')
+    if raw_args is None:
+      arguments = {}
+    elif not isinstance(raw_args, dict):
+      return {
+          'jsonrpc': '2.0',
+          'id': req_id,
+          'error': {
+              'code': -32602,
+              'message': 'Invalid params: "arguments" must be a JSON object',
+          },
+      }
+    else:
+      arguments = raw_args
 
     dispatch_map = {
         'cirque_list_homes': self._tool_list_homes,
@@ -897,7 +1113,12 @@ class CirqueMcpServer:
     ssid = args.get('ssid', DEFAULT_HOME_SSID)
     wifi_psk = args.get('wifi_psk', DEFAULT_HOME_PSK)
     avd_name = args.get('avd_name', 'emulator')
-    pcap_dir = args.get('pcap_dir', self._pcap_dir)
+    raw_pcap_dir = args.get('pcap_dir')
+    pcap_dir = (
+        self._resolve_allowed_path(raw_pcap_dir, 'pcap_dir')
+        if raw_pcap_dir is not None
+        else self._pcap_dir
+    )
     wifi_auto_connect = args.get('wifi_auto_connect', True)
 
     home_config = None
@@ -924,7 +1145,8 @@ class CirqueMcpServer:
               pcap_dir=pcap_dir,
           )
       )
-    elif custom_config:
+    elif custom_config is not None:
+      self._validate_custom_home_config(custom_config)
       home_config = custom_config
     else:
       raise ValueError('Either "preset" or "config" must be provided.')
@@ -982,8 +1204,14 @@ class CirqueMcpServer:
 
   def _tool_destroy_home(self, args: Dict[str, Any]) -> Dict[str, Any]:
     home_id = args.get('home_id')
+    if not isinstance(home_id, str) or not home_id.strip():
+      raise ValueError(
+          'Parameter "home_id" must be a non-empty string (or "all" to'
+          ' destroy all homes).'
+      )
+    home_id = home_id.strip()
     with self._lock:
-      if not home_id or home_id.lower() == 'all':
+      if home_id.lower() == 'all':
         destroyed = []
         for hid in list(self.homes.keys()):
           home = self.homes.pop(hid, None)
@@ -1002,7 +1230,7 @@ class CirqueMcpServer:
     home_id = args.get('home_id')
     device_id = args.get('device_id')
     cmd = args.get('cmd')
-    stream = args.get('stream', False)
+    stream = bool(args.get('stream', False))
 
     home = self._get_home(home_id)
     if not home:
@@ -1013,8 +1241,18 @@ class CirqueMcpServer:
     ret = home.execute_device_cmd(cmd, device_id, stream=stream)
     exit_code = getattr(ret, 'exit_code', 0)
     raw_output = getattr(ret, 'output', b'')
-    if isinstance(raw_output, bytes):
+    if isinstance(raw_output, (bytes, bytearray)):
       output_str = raw_output.decode('utf-8', errors='replace')
+    elif isinstance(raw_output, str):
+      output_str = raw_output
+    elif hasattr(raw_output, '__iter__'):
+      chunks = [
+          chunk.decode('utf-8', errors='replace')
+          if isinstance(chunk, (bytes, bytearray))
+          else str(chunk)
+          for chunk in raw_output
+      ]
+      output_str = ''.join(chunks)
     else:
       output_str = str(raw_output)
 
@@ -1098,7 +1336,10 @@ class CirqueMcpServer:
     }
 
   def _tool_summarize_pcaps(self, args: Dict[str, Any]) -> Dict[str, Any]:
-    target_dir = args.get('pcap_dir') or self._pcap_dir
+    raw_dir = args.get('pcap_dir')
+    if raw_dir is None:
+      raw_dir = self._pcap_dir
+    target_dir = self._resolve_allowed_path(raw_dir, 'pcap_dir')
     if not os.path.exists(target_dir):
       return {
           'pcap_dir': target_dir,
@@ -1738,8 +1979,14 @@ class CirqueMcpServer:
   def _tool_register_mcp_extension(
       self, args: Dict[str, Any]
   ) -> Dict[str, Any]:
+    if not self._allow_dynamic_extensions:
+      raise PermissionError(
+          'Dynamic MCP extension loading is disabled. Pass'
+          ' allow_dynamic_extensions=True or set'
+          ' CIRQUE_MCP_ALLOW_EXTENSIONS=1 to opt in.'
+      )
     module_or_path = args.get('module_or_path')
-    if not module_or_path:
+    if not module_or_path or not isinstance(module_or_path, str):
       raise ValueError('Parameter "module_or_path" is required.')
     ext_name = self.register_extension(module_or_path)
     return {
@@ -1755,16 +2002,24 @@ class CirqueMcpServer:
       self, args: Dict[str, Any]
   ) -> Dict[str, Any]:
     """Generates cross-layer HTML visualizer and JSON trace from pcaps."""
-    pcap_dir = args.get('pcap_dir') or self._pcap_dir
+    raw_pcap_dir = args.get('pcap_dir')
+    if raw_pcap_dir is None:
+      raw_pcap_dir = self._pcap_dir
+    pcap_dir = self._resolve_allowed_path(raw_pcap_dir, 'pcap_dir')
     title = args.get('title', 'Cirque Cross-Layer Flow Studio')
 
+    raw_output_html = args.get('output_html')
+    if raw_output_html is None:
+      raw_output_html = os.path.join(pcap_dir, 'cirque_flow_visualization.html')
+    raw_output_json = args.get('output_json')
+    if raw_output_json is None:
+      raw_output_json = os.path.join(pcap_dir, 'cirque_flow_trace.json')
+    output_html = self._resolve_allowed_path(raw_output_html, 'output_html')
+    output_json = self._resolve_allowed_path(raw_output_json, 'output_json')
+
     os.makedirs(pcap_dir, exist_ok=True)
-    output_html = args.get('output_html') or os.path.join(
-        pcap_dir, 'cirque_flow_visualization.html'
-    )
-    output_json = args.get('output_json') or os.path.join(
-        pcap_dir, 'cirque_flow_trace.json'
-    )
+    os.makedirs(os.path.dirname(output_html), exist_ok=True)
+    os.makedirs(os.path.dirname(output_json), exist_ok=True)
 
     # Collect in-memory recorded events and loaded plugins
     with self._lock:
@@ -1933,7 +2188,7 @@ class CirqueMcpServer:
       self, req_id: Any, params: Dict[str, Any]
   ) -> Dict[str, Any]:
     uri = params.get('uri', '')
-    if not uri.startswith('cirque://'):
+    if not isinstance(uri, str) or not uri.startswith('cirque://'):
       return {
           'jsonrpc': '2.0',
           'id': req_id,
@@ -1944,53 +2199,61 @@ class CirqueMcpServer:
       }
 
     try:
-      # Check extension exact resources first
+      # Check extension exact resources first (release lock before callback)
+      ext_res_entry = None
       with self._lock:
         if uri in self._extension_resources:
-          res_schema, reader_fn, _ = self._extension_resources[uri]
-          content_data = reader_fn(uri) if reader_fn else res_schema
-          mime_type = res_schema.get('mimeType', 'application/json')
-          text_out = (
-              content_data
-              if isinstance(content_data, str)
-              else json.dumps(content_data, indent=2, default=str)
-          )
-          return {
-              'jsonrpc': '2.0',
-              'id': req_id,
-              'result': {
-                  'contents': [
-                      {'uri': uri, 'mimeType': mime_type, 'text': text_out}
-                  ]
-              },
-          }
+          ext_res_entry = self._extension_resources[uri]
+      if ext_res_entry is not None:
+        res_schema, reader_fn, _ = ext_res_entry
+        content_data = reader_fn(uri) if reader_fn else res_schema
+        mime_type = res_schema.get('mimeType', 'application/json')
+        text_out = (
+            content_data
+            if isinstance(content_data, str)
+            else json.dumps(content_data, indent=2, default=str)
+        )
+        return {
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'result': {
+                'contents': [
+                    {'uri': uri, 'mimeType': mime_type, 'text': text_out}
+                ]
+            },
+        }
 
-      # Check extension resource templates
+      # Check extension resource templates (release lock before callback)
+      matched_template = None
       with self._lock:
-        for templ_name, (
+        for (
             templ_schema,
             pat,
             reader_fn,
             _,
-        ) in self._extension_resource_templates.items():
+        ) in self._extension_resource_templates.values():
           m = pat.match(uri)
           if m:
-            content_data = reader_fn(uri, m)
-            mime_type = templ_schema.get('mimeType', 'application/json')
-            text_out = (
-                content_data
-                if isinstance(content_data, str)
-                else json.dumps(content_data, indent=2, default=str)
-            )
-            return {
-                'jsonrpc': '2.0',
-                'id': req_id,
-                'result': {
-                    'contents': [
-                        {'uri': uri, 'mimeType': mime_type, 'text': text_out}
-                    ]
-                },
-            }
+            matched_template = (templ_schema, reader_fn, m)
+            break
+      if matched_template is not None:
+        templ_schema, reader_fn, m = matched_template
+        content_data = reader_fn(uri, m)
+        mime_type = templ_schema.get('mimeType', 'application/json')
+        text_out = (
+            content_data
+            if isinstance(content_data, str)
+            else json.dumps(content_data, indent=2, default=str)
+        )
+        return {
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'result': {
+                'contents': [
+                    {'uri': uri, 'mimeType': mime_type, 'text': text_out}
+                ]
+            },
+        }
 
       # cirque://homes
       if uri == 'cirque://homes':
@@ -2240,36 +2503,66 @@ class CirqueMcpServer:
       self, req_id: Any, params: Dict[str, Any]
   ) -> Dict[str, Any]:
     name = params.get('name')
-    arguments = params.get('arguments') or {}
+    raw_args = params.get('arguments')
+    if raw_args is None:
+      arguments = {}
+    elif not isinstance(raw_args, dict):
+      return {
+          'jsonrpc': '2.0',
+          'id': req_id,
+          'error': {
+              'code': -32602,
+              'message': 'Invalid params: "arguments" must be a JSON object',
+          },
+      }
+    else:
+      arguments = raw_args
 
-    # Check extension prompts first
+    # Validate identifier arguments against single-line regex (<=64 chars)
+    for arg_key, arg_val in arguments.items():
+      if not isinstance(arg_val, str) or not _PROMPT_ARG_ID_RE.fullmatch(
+          arg_val
+      ):
+        return {
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'error': {
+                'code': -32602,
+                'message': f'Invalid prompt argument "{arg_key}"',
+            },
+        }
+
+    # Check extension prompts first (release lock before user callback)
+    ext_prompt_entry = None
     with self._lock:
       if name in self._extension_prompts:
-        p_schema, renderer_fn, ext_name = self._extension_prompts[name]
-        try:
-          content_text = renderer_fn(arguments)
-          return {
-              'jsonrpc': '2.0',
-              'id': req_id,
-              'result': {
-                  'description': p_schema.get(
-                      'description', f'MCP prompt from extension {ext_name}'
-                  ),
-                  'messages': [{
-                      'role': 'user',
-                      'content': {'type': 'text', 'text': content_text},
-                  }],
-              },
-          }
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-          return {
-              'jsonrpc': '2.0',
-              'id': req_id,
-              'error': {
-                  'code': -32603,
-                  'message': f'Failed rendering prompt {name}: {exc}',
-              },
-          }
+        ext_prompt_entry = self._extension_prompts[name]
+    if ext_prompt_entry is not None:
+      p_schema, renderer_fn, ext_name = ext_prompt_entry
+      try:
+        content_text = renderer_fn(arguments)
+        return {
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'result': {
+                'description': p_schema.get(
+                    'description', f'MCP prompt from extension {ext_name}'
+                ),
+                'messages': [{
+                    'role': 'user',
+                    'content': {'type': 'text', 'text': content_text},
+                }],
+            },
+        }
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        return {
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'error': {
+                'code': -32603,
+                'message': f'Failed rendering prompt {name}: {exc}',
+            },
+        }
 
     prompt_templates = {
         'debug_commissioning_failure': (
