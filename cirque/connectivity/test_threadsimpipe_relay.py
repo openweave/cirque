@@ -22,6 +22,7 @@ import termios
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import sys
 sys.path.insert(
@@ -336,6 +337,60 @@ while True:
     os.close(host_fd)
     pipe.close()
     self.temp_dir.cleanup()
+
+  def test_open_does_not_log_env_secrets_and_close_preserves_cwd_tmp(self):
+    caller_dir = tempfile.TemporaryDirectory(prefix='cirque_caller_cwd_')
+    self.addCleanup(caller_dir.cleanup)
+    caller_tmp = os.path.join(caller_dir.name, 'tmp')
+    os.makedirs(caller_tmp)
+    keep_file = os.path.join(caller_tmp, 'keep.txt')
+    with open(keep_file, 'w', encoding='utf-8') as f:
+      f.write('do_not_delete')
+
+    cwd_record_file = os.path.join(caller_dir.name, 'child_cwd.txt')
+    self._create_radio_script(
+        f'with open({cwd_record_file!r}, "w", encoding="utf-8") as _f:\n'
+        '  _f.write(os.getcwd())\n'
+        'time.sleep(0.2)\n'
+    )
+    self.addCleanup(self.temp_dir.cleanup)
+
+    orig_cwd = os.getcwd()
+    secret_val = 'TOP_SECRET_CREDENTIAL_DO_NOT_LOG_98765'
+    pipe = ThreadSimPipe(node_id=2, petition_id=3, rcp=False)
+    pipe.radio_command = self.radio_script_path
+    try:
+      os.chdir(caller_dir.name)
+      with (
+          patch.dict(os.environ, {'CIRQUE_TEST_SECRET': secret_val}),
+          patch.object(pipe.logger, 'info') as mock_log_info,
+      ):
+        pipe.open()
+        work_dir = pipe._work_dir.name
+        self.assertTrue(os.path.isdir(work_dir))
+        self.assertIn('cirque_ot_', os.path.basename(work_dir))
+        deadline = time.time() + 3.0
+        while not os.path.exists(cwd_record_file) and time.time() < deadline:
+          time.sleep(0.02)
+      pipe.close()
+    finally:
+      os.chdir(orig_cwd)
+
+    # Caller's ./tmp must never be deleted, while instance work dir is removed.
+    self.assertTrue(os.path.isfile(keep_file))
+    self.assertFalse(os.path.exists(work_dir))
+    with open(cwd_record_file, 'r', encoding='utf-8') as f:
+      self.assertEqual(os.path.realpath(f.read()), os.path.realpath(work_dir))
+
+    # Logged startup message includes PORT_OFFSET but never leaks host env.
+    logged_messages = [
+        call.args[0] % call.args[1:] if len(call.args) > 1 else str(call.args)
+        for call in mock_log_info.call_args_list
+    ]
+    combined = '\n'.join(logged_messages)
+    self.assertIn('PORT_OFFSET=102', combined)
+    self.assertNotIn(secret_val, combined)
+    self.assertNotIn('CIRQUE_TEST_SECRET', combined)
 
 
 if __name__ == '__main__':

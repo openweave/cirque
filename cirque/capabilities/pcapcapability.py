@@ -41,6 +41,7 @@ import re
 import select
 import socket
 import struct
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -547,7 +548,15 @@ class PcapWriter:
     if parent_dir:
       os.makedirs(parent_dir, exist_ok=True)
 
-    self._file = open(self.filepath, 'wb')
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, 'O_NOFOLLOW'):
+      open_flags |= os.O_NOFOLLOW
+    fd = os.open(self.filepath, open_flags, 0o600)
+    try:
+      self._file = os.fdopen(fd, 'wb')
+    except Exception:
+      os.close(fd)
+      raise
     # Write 24-byte global PCAP header
     global_hdr = struct.pack(
         '<IHHiIII',
@@ -780,12 +789,14 @@ class PcapCapability(BaseCapability):
         os.environ.get('CIRQUE_PCAP_DIR')
         or os.environ.get('DEVICE_LOG_DIR')
     )
-    self.pcap_dir = pcap_dir or env_dir or '/tmp/cirque_pcap'
+    if pcap_dir or env_dir:
+      self.pcap_dir = pcap_dir or env_dir
+      os.makedirs(self.pcap_dir, exist_ok=True)
+    else:
+      self.pcap_dir = tempfile.mkdtemp(prefix='cirque_pcap_')
     self.bt = bt
     self.wifi = wifi
     self._node_writers: List[PcapWriter] = []
-    if self.pcap_dir:
-      os.makedirs(self.pcap_dir, exist_ok=True)
 
   @property
   def name(self) -> str:
@@ -817,7 +828,10 @@ class PcapCapability(BaseCapability):
     """Thread-safe registry returning a singleton PcapWriter per target file."""
     safe_name = sanitize_pcap_filename(filename)
     real_dir = os.path.realpath(pcap_dir)
-    path = os.path.realpath(os.path.join(real_dir, safe_name))
+    candidate = os.path.join(real_dir, safe_name)
+    if os.path.islink(candidate):
+      raise ValueError(f'Refusing symlink PCAP path: {candidate!r}')
+    path = os.path.realpath(candidate)
     if os.path.commonpath([real_dir, path]) != real_dir or path == real_dir:
       raise ValueError(f'Unsafe PCAP path outside pcap_dir: {filename!r}')
     with _PCAP_WRITERS_LOCK:

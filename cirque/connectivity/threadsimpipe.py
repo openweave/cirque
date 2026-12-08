@@ -16,9 +16,9 @@ import errno
 import os
 import pty
 import select
-import shutil
 import socket
 import subprocess
+import tempfile
 import termios
 import time
 from threading import Event, Lock, Thread
@@ -39,6 +39,9 @@ _HDLC_FLAG = 0x7E
 # Per-direction output backlog at which the Spinel proxy stops reading the
 # source until the destination drains.
 _MAX_PENDING_BYTES = 64 * 1024
+# Maximum unframed HDLC accumulation per direction before dropping garbage.
+MAX_HDLC_BUFFER_BYTES = 256 * 1024
+_FAULT_RULE_LOCK = Lock()
 _HDLC_ESCAPE = 0x7D
 _HDLC_INIT_FCS = 0xFFFF
 _HDLC_GOOD_FCS = 0xF0B8
@@ -295,9 +298,19 @@ class SpinelHdlcRfProxy:
                 if s
             }
             if dst and (dst.lower().replace('0x', '') in allowed_dsts):
-              self._logger.info('node %s: Host->RCP burst detected to dst=%s, arming trigger_time', self.node_id, dst)
-              if fault_rule.trigger_time == 0.0:
-                fault_rule.trigger_time = time.time()
+              with _FAULT_RULE_LOCK:
+                if fault_rule.trigger_time == 0.0:
+                  fault_rule.trigger_time = time.time()
+                  armed = True
+                else:
+                  armed = False
+              if armed:
+                self._logger.info(
+                    'node %s: Host->RCP burst detected to dst=%s, arming'
+                    ' trigger_time',
+                    self.node_id,
+                    dst,
+                )
             
         security_enabled = (fcf_lo & 0x08) != 0
         ack_requested = (fcf_lo & 0x20) != 0
@@ -448,7 +461,14 @@ class SpinelHdlcRfProxy:
             src, dst = _parse_802154_data_addrs(psdu)
             self._logger.info('node %s: RCP->Host DATA (len=%d, src=%s, dst=%s)', self.node_id, psdu_len, src, dst)
         if fault_rule and fault_rule.rule == 'sigma2_blackhole':
-          if time.time() - fault_rule.trigger_time < fault_rule.window_s:
+          with _FAULT_RULE_LOCK:
+            trigger_time = fault_rule.trigger_time
+            window_s = fault_rule.window_s
+          if (
+              trigger_time > 0.0
+              and window_s > 0.0
+              and (time.time() - trigger_time) < window_s
+          ):
             allowed_srcs = {
                 s.lower().replace('0x', '')
                 for s in (fault_rule.src_ext, getattr(fault_rule, 'src_short', ''))
@@ -459,7 +479,8 @@ class SpinelHdlcRfProxy:
               src_match = (not allowed_srcs) or (src_clean in allowed_srcs)
               self._logger.info('node %s: CHECKING Sigma2 frame (len=%d, src=%s, src_match=%s, thresh=%s)', self.node_id, psdu_len, src, src_match, fault_rule.psdu_threshold)
               if src_clean and src_match and psdu_len >= fault_rule.psdu_threshold:
-                fault_rule.dropped_count += 1
+                with _FAULT_RULE_LOCK:
+                  fault_rule.dropped_count += 1
                 self._logger.info('node %s: BLACKHOLED Sigma2 frame (len=%d, src=%s)', self.node_id, psdu_len, src)
                 return None
 
@@ -504,6 +525,12 @@ class SpinelHdlcRfProxy:
       transform_fn: Callable[[bytes], Optional[bytes]],
   ) -> bytes:
     """Appends chunk to HDLC buffer, transforms complete frames, returns bytes."""
+    if (
+        _HDLC_FLAG not in chunk
+        and len(buf) + len(chunk) > MAX_HDLC_BUFFER_BYTES
+    ):
+      buf.clear()
+      return b''
     buf.extend(chunk)
     out = bytearray()
     while True:
@@ -513,7 +540,7 @@ class SpinelHdlcRfProxy:
         break
       segment = bytes(buf[:flag_idx])
       del buf[: flag_idx + 1]
-      if not segment:
+      if not segment or len(segment) > MAX_HDLC_BUFFER_BYTES:
         continue
       body = hdlc_decode_frame(segment)
       if body is None:
@@ -525,6 +552,8 @@ class SpinelHdlcRfProxy:
       transformed = transform_fn(body)
       if transformed is not None:
         out.extend(hdlc_encode_frame(transformed))
+    if len(buf) > MAX_HDLC_BUFFER_BYTES:
+      buf.clear()
     return bytes(out)
 
   def feed_host_to_rcp(self, chunk: bytes) -> bytes:
@@ -677,6 +706,7 @@ class ThreadSimPipe:
     self._proxy_sock = None
     self._spinel_proxy = None
     self.radio_process = None
+    self._work_dir = None
     self.petition_id = petition_id
     self._has_sniffer = False
     self._is_rcp = bool(rcp)
@@ -694,11 +724,16 @@ class ThreadSimPipe:
     self.pipe_path_for_user = os.ttyname(slave_fd)
     self.radio_fd = master_fd
     env = os.environ.copy()
-    env['PORT_OFFSET'] = str(self.petition_id * self.__THREAD_GROUP_SIZE)
-    self._acquire_sniffer(int(env['PORT_OFFSET']))
+    port_offset = str(self.petition_id * self.__THREAD_GROUP_SIZE)
+    env['PORT_OFFSET'] = port_offset
+    self._acquire_sniffer(int(port_offset))
+    self._work_dir = tempfile.TemporaryDirectory(prefix='cirque_ot_')
+    work_dir_path = self._work_dir.name
     command = [self.radio_command, '{}'.format(self.node_id)]
     self.logger.info(
-        '-> Start virtual OpenThread Radio: command=%s, env=%s', command, env
+        '-> Start virtual OpenThread Radio: command=%s, PORT_OFFSET=%s',
+        command,
+        port_offset,
     )
     if self._is_rcp:
       proxy_sock, rcp_sock = socket.socketpair(
@@ -709,6 +744,7 @@ class ThreadSimPipe:
         self.radio_process = TaskRunner.post_task(lambda: subprocess.Popen(
             command,
             env=env,
+            cwd=work_dir_path,
             stdout=rcp_sock.fileno(),
             stdin=rcp_sock.fileno(),
             stderr=subprocess.DEVNULL)).wait()
@@ -720,6 +756,7 @@ class ThreadSimPipe:
       self.radio_process = TaskRunner.post_task(lambda: subprocess.Popen(
           command,
           env=env,
+          cwd=work_dir_path,
           stdout=self.radio_fd,
           stdin=self.radio_fd,
           stderr=subprocess.DEVNULL)).wait()
@@ -794,8 +831,12 @@ class ThreadSimPipe:
         _ = exc
       self.radio_fd = None
     self._release_sniffer()
-    if os.path.exists('./tmp'):
-      shutil.rmtree('./tmp')
+    if self._work_dir is not None:
+      try:
+        self._work_dir.cleanup()
+      except OSError as exc:
+        _ = exc
+      self._work_dir = None
 
   def __del__(self):
     self.close()

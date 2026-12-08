@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import shutil
+import tempfile
 import unittest
 
 from cirque.capabilities.mountcapability import MountCapability
@@ -25,8 +28,49 @@ class TestMountCapability(unittest.TestCase):
     args = mountcapability.get_docker_run_args(None)
     self.assertIn('volumes', args)
     self.assertEqual('aaa:bbb', args['volumes'][0])
+    self.assertNotIn('privileged', args)
+
+  def test_mount_capability_explicit_privileged_opt_in(self):
+    cap = MountCapability([('/tmp/safe_dir', '/mnt/safe_dir')], privileged=True)
+    args = cap.get_docker_run_args(None)
+    self.assertTrue(args.get('privileged'))
+
+  def test_rejects_colon_bind_option_injection(self):
+    for bad_pair in (
+        ('/tmp/a:rw', '/mnt/a'),
+        ('/tmp/a', '/mnt/a:ro'),
+        ('', '/mnt/a'),
+        ('/tmp/a', ''),
+        ('/tmp/a\n/etc', '/mnt/a'),
+    ):
+      with self.assertRaises(ValueError):
+        MountCapability([bad_pair])
+
+  def test_rejects_dangerous_host_roots_and_symlinks(self):
+    dangerous_hosts = (
+        '/',
+        '//',
+        '/tmp/..',
+        '/etc',
+        '/etc/passwd',
+        '/var/run/docker.sock',
+        '/run/docker.sock',
+        '/proc',
+        '/proc/1',
+        '/sys',
+        '/sys/kernel',
+    )
+    for host_path in dangerous_hosts:
+      with self.assertRaises(ValueError, msg=f'Should reject {host_path!r}'):
+        MountCapability([(host_path, '/mnt/target')])
+
+    tmpdir = tempfile.mkdtemp(prefix='cirque_mount_test_')
+    self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+    etc_link = os.path.join(tmpdir, 'etc_link')
+    os.symlink('/etc', etc_link)
+    with self.assertRaises(ValueError):
+      MountCapability([(etc_link, '/mnt/target')])
 
 
 if __name__ == '__main__':
-  suite = unittest.TestLoader().loadTestsFromTestCase(TestMountCapability)
-  unittest.TextTestRunner(verbosity=2).run(suite)
+  unittest.main()

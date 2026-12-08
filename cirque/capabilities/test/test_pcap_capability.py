@@ -314,6 +314,48 @@ class TestPcapCapability(unittest.TestCase):
     finally:
       PcapCapability.close_all_writers()
 
+  def test_default_pcap_dir_is_private_not_shared_tmp(self):
+    """Verifies default pcap_dir avoids predictable /tmp/cirque_pcap."""
+    with patch.dict(os.environ, {}, clear=True):
+      cap = PcapCapability()
+    self.addCleanup(shutil.rmtree, cap.pcap_dir, ignore_errors=True)
+    self.assertNotEqual(cap.pcap_dir, '/tmp/cirque_pcap')
+    self.assertTrue(os.path.isdir(cap.pcap_dir))
+    self.assertEqual(os.stat(cap.pcap_dir).st_mode & 0o777, 0o700)
+
+  def test_pcap_writer_and_registry_reject_symlinks_and_normalize_keys(self):
+    """Verifies O_NOFOLLOW blocks symlink overwrite and keys use realpath."""
+    victim = os.path.join(self.temp_dir, 'victim.txt')
+    with open(victim, 'wb') as f:
+      f.write(b'DO_NOT_OVERWRITE')
+    link_path = os.path.join(self.temp_dir, 'evil.pcap')
+    os.symlink(victim, link_path)
+
+    with self.assertRaises(OSError):
+      PcapWriter(link_path, dlt=DLT_EN10MB)
+    with open(victim, 'rb') as f:
+      self.assertEqual(f.read(), b'DO_NOT_OVERWRITE')
+
+    try:
+      with self.assertRaises(ValueError):
+        PcapCapability.get_or_create_writer(
+            self.temp_dir, 'evil.pcap', dlt=DLT_EN10MB
+        )
+
+      dir_alias = os.path.join(self.temp_dir, 'alias_dir')
+      real_sub = os.path.join(self.temp_dir, 'real_sub')
+      os.makedirs(real_sub)
+      os.symlink(real_sub, dir_alias)
+      w1 = PcapCapability.get_or_create_writer(
+          real_sub, 'shared.pcap', dlt=DLT_EN10MB
+      )
+      w2 = PcapCapability.get_or_create_writer(
+          dir_alias, 'shared.pcap', dlt=DLT_EN10MB
+      )
+      self.assertIs(w1, w2)
+    finally:
+      PcapCapability.close_all_writers()
+
   def test_ble_crc24_known_vector(self):
     """Verifies BLE CRC-24 calculation against reference spec derivation.
 

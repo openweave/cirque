@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import reduce
 import base64
+import copy
+from functools import reduce
 import json
 import os
 import subprocess
 import tempfile
+import threading
+import time
 
 from cirque.common.cirquelog import CirqueLog
 from cirque.common.utils import sleep_time
-import time
 import docker
 
 _EPHEMERAL_UDP_GUARD_C_SOURCE = r"""
@@ -71,6 +73,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen) {
 class DockerNode:
 
   _cached_ephemeral_udp_guard_b64 = None
+  _ephemeral_udp_guard_lock = threading.Lock()
 
   def __init__(
       self,
@@ -130,28 +133,26 @@ class DockerNode:
   def _build_ephemeral_udp_guard_b64(cls):
     if cls._cached_ephemeral_udp_guard_b64 is not None:
       return cls._cached_ephemeral_udp_guard_b64
-    so_path = '/tmp/cirque_no_ephemeral_reuseport.so'
-    try:
-      if not os.path.exists(so_path):
-        with tempfile.NamedTemporaryFile(
-            mode='w', suffix='.c', delete=False
-        ) as src_file:
-          src_file.write(_EPHEMERAL_UDP_GUARD_C_SOURCE)
-          c_path = src_file.name
-        try:
+    with cls._ephemeral_udp_guard_lock:
+      if cls._cached_ephemeral_udp_guard_b64 is not None:
+        return cls._cached_ephemeral_udp_guard_b64
+      try:
+        with tempfile.TemporaryDirectory(prefix='cirque_udp_guard_') as tmpdir:
+          os.chmod(tmpdir, 0o700)
+          c_path = os.path.join(tmpdir, 'ephemeral_udp_guard.c')
+          so_path = os.path.join(tmpdir, 'ephemeral_udp_guard.so')
+          with open(c_path, 'w', encoding='utf-8') as src_file:
+            src_file.write(_EPHEMERAL_UDP_GUARD_C_SOURCE)
           subprocess.check_call(
               ['gcc', '-shared', '-fPIC', '-O2', c_path, '-o', so_path, '-ldl']
           )
-        finally:
-          if os.path.exists(c_path):
-            os.unlink(c_path)
-      with open(so_path, 'rb') as so_file:
-        cls._cached_ephemeral_udp_guard_b64 = base64.b64encode(
-            so_file.read()
-        ).decode('ascii')
-    except Exception:  # pylint: disable=broad-exception-caught
-      cls._cached_ephemeral_udp_guard_b64 = ''
-    return cls._cached_ephemeral_udp_guard_b64
+          with open(so_path, 'rb') as so_file:
+            cls._cached_ephemeral_udp_guard_b64 = base64.b64encode(
+                so_file.read()
+            ).decode('ascii')
+      except Exception:  # pylint: disable=broad-exception-caught
+        cls._cached_ephemeral_udp_guard_b64 = ''
+      return cls._cached_ephemeral_udp_guard_b64
 
   def _install_ephemeral_udp_reuseport_guard(self, force=False):
     if self.container is None or self.__class__.__name__ != 'DockerNode':
@@ -175,20 +176,77 @@ class DockerNode:
     except Exception:  # pylint: disable=broad-exception-caught
       return False
 
+  @staticmethod
+  def _normalize_environment(env):
+    if isinstance(env, dict):
+      return dict(env)
+    if isinstance(env, (list, tuple)):
+      normalized = {}
+      for entry in env:
+        if isinstance(entry, str) and '=' in entry:
+          key, val = entry.split('=', 1)
+          normalized[key] = val
+        elif isinstance(entry, str):
+          normalized[entry] = None
+      return normalized
+    return copy.deepcopy(env)
+
+  @staticmethod
+  def _normalize_volumes_dict(vols):
+    if isinstance(vols, dict):
+      return copy.deepcopy(vols)
+    if isinstance(vols, (list, tuple)):
+      normalized = {}
+      for entry in vols:
+        if isinstance(entry, str):
+          parts = entry.split(':')
+          if len(parts) == 2:
+            normalized[parts[0]] = {'bind': parts[1], 'mode': 'rw'}
+          elif len(parts) >= 3:
+            normalized[parts[0]] = {'bind': parts[1], 'mode': parts[2]}
+      return normalized
+    return copy.deepcopy(vols)
+
   def run(self, **kwargs):
 
-    def merge_capapblity_arg(arg0, arg1):
+    def merge_capability_arg(arg0, arg1):
       for key, item in arg1.items():
+        if key == 'environment':
+          env_dict = self._normalize_environment(item)
+          if key not in arg0:
+            arg0[key] = env_dict
+          else:
+            existing_env = self._normalize_environment(arg0[key])
+            if isinstance(existing_env, dict) and isinstance(env_dict, dict):
+              existing_env.update(env_dict)
+              arg0[key] = existing_env
+            else:
+              arg0[key] = env_dict
+          continue
         if key not in arg0:
-          arg0[key] = item
+          arg0[key] = copy.deepcopy(item)
           continue
         self.logger.debug('%s: %s %s', key, arg0[key], item)
-        if isinstance(item, list):
-          arg0[key] += item
-        elif isinstance(item, dict):
-          arg0[key].update(item)
+        if key == 'cap_add' and isinstance(arg0[key], list) and isinstance(
+            item, (list, tuple)
+        ):
+          for cap in item:
+            if cap not in arg0[key]:
+              arg0[key].append(cap)
+        elif key == 'volumes' and (
+            isinstance(arg0[key], dict) != isinstance(item, dict)
+        ):
+          merged_vols = self._normalize_volumes_dict(arg0[key])
+          merged_vols.update(self._normalize_volumes_dict(item))
+          arg0[key] = merged_vols
+        elif isinstance(arg0[key], list) and isinstance(item, (list, tuple)):
+          arg0[key].extend(copy.deepcopy(list(item)))
+        elif isinstance(arg0[key], dict) and isinstance(item, dict):
+          arg0[key].update(copy.deepcopy(item))
         elif key == 'privileged':
-          arg0[key] |= item
+          arg0[key] = bool(arg0[key]) or bool(item)
+        else:
+          arg0[key] = copy.deepcopy(item)
       return arg0
 
     capability_run_args = [
@@ -197,21 +255,22 @@ class DockerNode:
     initial_args = {'cap_add': ['SYS_TIME']}
     if self.labels:
       initial_args['labels'] = dict(self.labels)
-    capability_run_args = reduce(
-        merge_capapblity_arg, capability_run_args, initial_args
+    merged_args = reduce(
+        merge_capability_arg, capability_run_args, initial_args
     )
-    kwargs.update(capability_run_args)
+    merged_args = merge_capability_arg(merged_args, kwargs)
     self.container = self._client.containers.run(
-        self.image_name, detach=True, **kwargs
+        self.image_name, detach=True, **merged_args
     )
     self.logger.info(
-        'starting container with image %s args=%s', self.image_name, kwargs
+        'starting container with image %s args=%s', self.image_name, merged_args
     )
     if self.container is None:
       self.logger.error(
           'failed to create container: %s, please check and try again..',
-          self.name,
+          self.image_name,
       )
+      return
     self._install_ephemeral_udp_reuseport_guard()
     for capability in self.capabilities:
       capability.enable_capability(self)
@@ -219,7 +278,14 @@ class DockerNode:
   def stop(self):
     if hasattr(self, 'container') and self.container:
       for capability in self.capabilities:
-        capability.disable_capability(self)
+        try:
+          capability.disable_capability(self)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          self.logger.warning(
+              'Failed to disable capability %s: %s',
+              getattr(capability, 'name', capability.__class__.__name__),
+              exc,
+          )
       stop_timeout = 0
       if (
           os.environ.get('CIRQUE_COVERAGE') == '1'
