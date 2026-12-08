@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import re
 
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.capabilities.pcapcapability import PcapCapability
@@ -27,20 +28,32 @@ from cirque.pcap.thread_keys import (
 )
 
 
+_DAEMON_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+
+
 class ThreadCapability(BaseCapability):
+
+  @staticmethod
+  def _validate_daemon(daemon):
+    if not isinstance(daemon, str) or not _DAEMON_NAME_RE.fullmatch(daemon):
+      raise ValueError(f'Invalid thread daemon name: {daemon!r}')
 
   def __init__(self, node_id, petition_id, daemons=None, rcp=False):
     if daemons is None:
       daemons = ('wpantund', 'otbr-agent')
-    self.thread_endpoint = ThreadSimPipe(node_id, petition_id, rcp)
-    self.thread_endpoint.open()
+    validated_daemons = []
+    for daemon in daemons:
+      self._validate_daemon(daemon)
+      validated_daemons.append(daemon)
+    self.daemons = validated_daemons
     self.logger = CirqueLog.get_cirque_logger(self.__class__.__name__)
-    self.daemons = list(daemons)
     for daemon in self.daemons:
       if daemon not in {'wpantund', 'otbr-agent'}:
         self.logger.warning(
-            'using unkown thread daemon mode: %s', daemon
+            'using unknown thread daemon mode: %s', daemon
         )
+    self.thread_endpoint = ThreadSimPipe(node_id, petition_id, rcp)
+    self.thread_endpoint.open()
 
   @property
   def name(self):
@@ -101,8 +114,14 @@ class ThreadCapability(BaseCapability):
       self.logger.debug('Failed to export Thread key files: %s', exc)
 
   def disable_capability(self, docker_node):
+    if self.thread_endpoint is None:
+      return
     self._export_thread_keys(docker_node)
-    for daemon in self.daemons:
-      docker_node.container.exec_run('killall {}'.format(daemon))
-    self.thread_endpoint.close()
+    container = getattr(docker_node, 'container', None)
+    if container is not None:
+      for daemon in self.daemons:
+        self._validate_daemon(daemon)
+        container.exec_run(['killall', daemon])
+    endpoint = self.thread_endpoint
     self.thread_endpoint = None
+    endpoint.close()

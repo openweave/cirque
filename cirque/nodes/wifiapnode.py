@@ -321,37 +321,77 @@ class WiFiAPNode(DockerNode):
       if ret.exit_code != 0 and not self.wifi_capability.use_virtual_wifi_tcp:
         raise ContainerExecError("unable to set forward rule: {}".format(rule))
 
-  def _update_hostapd_ssid(self):
-    ret = self.container.exec_run(
-        "sed -i 's/ssid=/ssid={}/' /etc/hostapd/hostapd.conf".format(self.ssid)
-    )
-    if ret.exit_code != 0:
-      raise ContainerExecError(
-          "failed to set wifi ap ssid: {}".format(self.ssid)
+  _HOSTAPD_CONF_PATH = "/etc/hostapd/hostapd.conf"
+
+  @staticmethod
+  def _validate_hostapd_value(value, label):
+    if not isinstance(value, str) or not value:
+      raise ValueError(
+          "Invalid Wi-Fi AP {}: must be a non-empty string".format(label)
+      )
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+      raise ValueError(
+          "Invalid Wi-Fi AP {}: control characters are not allowed".format(
+              label
+          )
       )
 
-  def _update_hostapd_password(self):
+  def _update_hostapd_field(self, key, value, label):
+    self._validate_hostapd_value(value, label)
+    script = (
+        'key="$1"; val="$2"; conf="$3"; tmp="${conf}.tmp.$$"; found=0; '
+        'while IFS= read -r line || [ -n "$line" ]; do '
+        '  case "$line" in '
+        '    "${key}="*) printf "%s=%s\\n" "$key" "$val"; found=1 ;; '
+        '    *) printf "%s\\n" "$line" ;; '
+        '  esac; '
+        'done < "$conf" > "$tmp" && '
+        '{ [ "$found" -eq 1 ] || printf "%s=%s\\n" "$key" "$val" >> "$tmp"; }'
+        ' && mv "$tmp" "$conf" || { rm -f "$tmp"; exit 1; }'
+    )
     ret = self.container.exec_run(
-        "sed -i 's/wpa_passphrase=/wpa_passphrase={}/' "
-        "/etc/hostapd/hostapd.conf".format(self.password)
+        ["sh", "-c", script, "_", key, value, self._HOSTAPD_CONF_PATH]
     )
     if ret.exit_code != 0:
       raise ContainerExecError(
-          "failed to set wifi ap password: {}".format(self.password)
+          "failed to set wifi ap {}: {}".format(label, value)
       )
+
+  def _update_hostapd_ssid(self):
+    self._update_hostapd_field("ssid", self.ssid, "ssid")
+
+  def _update_hostapd_password(self):
+    self._update_hostapd_field("wpa_passphrase", self.password, "password")
 
   def _teardown(self):
     if not self.wifi_capability.use_virtual_wifi_tcp:
-      self.logger.info("stopping hostapd...")
-      self.container.exec_run("killall hostapd")
-      self.logger.info("stopping dnsmasq...")
-      self.container.exec_run("killall dnsmasq")
+      try:
+        self.logger.info("stopping hostapd...")
+        self.container.exec_run(["killall", "hostapd"])
+        self.logger.info("stopping dnsmasq...")
+        self.container.exec_run(["killall", "dnsmasq"])
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning("WiFiAPNode daemon teardown failed: %s", exc)
     elif (
         self.ap_id
         and getattr(WiFiCapability, "_SHARED_VIRTUAL_SERVER", None) is not None
     ):
-      WiFiCapability._SHARED_VIRTUAL_SERVER.unregister_ap(self.ap_id)
-    self.wifi_capability.disable_capability(self)
+      try:
+        WiFiCapability._SHARED_VIRTUAL_SERVER.unregister_ap(self.ap_id)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning("WiFiAPNode unregister_ap failed: %s", exc)
+    caps = list(self.capabilities)
+    if self.wifi_capability is not None and self.wifi_capability not in caps:
+      caps.append(self.wifi_capability)
+    for capability in caps:
+      try:
+        capability.disable_capability(self)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning(
+            "Failed to disable capability %s: %s",
+            getattr(capability, "name", capability.__class__.__name__),
+            exc,
+        )
 
   _WiFiAPNode__run_hostapd = _run_hostapd
   _WiFiAPNode__run_dnsmasq = _run_dnsmasq
