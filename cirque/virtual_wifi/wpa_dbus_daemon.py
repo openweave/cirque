@@ -255,6 +255,11 @@ class WpaSupplicantDbusService:
     with self._lock:
       if self._running:
         return True
+      if GLib is None:
+        logger.info(
+            'PyGObject GLib not installed; skipping wpa_supplicant1 D-Bus loop'
+        )
+        return False
       loop = GLib.MainLoop()
       self._loop = loop
       self._running = True
@@ -457,6 +462,13 @@ class WpaSupplicantDbusService:
       psk_hint: str = '',
   ) -> bool:
     """Attaches fi.w1.wpa_supplicant1 onto a container's D-Bus socket."""
+    if Gio is None or GLib is None:
+      logger.info(
+          'PyGObject Gio/GLib not installed; skipping wpa_supplicant1 D-Bus'
+          ' attach for %s',
+          station_id,
+      )
+      return False
     if not self._running:
       self.start()
     if not wait_for_socket_file(socket_path, timeout_s=timeout_s):
