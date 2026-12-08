@@ -26,6 +26,7 @@ UNIX datagram ctrl_iface protocol consumed by unmodified Matter Linux
 from dataclasses import dataclass, field
 import logging
 import queue
+import re
 import threading
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -210,6 +211,17 @@ def _net_id_from_path(net_path: str) -> str:
   return net_path.rsplit('/', 1)[-1]
 
 
+_BSSID_RE = re.compile(r'^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$')
+
+
+def _parse_bssid_bytes(bssid: str) -> List[int]:
+  """Validates a colon-separated 6-octet BSSID and parses it to byte ints."""
+  cleaned = bssid.strip()
+  if not _BSSID_RE.fullmatch(cleaned):
+    return []
+  return [int(octet, 16) for octet in cleaned.split(':')]
+
+
 class WpaSupplicantDbusService:
   """Exposes fi.w1.wpa_supplicant1 D-Bus and UNIX ctrl_iface endpoints."""
 
@@ -240,19 +252,28 @@ class WpaSupplicantDbusService:
 
   def start(self) -> bool:
     """Starts the background GLib main loop and ctrl_iface threads."""
-    if self._running:
+    with self._lock:
+      if self._running:
+        return True
+      loop = GLib.MainLoop()
+      self._loop = loop
+      self._running = True
+
+      def _run_loop() -> None:
+        if not self._running:
+          return
+        loop.run()
+
+      self._thread = threading.Thread(
+          target=_run_loop, name='virtual-wifi-wpa-dbus', daemon=True
+      )
+      self._thread.start()
       return True
-    self._loop = GLib.MainLoop()
-    self._running = True
-    self._thread = threading.Thread(
-        target=self._loop.run, name='virtual-wifi-wpa-dbus', daemon=True
-    )
-    self._thread.start()
-    return True
 
   def stop(self) -> None:
     """Stops GLib loop, ctrl_iface server, and all station workers cleanly."""
-    self._running = False
+    with self._lock:
+      self._running = False
     if hasattr(self.docker_manager, 'remove_station_state_callback'):
       self.docker_manager.remove_station_state_callback(
           self._on_manager_station_state
@@ -272,6 +293,11 @@ class WpaSupplicantDbusService:
       thread = self._thread
       self._thread = None
     if loop is not None:
+      if GLib is not None:
+        try:
+          GLib.idle_add(loop.quit)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.debug('GLib.idle_add(loop.quit) failed: %s', exc)
       loop.quit()
     if thread is not None and thread is not threading.current_thread():
       thread.join(timeout=2.0)
@@ -355,21 +381,60 @@ class WpaSupplicantDbusService:
     self._get_or_create_station_dict(station_id)
     return self._ctrl_server.attach(station_id, host_wpa_dir, ifname=ifname)
 
+  @staticmethod
+  def _close_dbus_conn(
+      station_id: str,
+      conn: object,
+      reg_ids: List[int],
+      owner_ids: List[int],
+  ) -> None:
+    for rid in reg_ids:
+      try:
+        conn.unregister_object(rid)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.debug('unregister_object(%s) failed: %s', rid, exc)
+    if Gio is not None:
+      for oid in owner_ids:
+        try:
+          Gio.bus_unown_name(oid)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.debug('bus_unown_name(%s) failed: %s', oid, exc)
+    try:
+      if Gio is not None and isinstance(conn, Gio.DBusConnection):
+        if not conn.is_closed():
+          conn.close_sync(None)
+      else:
+        conn.close(None)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.debug('conn.close() failed for %s: %s', station_id, exc)
+
+  def _pop_conn_locked(
+      self, station_id: str
+  ) -> Tuple[Optional[object], List[int], List[int]]:
+    conn = self._conns.pop(station_id, None)
+    reg_ids: List[int] = []
+    owner_ids: List[int] = []
+    if conn is not None:
+      cid = id(conn)
+      self._conn_station.pop(cid, None)
+      self._exported_by_conn.pop(cid, None)
+      reg_ids = self._reg_ids_by_conn.pop(cid, [])
+      owner_ids = self._owner_ids_by_conn.pop(cid, [])
+      if reg_ids:
+        reg_set = set(reg_ids)
+        self._reg_ids = [r for r in self._reg_ids if r not in reg_set]
+      if owner_ids:
+        owner_set = set(owner_ids)
+        self._owner_ids = [o for o in self._owner_ids if o not in owner_set]
+    return conn, reg_ids, owner_ids
+
   def detach_station(self, station_id: str) -> None:
     """Detaches D-Bus, ctrl_iface, GLib timers, and worker for station_id."""
     self._ctrl_server.detach(station_id)
     with self._lock:
       timers = self._scan_timers.pop(station_id, [])
-      conn = self._conns.pop(station_id, None)
+      conn, reg_ids, owner_ids = self._pop_conn_locked(station_id)
       worker_entry = self._station_workers.pop(station_id, None)
-      reg_ids: List[int] = []
-      owner_ids: List[int] = []
-      if conn is not None:
-        cid = id(conn)
-        self._conn_station.pop(cid, None)
-        self._exported_by_conn.pop(cid, None)
-        reg_ids = self._reg_ids_by_conn.pop(cid, [])
-        owner_ids = self._owner_ids_by_conn.pop(cid, [])
     if GLib is not None:
       for tid in timers:
         try:
@@ -377,21 +442,7 @@ class WpaSupplicantDbusService:
         except Exception as exc:  # pylint: disable=broad-exception-caught
           logger.debug('GLib.source_remove(%s) failed: %s', tid, exc)
     if conn is not None:
-      for rid in reg_ids:
-        try:
-          conn.unregister_object(rid)
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-          logger.debug('unregister_object(%s) failed: %s', rid, exc)
-      if Gio is not None:
-        for oid in owner_ids:
-          try:
-            Gio.bus_unown_name(oid)
-          except Exception as exc:  # pylint: disable=broad-exception-caught
-            logger.debug('bus_unown_name(%s) failed: %s', oid, exc)
-      try:
-        conn.close(None)
-      except Exception as exc:  # pylint: disable=broad-exception-caught
-        logger.debug('conn.close() failed for %s: %s', station_id, exc)
+      self._close_dbus_conn(station_id, conn, reg_ids, owner_ids)
     if worker_entry is not None:
       op_q, worker = worker_entry
       op_q.put(None)
@@ -419,16 +470,30 @@ class WpaSupplicantDbusService:
       conn = Gio.DBusConnection.new_for_address_sync(
           f'unix:path={socket_path}', flags, None, None
       )
+      old_conn: Optional[object] = None
+      old_regs: List[int] = []
+      old_owners: List[int] = []
       pending_signals: List[Tuple[str, Dict[str, object]]] = []
       with self._lock:
-        self._conns[station_id] = conn
-        self._conn_station[id(conn)] = station_id
-        self._get_or_create_station_dict(station_id)
-        self._register_wpa_objects_on_conn(conn)
-        self._refresh_bsss_for_station(conn, station_id)
-        pending_signals = self._sync_station_from_server_locked(
-            conn, station_id, psk_hint=psk_hint
-        )
+        if not self._running:
+          stale_conn = conn
+          conn = None
+        else:
+          stale_conn = None
+          old_conn, old_regs, old_owners = self._pop_conn_locked(station_id)
+          self._conns[station_id] = conn
+          self._conn_station[id(conn)] = station_id
+          self._get_or_create_station_dict(station_id)
+          self._register_wpa_objects_on_conn(conn)
+          self._refresh_bsss_for_station(conn, station_id)
+          pending_signals = self._sync_station_from_server_locked(
+              conn, station_id, psk_hint=psk_hint
+          )
+      if stale_conn is not None:
+        self._close_dbus_conn(station_id, stale_conn, [], [])
+        return False
+      if old_conn is not None:
+        self._close_dbus_conn(station_id, old_conn, old_regs, old_owners)
       self._emit_pending_signals(conn, pending_signals)
       return True
     except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -1633,11 +1698,7 @@ class WpaSupplicantDbusService:
     bss_info = st['bsss'][obj_path]
     ssid = str(bss_info.get('ssid', ''))
     bssid = str(bss_info.get('bssid', ''))
-    bssid_bytes = (
-        [int(x, 16) for x in bssid.split(':')]
-        if bssid and ':' in bssid
-        else []
-    )
+    bssid_bytes = _parse_bssid_bytes(bssid)
     bss_map = {
         'SSID': ('ay', list(ssid.encode('utf-8'))),
         'BSSID': ('ay', bssid_bytes),

@@ -851,6 +851,19 @@ class TestEapolCodecEdgeCases(unittest.TestCase):
       decode_eapol_key_frame(data)
     self.assertIn('EAPOL-Key body too short', str(ctx.exception))
 
+  def test_decode_eapol_frame_truncated_key_data(self):
+    """Verifies ValueError when declared key_data_len exceeds body length."""
+    # body_len is 95 (no key_data bytes), but key_data_len field declares 24.
+    body = bytearray(95)
+    body[0] = DESC_TYPE_RSN_WPA2
+    struct.pack_into('!H', body, 93, 24)
+    data = struct.pack('!BBH', EAPOL_VERSION_1, EAPOL_TYPE_KEY, 95) + bytes(
+        body
+    )
+    with self.assertRaises(ValueError) as ctx:
+      decode_eapol_key_frame(data)
+    self.assertIn('Truncated EAPOL key_data', str(ctx.exception))
+
   def test_parse_gtk_from_kde_padding_and_elements(self):
     """Verifies KDE parser handles 0x00 padding and non-vendor elements."""
     gtk = b'\x55' * 16
@@ -1043,6 +1056,97 @@ class TestWpa2SupplicantSmEdgeCases(unittest.TestCase):
     # Should fail inside aes_key_unwrap or parse_gtk_from_kde
     self.assertFalse(supp.handle_eapol_frame(msg3.encode()))
     self.assertNotEqual(supp.state, 'completed')
+    self.assertEqual(supp.last_replay_counter, 1)
+
+  def test_handle_msg3_anonce_mismatch_and_missing_gtk_rejected(self):
+    """Verifies Msg3 rejects mismatched ANonce and missing/unencrypted GTK."""
+    from cirque.virtual_wifi.wpa2_crypto import aes_key_wrap
+
+    ssid = 'StrictMsg3Net'
+    psk = 'ValidSecret123'
+    bssid = '02:00:00:00:01:09'
+    sta_mac = '02:00:00:00:02:09'
+
+    sent_frames = []
+    supp = Wpa2SupplicantStateMachine(
+        station_mac=sta_mac, on_send_frame=sent_frames.append
+    )
+    supp.start_association(ssid=ssid, passphrase=psk, ap_bssid=bssid)
+
+    anonce = b'\x12' * 32
+    msg1 = EapolKeyFrame(
+        version=EAPOL_VERSION_1,
+        descriptor_type=DESC_TYPE_RSN_WPA2,
+        key_info=KEY_INFO_KEY_TYPE_PAIRWISE | KEY_INFO_KEY_ACK,
+        key_length=16,
+        replay_counter=1,
+        nonce=anonce,
+    )
+    self.assertTrue(supp.handle_eapol_frame(msg1.encode()))
+    sent_frames.clear()
+
+    valid_wrapped_gtk = aes_key_wrap(supp.ptk.kek, build_gtk_kde(b'\x77' * 16))
+    base_flags = (
+        KEY_INFO_KEY_TYPE_PAIRWISE
+        | KEY_INFO_KEY_ACK
+        | KEY_INFO_KEY_MIC
+        | KEY_INFO_INSTALL
+        | KEY_INFO_SECURE
+    )
+
+    # 1. Wrong ANonce with valid MIC and valid GTK must be rejected.
+    wrong_anonce_msg3 = EapolKeyFrame(
+        version=EAPOL_VERSION_1,
+        descriptor_type=DESC_TYPE_RSN_WPA2,
+        key_info=base_flags | KEY_INFO_ENCRYPTED_KEY_DATA,
+        key_length=16,
+        replay_counter=2,
+        nonce=b'\x99' * 32,
+        key_data=valid_wrapped_gtk,
+    )
+    wrong_anonce_msg3.mic = compute_mic(
+        supp.ptk.kck, wrong_anonce_msg3.encode_with_zeroed_mic()
+    )
+    self.assertFalse(supp.handle_eapol_frame(wrong_anonce_msg3.encode()))
+    self.assertNotEqual(supp.state, 'completed')
+    self.assertEqual(sent_frames, [])
+    self.assertEqual(supp.last_replay_counter, 1)
+
+    # 2. Missing KEY_INFO_ENCRYPTED_KEY_DATA flag with valid MIC must fail.
+    no_enc_flag_msg3 = EapolKeyFrame(
+        version=EAPOL_VERSION_1,
+        descriptor_type=DESC_TYPE_RSN_WPA2,
+        key_info=base_flags,
+        key_length=16,
+        replay_counter=2,
+        nonce=anonce,
+        key_data=valid_wrapped_gtk,
+    )
+    no_enc_flag_msg3.mic = compute_mic(
+        supp.ptk.kck, no_enc_flag_msg3.encode_with_zeroed_mic()
+    )
+    self.assertFalse(supp.handle_eapol_frame(no_enc_flag_msg3.encode()))
+    self.assertNotEqual(supp.state, 'completed')
+    self.assertIsNone(supp.gtk)
+    self.assertEqual(supp.last_replay_counter, 1)
+
+    # 3. Empty key_data with KEY_INFO_ENCRYPTED_KEY_DATA set must fail.
+    empty_kde_msg3 = EapolKeyFrame(
+        version=EAPOL_VERSION_1,
+        descriptor_type=DESC_TYPE_RSN_WPA2,
+        key_info=base_flags | KEY_INFO_ENCRYPTED_KEY_DATA,
+        key_length=16,
+        replay_counter=2,
+        nonce=anonce,
+        key_data=b'',
+    )
+    empty_kde_msg3.mic = compute_mic(
+        supp.ptk.kck, empty_kde_msg3.encode_with_zeroed_mic()
+    )
+    self.assertFalse(supp.handle_eapol_frame(empty_kde_msg3.encode()))
+    self.assertNotEqual(supp.state, 'completed')
+    self.assertIsNone(supp.gtk)
+    self.assertEqual(supp.last_replay_counter, 1)
 
 
 if __name__ == '__main__':

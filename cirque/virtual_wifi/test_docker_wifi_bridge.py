@@ -847,7 +847,9 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
     ula_idx = next(
         i
         for i, (kind, val) in enumerate(events)
-        if kind == 'exec' and 'fd11:22::ff:fe00:20b/64 dev wlan0' in val
+        if kind == 'exec'
+        and 'ip -6 addr replace "$1" dev wlan0 nodad' in val
+        and 'fd11:22::ff:fe00:20b/64' in val
     )
     completed_idx = next(
         i
@@ -915,6 +917,340 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
       self.assertEqual(mock_reply.call_args[1].get('msg_type'), 5)  # ACK
     self.assertEqual(dhcp.leases.get(mac), ipv4)
     self.assertEqual(len(dhcp.leases), 1)
+
+  def test_shell_validation_and_positional_args_and_iwlist_shim_quoting(self):
+    """Verifies input validation, sh -c positional args, and safe shim config."""
+    import ast
+    from cirque.virtual_wifi.docker_wifi_bridge import (
+        _validate_interface_name,
+        _validate_ipv4_addr,
+        _validate_ipv6_addr,
+        _validate_ipv6_network,
+        _validate_mac_addr,
+    )
+
+    for bad_if in ('', '.', '..', 'a' * 16, 'tap0;id', 'tap0$(id)', '../x', 123):
+      with self.assertRaises(ValueError):
+        _validate_interface_name(bad_if)
+    self.assertEqual(_validate_interface_name('cirque_tap0'), 'cirque_tap0')
+
+    for bad_mac in ('', 'not-a-mac', '02:00:00:00:01:zz', '02:00:00:00:01:01;id', 1):
+      with self.assertRaises(ValueError):
+        _validate_mac_addr(bad_mac)
+    self.assertEqual(
+        _validate_mac_addr('02:00:00:00:01:01'), '02:00:00:00:01:01'
+    )
+
+    for bad_v4 in ('10.0.1.1;id', '999.0.0.1', 123):
+      with self.assertRaises(ValueError):
+        _validate_ipv4_addr(bad_v4)
+    for bad_v6 in ('fd11:22::1;id', 'not_ipv6', 123):
+      with self.assertRaises(ValueError):
+        _validate_ipv6_addr(bad_v6)
+    for bad_net in ('fd11:22::/64;id', 'bad_prefix', 123):
+      with self.assertRaises(ValueError):
+        _validate_ipv6_network(bad_net)
+
+    vwifi_server = VirtualWiFiServer(pcap_dir=None)
+    vwifi_server.start()
+    self.addCleanup(vwifi_server.stop)
+    quoted_rt = os.path.join(self.tmp_dir, "rt_'quoted'")
+    manager = DockerVirtualWiFiManager(
+        server=vwifi_server, runtime_dir=quoted_rt
+    )
+    self.addCleanup(manager.stop_all)
+
+    # Generated iwlist shim must be syntactically valid Python even with quotes
+    # in runtime_dir / host.
+    with open(manager.iwlist_path, 'r', encoding='utf-8') as f:
+      shim_src = f.read()
+    ast.parse(shim_src)
+    self.assertIn(quoted_rt, shim_src)
+
+    # Injecting shell metacharacters into tap_interface must raise ValueError
+    # before invoking container.exec_run.
+    bad_container = MagicMock()
+    bad_node = MagicMock()
+    bad_node.container = bad_container
+    bad_node.tap_interface = 'tap0;id'
+    bad_node.is_tap_station = True
+    with self.assertRaises(ValueError):
+      manager.setup_container_interface(
+          'sta_inj', bad_node, '02:00:00:00:02:55', auto_connect=False
+      )
+    bad_container.exec_run.assert_not_called()
+
+  def test_auto_connect_and_on_ap_registered_toctou_race_closed(self):
+    """Verifies atomic deferral vs AP registration eliminates lost auto-connect."""
+    import threading
+    from types import SimpleNamespace
+
+    vwifi_server = VirtualWiFiServer(pcap_dir=None)
+    vwifi_server.start()
+    self.addCleanup(vwifi_server.stop)
+    manager = DockerVirtualWiFiManager(
+        server=vwifi_server, runtime_dir=self.tmp_dir
+    )
+    self.addCleanup(manager.stop_all)
+    manager.register_station('sta_race', idx=1, is_ap=False)
+
+    # Hold manager._lock inside list_aps() in _handle_auto_connect while a
+    # concurrent thread invokes _on_ap_registered(); _on_ap_registered must
+    # block until deferral is stored, then fire connect_station_to_ap once.
+    entered_list = threading.Event()
+    proceed_list = threading.Event()
+    orig_list_aps = vwifi_server.list_aps
+
+    def _gated_list_aps():
+      entered_list.set()
+      proceed_list.wait(timeout=2.0)
+      return []
+
+    connect_calls = []
+    node = SimpleNamespace(wifi_ssid='RaceAP', wifi_psk='RacePass123')
+    ap_obj = SimpleNamespace(
+        ap_id='ap_race',
+        ssid='RaceAP',
+        psk='RacePass123',
+        bssid='02:00:00:00:01:09',
+        ipv4_subnet='10.0.9.0/24',
+        ipv4_gateway='10.0.9.1',
+        ipv4_addr='10.0.9.1',
+        ipv6_prefix='fd11:22:0:9::/64',
+    )
+
+    with (
+        patch.object(vwifi_server, 'list_aps', side_effect=_gated_list_aps),
+        patch.object(
+            manager,
+            'connect_station_to_ap',
+            side_effect=lambda sid, ssid, psk: (
+                connect_calls.append((sid, ssid, psk)) or {'ok': True}
+            ),
+        ),
+    ):
+      t_auto = threading.Thread(
+          target=manager._handle_auto_connect, args=('sta_race', node, None)
+      )
+      t_auto.start()
+      self.assertTrue(entered_list.wait(timeout=2.0))
+
+      t_reg = threading.Thread(target=manager._on_ap_registered, args=(ap_obj,))
+      t_reg.start()
+      time.sleep(0.05)
+      # _on_ap_registered must still be blocked on manager._lock before popping.
+      self.assertEqual(connect_calls, [])
+      proceed_list.set()
+      t_auto.join(timeout=3.0)
+      t_reg.join(timeout=3.0)
+
+    self.assertEqual(connect_calls, [('sta_race', 'RaceAP', 'RacePass123')])
+    self.assertNotIn('sta_race', manager._deferred_auto_connect)
+
+    # unregister_station clears any lingering deferred entry.
+    manager._deferred_auto_connect['sta_race'] = {'ssid': 'X', 'psk': 'Y'}
+    manager.unregister_station('sta_race')
+    self.assertNotIn('sta_race', manager._deferred_auto_connect)
+
+  def test_dhcp_allocation_skips_reserved_ap_leases_and_validates_frames(self):
+    """Verifies DHCP skips ap_leases, handles exhaustion, hlen!=6, and truncated opts."""
+    dhcp = VirtualDhcpServer(
+        '127.0.0.1',
+        9999,
+        start_ip=10,
+        end_ip=11,
+        ap_id='ap_pool',
+    )
+    # Reserve 10.0.1.10 in ap_leases only (not in self.leases) and 10.0.1.11 in leases.
+    dhcp.ap_leases[('ap_pool', '02:00:00:00:00:01')] = '10.0.1.10'
+    ip_b = dhcp._allocate_ip('02:00:00:00:00:02')
+    self.assertEqual(ip_b, '10.0.1.11')
+    # Pool is now exhausted: must return None rather than colliding with an active lease.
+    self.assertIsNone(dhcp._allocate_ip('02:00:00:00:00:03'))
+
+    def _make_dhcp_frame(hlen=6, ihl_byte=0x45, opts=b'\x35\x01\x01\xff', mac=b'\x02\x00\x00\x00\x00\x09'):
+      ip_udp = bytearray(28 + 240)
+      ip_udp[0] = ihl_byte
+      ip_udp[9] = 17
+      struct.pack_into('!HH', ip_udp, 20, 68, 67)
+      ip_udp[28] = 1  # BOOTREQUEST
+      ip_udp[28 + 2] = hlen
+      ip_udp[28 + 28 : 28 + 28 + len(mac)] = mac
+      ip_udp[28 + 236 : 28 + 240] = b'\x63\x82\x53\x63'
+      return b'\x00' * 12 + struct.pack('!H', 0x0800) + bytes(ip_udp) + opts
+
+    with patch.object(dhcp, '_send_reply') as mock_reply:
+      # 1. Exhausted pool on DISCOVER sends no reply (no crash).
+      dhcp._handle_frame(_make_dhcp_frame())
+      mock_reply.assert_not_called()
+
+      # 2. Invalid hlen != 6 (hlen=0 and hlen=16) silently ignored.
+      dhcp._handle_frame(_make_dhcp_frame(hlen=0))
+      dhcp._handle_frame(_make_dhcp_frame(hlen=16))
+      mock_reply.assert_not_called()
+
+      # 3. Malformed IPv4 IHL < 20 silently ignored.
+      dhcp._handle_frame(_make_dhcp_frame(ihl_byte=0x40))
+      mock_reply.assert_not_called()
+
+      # 4. Truncated option payload (opt 53 claims len=1 but 0 bytes follow;
+      #    opt 50 claims len=4 but only 2 bytes follow) must be rejected safely.
+      dhcp._handle_frame(_make_dhcp_frame(opts=b'\x35\x01'))
+      dhcp._handle_frame(_make_dhcp_frame(opts=b'\x35\x01\x03\x32\x04\x0a\x00'))
+      mock_reply.assert_not_called()
+
+      # 5. DHCPREQUEST with no requested_ip, no ciaddr, and no prior offer must
+      #    send DHCPNAK (never DHCPACK with None).
+      dhcp._handle_frame(_make_dhcp_frame(opts=b'\x35\x01\x03\xff'))
+      mock_reply.assert_called_once()
+      self.assertEqual(mock_reply.call_args[1]['msg_type'], 6)
+      mock_reply.reset_mock()
+
+      # 6. Requesting an IP held in ap_leases by another MAC produces DHCPNAK.
+      req_conflict = _make_dhcp_frame(
+          opts=b'\x35\x01\x03\x32\x04' + socket.inet_aton('10.0.1.10') + b'\xff',
+          mac=b'\x02\x00\x00\x00\x00\x09',
+      )
+      dhcp._handle_frame(req_conflict)
+      mock_reply.assert_called_once()
+      self.assertEqual(mock_reply.call_args[1]['msg_type'], 6)
+
+  def test_dhcp_and_ra_run_loops_close_old_sockets_on_reconnect(self):
+    """Verifies VirtualDhcpServer and VirtualRaServer close sockets in finally."""
+    # 1. VirtualDhcpServer reconnect loop closes each socket on EOF.
+    dhcp = VirtualDhcpServer('127.0.0.1', 9999)
+    s1, s2 = MagicMock(), MagicMock()
+    created = [s1, s2]
+
+    def _fake_connect():
+      if not created:
+        dhcp._running = False
+        dhcp._stop_event.set()
+        return None
+      sock = created.pop(0)
+      dhcp._sock = sock
+      return sock
+
+    dhcp._running = True
+    with (
+        patch.object(dhcp, '_connect_and_handshake', side_effect=_fake_connect),
+        patch.object(dhcp, '_recv_exact', return_value=None),
+    ):
+      dhcp._run_loop()
+    s1.close.assert_called_once()
+    s2.close.assert_called_once()
+    self.assertIsNone(dhcp._sock)
+
+    # 2. VirtualRaServer rx loop closes each socket on EOF.
+    ra = VirtualRaServer('127.0.0.1', 9999)
+    r1, r2 = MagicMock(), MagicMock()
+    ra_socks = [r1, r2]
+
+    def _fake_socket(*args, **kwargs):
+      del args, kwargs
+      if len(ra_socks) == 1:
+        ra._running = False
+        ra._stop_event.set()
+      return ra_socks.pop(0)
+
+    ra._running = True
+    with (
+        patch('cirque.virtual_wifi.docker_wifi_bridge.socket.socket', side_effect=_fake_socket),
+        patch('cirque.virtual_wifi.docker_wifi_bridge._recv_exact', return_value=None),
+    ):
+      ra._run_rx_loop()
+    r1.close.assert_called_once()
+    r2.close.assert_called_once()
+    self.assertIsNone(ra._sock)
+
+  def test_wificapability_phy_restore_ro_bin_mount_private_rt_and_teardown(self):
+    """Verifies WiFiCapability phy restore attr, bin:ro mount, private mkdtemp, and teardown."""
+    from types import SimpleNamespace
+    from cirque.capabilities.wificapability import WiFiCapability
+
+    # 1. Private runtime_dir allocated via mkdtemp when env var is unset, and
+    #    cleaned up on stop_all().
+    vwifi_server = VirtualWiFiServer(pcap_dir=None)
+    vwifi_server.start()
+    self.addCleanup(vwifi_server.stop)
+    saved_env = os.environ.pop('CIRQUE_VIRTUAL_WIFI_RUNTIME_DIR', None)
+    try:
+      mgr = DockerVirtualWiFiManager(server=vwifi_server)
+      priv_dir = mgr.runtime_dir
+      self.assertTrue(os.path.isdir(priv_dir))
+      self.assertTrue(
+          os.path.basename(priv_dir).startswith('cirque_virtual_wifi_')
+      )
+      self.assertNotEqual(priv_dir, '/tmp/cirque_virtual_wifi')
+
+      # 2. WiFiCapability.get_docker_run_args mounts bin/ read-only at
+      #    /dev/virtual_wifi/bin:ro while preserving /dev/virtual_wifi.
+      with (
+          patch.object(WiFiCapability, '_SHARED_VIRTUAL_SERVER', vwifi_server),
+          patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', mgr),
+          patch.object(WiFiCapability, '_SHARED_WPA_DBUS', None),
+      ):
+        cap = WiFiCapability(use_virtual_wifi_tcp=True)
+        run_args = cap.get_docker_run_args(
+            SimpleNamespace(type='CHIPEndDevice', capabilities=[])
+        )
+        vols = run_args['volumes']
+        self.assertIn(f'{mgr.runtime_dir}:/dev/virtual_wifi', vols)
+        self.assertIn(f'{mgr.bin_dir}:/dev/virtual_wifi/bin:ro', vols)
+
+        # 3. disable_capability cleans up D-Bus attachment & station registration.
+        mock_dbus = MagicMock()
+        mock_mgr = MagicMock()
+        with (
+            patch.object(WiFiCapability, '_SHARED_WPA_DBUS', mock_dbus),
+            patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', mock_mgr),
+            patch.object(WiFiCapability, 'stop_virtual_server') as mock_stop,
+        ):
+          cap.disable_capability(SimpleNamespace(name='n0'))
+          mock_dbus.detach_station.assert_called_once_with(cap.station_id)
+          mock_mgr.unregister_station.assert_called_once_with(cap.station_id)
+          mock_stop.assert_called_once()
+
+      mgr.stop_all()
+      self.assertFalse(os.path.exists(priv_dir))
+    finally:
+      if saved_env is not None:
+        os.environ['CIRQUE_VIRTUAL_WIFI_RUNTIME_DIR'] = saved_env
+      WiFiCapability.WIFI_STATIONS_LIST.clear()
+
+    # 4. _phy_namespace_restore uses docker_node.wlan_phy_device (not phy_device).
+    cap_hwsim = WiFiCapability.__new__(WiFiCapability)
+    cap_hwsim.logger = MagicMock()
+    node = SimpleNamespace(
+        name='node_phy',
+        wlan_phy_device='phy7',
+        wlan_interface='wlan7',
+        logger=MagicMock(),
+    )
+    netns_cmds = []
+    host_cmds = []
+    fake_netns = MagicMock()
+    fake_netns.return_value.link_lookup.return_value = [1]
+    with (
+        patch('os.path.isfile', return_value=True),
+        patch('cirque.capabilities.wificapability.NetNS', fake_netns),
+        patch(
+            'cirque.capabilities.wificapability.utils.netns_run',
+            side_effect=lambda log, cmd, name: (
+                netns_cmds.append(cmd) or SimpleNamespace(returncode=0, stderr=b'')
+            ),
+        ),
+        patch(
+            'cirque.capabilities.wificapability.utils.host_run',
+            side_effect=lambda log, cmd: (
+                host_cmds.append(cmd) or SimpleNamespace(returncode=0, stderr=b'')
+            ),
+        ),
+    ):
+      cap_hwsim._phy_namespace_restore(node)
+    self.assertIn('iw phy phy7 set netns 1', netns_cmds)
+    self.assertIn('ip link set wlan0 name wlan7', netns_cmds)
+    self.assertIn('ip netns del node_phy', host_cmds)
 
 
 if __name__ == '__main__':

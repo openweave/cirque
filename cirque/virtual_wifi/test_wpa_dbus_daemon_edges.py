@@ -370,6 +370,63 @@ class TestWpaDbusDaemonSaveConfigAndErrorGuard(unittest.TestCase):
     self.assertFalse(ok)
     self.assertTrue(st.networks[net_path]['enabled'])
 
+  def test_bssid_validation_and_utf8_ssid_property_encoding(self):
+    """Verifies malformed BSSIDs return [] safely and UTF-8 SSIDs encode properly."""
+    st = self.service._get_or_create_station_dict('wifi0')
+    for idx, bad_bssid in enumerate(
+        ('', 'zz:zz:zz:zz:zz:zz', '02:00:00', '100:00:00:00:00:00', '02::00:00:01:01')
+    ):
+      bpath = f'{WPA_IFACE_PATH}/BSSs/{100 + idx}'
+      st.bsss[bpath] = {'ssid': 'Café-日本語', 'bssid': bad_bssid}
+      bssid_var = self.service._handle_get_property(
+          None, ':1.1', bpath, 'fi.w1.wpa_supplicant1.BSS', 'BSSID'
+      )
+      self.assertIsNotNone(bssid_var)
+      self.assertEqual(list(bssid_var.unpack()), [])
+      ssid_var = self.service._handle_get_property(
+          None, ':1.1', bpath, 'fi.w1.wpa_supplicant1.BSS', 'SSID'
+      )
+      self.assertEqual(
+          list(ssid_var.unpack()), list('Café-日本語'.encode('utf-8'))
+      )
+
+  def test_stop_closes_all_gio_connections_and_joins_thread_cleanly(self):
+    """Verifies real Gio.DBusConnection closure on re-attach and stop() + thread join."""
+    bus_sock, proc = self._start_real_dbus()
+    try:
+      self.assertTrue(
+          self.service.attach_container_bus('wifi0', bus_sock, timeout_s=3.0)
+      )
+      conn1 = self.service._conns['wifi0']
+      self.assertIsInstance(conn1, Gio.DBusConnection)
+      self.assertFalse(conn1.is_closed())
+
+      # Re-attaching the same station closes conn1 instead of leaking it.
+      self.assertTrue(
+          self.service.attach_container_bus('wifi0', bus_sock, timeout_s=3.0)
+      )
+      conn2 = self.service._conns['wifi0']
+      self.assertIsNot(conn1, conn2)
+      self.assertTrue(conn1.is_closed())
+      self.assertFalse(conn2.is_closed())
+
+      loop_thread = self.service._thread
+      self.assertIsNotNone(loop_thread)
+      self.service.stop()
+      self.assertTrue(conn2.is_closed())
+      self.assertEqual(self.service._conns, {})
+      self.assertFalse(loop_thread.is_alive())
+
+      # Rapid start() followed immediately by stop() joins thread cleanly.
+      self.assertTrue(self.service.start())
+      rapid_thread = self.service._thread
+      self.service.stop()
+      self.assertFalse(rapid_thread.is_alive())
+    finally:
+      self.service.stop()
+      proc.terminate()
+      proc.wait(timeout=3)
+
 
 if __name__ == '__main__':
   unittest.main()
