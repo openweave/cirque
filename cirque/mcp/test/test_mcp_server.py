@@ -1131,10 +1131,12 @@ class TestCirqueMcpServer(unittest.TestCase):
       trace = json.load(f)
     self.assertEqual(trace[0]['details']['dissected_by'], 'test_dissector')
 
-    # Verify HTML contains Tailwind, semantic variables and the plugin layer
+    # Verify HTML is self-contained, uses semantic variables and the plugin
+    # layer
     with open(out_html, 'r', encoding='utf-8') as f:
       html_content = f.read()
-    self.assertIn('cdn.tailwindcss.com', html_content)
+    self.assertNotIn('cdn.tailwindcss.com', html_content)
+    self.assertNotIn('<script src=', html_content)
     self.assertIn('var(--card)', html_content)
     self.assertIn('var(--background)', html_content)
     self.assertNotIn('fill="var(--card)"', html_content)

@@ -30,15 +30,19 @@ Targets uncovered branches in cirque/virtual_wifi/server.py:
   - Server start/stop with PCAP writers cleanup
 """
 
+import hashlib
 import json
 import os
 import shutil
 import socket
+import stat
 import struct
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
+
+from cirque.virtual_wifi.docker_wifi_bridge import DockerVirtualWiFiManager
 
 from cirque.virtual_wifi.eapol import (
     EAPOL_VERSION_1,
@@ -59,6 +63,11 @@ from cirque.virtual_wifi.wpa2_crypto import (
     compute_mic,
     derive_ptk,
     pbkdf2_sha1_pmk,
+)
+from cirque.virtual_wifi.wpa_ctrl_socket import (
+    WpaCtrlIfaceServer,
+    _CtrlEndpoint,
+    resolve_ctrl_reply_path,
 )
 
 
@@ -869,6 +878,191 @@ class TestVirtualWiFiServerEdges(unittest.TestCase):
       self.assertTrue(resp['ok'])
     finally:
       self.server.MAX_RPC_LINE_BYTES = orig_cap
+
+
+class _SpoofedPeerSocket:
+  """Ctrl socket stand-in whose datagrams claim an arbitrary sender path.
+
+  A container picks its own `sun_path`, so `recvfrom()` on the host can report
+  any string. Replies still go out through a real AF_UNIX datagram socket.
+  """
+
+  def __init__(self, claimed_peer: str, sender: socket.socket):
+    self._claimed_peer = claimed_peer
+    self._sender = sender
+
+  def recvfrom(self, bufsize: int):
+    del bufsize
+    return b'PING', self._claimed_peer
+
+  def sendto(self, data: bytes, addr: str) -> int:
+    return self._sender.sendto(data, addr)
+
+
+class TestCtrlIfaceReplyPathContainment(unittest.TestCase):
+  """ctrl_iface replies must only reach sockets inside host_wpa_dir."""
+
+  def setUp(self):
+    super().setUp()
+    self.root = os.path.realpath(tempfile.mkdtemp(prefix='vwifi_ctrl_'))
+    self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+    self.host_wpa_dir = os.path.join(self.root, 'wpa')
+    os.mkdir(self.host_wpa_dir)
+    outside_dir = os.path.join(self.root, 'outside')
+    os.mkdir(outside_dir)
+    # A host datagram socket that is not part of the container's ctrl dir,
+    # standing in for something like /dev/log.
+    self.victim_path = os.path.join(outside_dir, 'victim.sock')
+    self.victim = self._bound_dgram(self.victim_path)
+
+  def _bound_dgram(self, path: str) -> socket.socket:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    self.addCleanup(sock.close)
+    sock.bind(path)
+    sock.settimeout(0.3)
+    return sock
+
+  def _serve_one_spoofed_request(self, claimed_peer: str) -> None:
+    server = WpaCtrlIfaceServer(lambda station_id, cmd: 'PONG\n')
+    sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    self.addCleanup(sender.close)
+    endpoint = _CtrlEndpoint(
+        station_id='sta_spoof',
+        host_wpa_dir=self.host_wpa_dir,
+        ifname='wlan0',
+        sock_path=os.path.join(self.host_wpa_dir, 'wlan0'),
+        sock=_SpoofedPeerSocket(claimed_peer, sender),
+    )
+    server._handle_readable_endpoint(endpoint)
+
+  def test_outside_host_socket_is_not_a_reply_target(self):
+    self.assertIsNone(
+        resolve_ctrl_reply_path(self.victim_path, self.host_wpa_dir, 'wlan0')
+    )
+
+  def test_server_does_not_send_reply_to_outside_host_socket(self):
+    self._serve_one_spoofed_request(self.victim_path)
+    try:
+      leaked = self.victim.recv(64)
+    except socket.timeout:
+      leaked = None
+    self.assertIsNone(leaked, 'ctrl_iface reply reached a host socket')
+
+  def test_dotdot_traversal_out_of_host_dir_is_rejected(self):
+    peer = os.path.join(self.host_wpa_dir, '..', 'outside', 'victim.sock')
+    self.assertIsNone(
+        resolve_ctrl_reply_path(peer, self.host_wpa_dir, 'wlan0')
+    )
+
+  def test_symlink_in_host_dir_to_outside_socket_is_rejected(self):
+    # The ctrl dir is bind-mounted read-write into the container, so the
+    # container can plant symlinks there.
+    link = os.path.join(self.host_wpa_dir, 'wpa_ctrl_1-1')
+    os.symlink(self.victim_path, link)
+    self.assertIsNone(
+        resolve_ctrl_reply_path(link, self.host_wpa_dir, 'wlan0')
+    )
+    self.assertIsNone(
+        resolve_ctrl_reply_path(
+            '/var/run/wpa_supplicant/wpa_ctrl_1-1', self.host_wpa_dir, 'wlan0'
+        )
+    )
+    self._serve_one_spoofed_request(link)
+    with self.assertRaises(socket.timeout):
+      self.victim.recv(64)
+
+  def test_symlink_to_own_ctrl_socket_is_rejected(self):
+    self._bound_dgram(os.path.join(self.host_wpa_dir, 'wlan0'))
+    link = os.path.join(self.host_wpa_dir, 'wpa_ctrl_3-1')
+    os.symlink(os.path.join(self.host_wpa_dir, 'wlan0'), link)
+    self.assertIsNone(
+        resolve_ctrl_reply_path(link, self.host_wpa_dir, 'wlan0')
+    )
+
+  def test_non_socket_in_host_dir_is_rejected(self):
+    regular = os.path.join(self.host_wpa_dir, 'wpa_ctrl_2-1')
+    with open(regular, 'w', encoding='utf-8') as f:
+      f.write('')
+    self.assertIsNone(
+        resolve_ctrl_reply_path(regular, self.host_wpa_dir, 'wlan0')
+    )
+
+  def test_sockets_inside_host_dir_still_receive_replies(self):
+    client_path = os.path.join(self.host_wpa_dir, 'wpa_ctrl_7-1')
+    client = self._bound_dgram(client_path)
+    self.assertTrue(stat.S_ISSOCK(os.stat(client_path).st_mode))
+    self.assertEqual(
+        resolve_ctrl_reply_path(client_path, self.host_wpa_dir, 'wlan0'),
+        client_path,
+    )
+    self.assertEqual(
+        resolve_ctrl_reply_path(
+            '/var/run/wpa_supplicant/wpa_ctrl_7-1', self.host_wpa_dir, 'wlan0'
+        ),
+        client_path,
+    )
+    self._serve_one_spoofed_request('/var/run/wpa_supplicant/wpa_ctrl_7-1')
+    self.assertEqual(client.recv(64), b'PONG\n')
+
+
+class TestContainerWpaCtrlDirTmpFallback(unittest.TestCase):
+  """The /tmp fallback for long runtime paths must not be predictable."""
+
+  def setUp(self):
+    super().setUp()
+    # Long enough that both in-runtime candidates exceed the AF_UNIX limit
+    # and get_container_wpa_ctrl_dir() falls back to /tmp.
+    self.runtime_dir = tempfile.mkdtemp(prefix='drt_' + 'd' * 72, dir='/tmp')
+    self.addCleanup(shutil.rmtree, self.runtime_dir, ignore_errors=True)
+    self.server = VirtualWiFiServer(host='127.0.0.1')
+    self.server.start()
+    self.addCleanup(self.server.stop)
+    self.mgr = DockerVirtualWiFiManager(
+        server=self.server, runtime_dir=self.runtime_dir
+    )
+    self.addCleanup(self.mgr.stop_all)
+
+  def test_precreated_tmp_dir_is_not_reused(self):
+    station_id = 'sta_squat'
+    # The pre-fix fallback name was derived only from public inputs.
+    key = f'{self.runtime_dir}:{station_id}'.encode('utf-8')
+    squatted = os.path.join(
+        '/tmp', 'cw_' + hashlib.sha1(key).hexdigest()[:10]
+    )
+    os.makedirs(squatted, exist_ok=True)
+    self.addCleanup(shutil.rmtree, squatted, ignore_errors=True)
+    marker = os.path.join(squatted, 'planted_by_other_user')
+    with open(marker, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    wpa_dir = self.mgr.get_container_wpa_ctrl_dir(station_id)
+
+    self.assertNotEqual(
+        os.path.realpath(wpa_dir), os.path.realpath(squatted)
+    )
+    self.assertTrue(os.path.exists(marker), 'squatted dir was taken over')
+    self.assertEqual(os.path.dirname(wpa_dir), '/tmp')
+    self.assertTrue(os.path.basename(wpa_dir).startswith('cw_'))
+    self.assertEqual(os.lstat(wpa_dir).st_uid, os.getuid())
+    self.assertTrue(stat.S_ISDIR(os.lstat(wpa_dir).st_mode))
+    self.assertLess(
+        len(os.path.join(wpa_dir, 'wc_99999999').encode('utf-8')), 107
+    )
+
+  def test_tmp_dir_is_stable_per_station_and_removed_on_stop(self):
+    first = self.mgr.get_container_wpa_ctrl_dir('sta_a')
+    self.assertEqual(self.mgr.get_container_wpa_ctrl_dir('sta_a'), first)
+    other = self.mgr.get_container_wpa_ctrl_dir('sta_b')
+    self.assertNotEqual(other, first)
+    # If the cached dir disappears, a fresh private dir replaces it rather
+    # than recreating the old (now claimable) name.
+    shutil.rmtree(other)
+    replacement = self.mgr.get_container_wpa_ctrl_dir('sta_b')
+    self.assertNotEqual(replacement, other)
+    self.assertTrue(os.path.isdir(replacement))
+    self.mgr.stop_all()
+    self.assertFalse(os.path.exists(first))
+    self.assertFalse(os.path.exists(replacement))
 
 
 if __name__ == '__main__':

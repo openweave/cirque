@@ -13,12 +13,18 @@
 # limitations under the License.
 """Unit tests for VirtualBluetoothServer and HCI controller commands."""
 
+import os
+import shutil
 import socket
 import struct
+import subprocess
+import sys
+import tempfile
 import time
 import unittest
 
 from cirque.virtual_bt.controller import VirtualBluetoothController
+from cirque.virtual_bt.docker_hci_bridge import DockerVirtualBtManager
 from cirque.virtual_bt.hci_h4 import (
     STATUS_ONLY_HCI_OPCODES,
     H4Packet,
@@ -325,6 +331,87 @@ class TestVirtualBtServer(unittest.TestCase):
     )
     central.close()
     periph.close()
+
+
+def _other_local_ipv4_addresses():
+  """Returns local IPv4 addresses other than 127.0.0.1 that reach this host."""
+  addrs = []
+  if sys.platform.startswith('linux'):
+    # Linux routes all of 127.0.0.0/8 to lo, so a 0.0.0.0 listener answers on
+    # 127.0.0.2 while a 127.0.0.1 listener does not.
+    addrs.append('127.0.0.2')
+  try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+      # connect() on UDP only picks a route; no packet is sent.
+      probe.connect(('192.0.2.1', 9))
+      primary = probe.getsockname()[0]
+    if not primary.startswith('127.') and primary != '0.0.0.0':
+      addrs.append(primary)
+  except OSError:
+    pass
+  return addrs
+
+
+class TestTcpToUnixRelayBind(unittest.TestCase):
+  """The in-container BT TCP relay must listen on loopback only."""
+
+  def setUp(self):
+    super().setUp()
+    self.runtime_dir = tempfile.mkdtemp(prefix='vbt_relay_')
+    self.addCleanup(shutil.rmtree, self.runtime_dir, ignore_errors=True)
+    self.mgr = DockerVirtualBtManager(
+        '127.0.0.1', 1, 0, runtime_dir=self.runtime_dir
+    )
+    self.addCleanup(self.mgr.stop_all)
+
+  def _start_relay(self):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+      probe.bind(('127.0.0.1', 0))
+      port = probe.getsockname()[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            self.mgr.tcp_relay_path,
+            str(port),
+            os.path.join(self.runtime_dir, 'absent.sock'),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    def _stop():
+      proc.kill()
+      proc.wait(timeout=5.0)
+
+    self.addCleanup(_stop)
+    deadline = time.monotonic() + 5.0
+    while True:
+      try:
+        socket.create_connection(('127.0.0.1', port), timeout=0.5).close()
+        return port
+      except OSError:
+        if time.monotonic() >= deadline or proc.poll() is not None:
+          self.fail('relay never started listening on 127.0.0.1')
+        time.sleep(0.05)
+
+  def test_relay_is_not_reachable_on_other_local_addresses(self):
+    port = self._start_relay()
+    reachable = []
+    for addr in _other_local_ipv4_addresses():
+      try:
+        socket.create_connection((addr, port), timeout=1.0).close()
+        reachable.append(addr)
+      except OSError:
+        pass
+    self.assertEqual(
+        reachable, [], f'relay on port {port} accepted non-loopback peers'
+    )
+
+  def test_relay_script_binds_loopback(self):
+    with open(self.mgr.tcp_relay_path, encoding='utf-8') as f:
+      script = f.read()
+    self.assertIn('srv.bind(("127.0.0.1", port))', script)
+    self.assertNotIn('0.0.0.0', script)
 
 
 if __name__ == '__main__':

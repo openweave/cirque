@@ -34,6 +34,7 @@ import re
 import select
 import shutil
 import socket
+import stat
 import struct
 import tempfile
 import threading
@@ -1199,6 +1200,7 @@ class DockerVirtualWiFiManager:
     self._ap_leases: Dict[Tuple[str, str], Tuple[str, str]] = {}
     self._deferred_auto_connect: Dict[str, Dict[str, object]] = {}
     self._extra_wpa_dirs: List[str] = []
+    self._tmp_wpa_dirs: Dict[str, str] = {}
     self._station_state_callbacks: List[
         Callable[[str, str, Dict[str, object]], None]
     ] = []
@@ -1401,13 +1403,30 @@ class DockerVirtualWiFiManager:
       sid_hash = hashlib.sha1(station_id.encode('utf-8')).hexdigest()[:8]
       candidate = os.path.join(self.runtime_dir, 'w', sid_hash)
     if len(os.path.join(candidate, 'wc_99999999').encode('utf-8')) >= 107:
-      key = f'{self.runtime_dir}:{station_id}'.encode('utf-8')
-      tmp_hash = hashlib.sha1(key).hexdigest()[:10]
-      candidate = os.path.join('/tmp', f'cw_{tmp_hash}')
-      with self._lock:
-        if candidate not in self._extra_wpa_dirs:
-          self._extra_wpa_dirs.append(candidate)
+      candidate = self._private_tmp_wpa_dir(station_id)
     return prepare_container_wpa_dir(candidate)
+
+  def _private_tmp_wpa_dir(self, station_id: str) -> str:
+    """Returns a short, unpredictable /tmp ctrl dir owned by this process.
+
+    A name derived from public inputs could be created first by another local
+    user, who would then own the station's ctrl dir. mkdtemp() picks a random
+    name and creates it atomically; the result is reused for the station and
+    removed by stop_all().
+    """
+    with self._lock:
+      cached = self._tmp_wpa_dirs.get(station_id)
+      if cached is not None:
+        try:
+          st = os.lstat(cached)
+          if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+            return cached
+        except OSError:
+          pass
+      tmp_dir = tempfile.mkdtemp(prefix='cw_', dir='/tmp')
+      self._tmp_wpa_dirs[station_id] = tmp_dir
+      self._extra_wpa_dirs.append(tmp_dir)
+      return tmp_dir
 
   def add_station_state_callback(
       self, callback: Callable[[str, str, Dict[str, object]], None]
@@ -2577,6 +2596,7 @@ class DockerVirtualWiFiManager:
       self._dhcp_servers.clear()
       self._ra_servers.clear()
       self._extra_wpa_dirs.clear()
+      self._tmp_wpa_dirs.clear()
       self._primary_ap_id = None
     if self.dhcp_server not in dhcps:
       dhcps.append(self.dhcp_server)

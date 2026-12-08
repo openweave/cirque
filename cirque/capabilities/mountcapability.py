@@ -12,63 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 from cirque.capabilities.basecapability import BaseCapability
-
-_BLOCKED_HOST_ROOTS = (
-    '/etc',
-    '/proc',
-    '/sys',
-    '/var/run/docker.sock',
-    '/run/docker.sock',
-)
-
-
-def _normalize_posix_path(path):
-  normalized = os.path.normpath(path)
-  if normalized.startswith('//'):
-    normalized = '/' + normalized.lstrip('/')
-  return normalized
+from cirque.capabilities.hostpath import canonical_host_path
+from cirque.capabilities.hostpath import check_mount_spec
 
 
 class MountCapability(BaseCapability):
 
   @staticmethod
   def _validate_mount_pair(host_path, target_path):
-    for label, value in (
-        ('host_path', host_path),
-        ('target_path', target_path),
-    ):
-      if (
-          not isinstance(value, str)
-          or not value
-          or ':' in value
-          or '\x00' in value
-          or '\r' in value
-          or '\n' in value
-      ):
-        raise ValueError(f'Invalid mount {label}: {value!r}')
-
-    candidates = [_normalize_posix_path(os.path.realpath(host_path))]
-    if os.path.isabs(host_path):
-      candidates.append(_normalize_posix_path(host_path))
-
-    for candidate in candidates:
-      if candidate == '/':
-        raise ValueError(f'Refusing dangerous host mount path: {host_path!r}')
-      for root in _BLOCKED_HOST_ROOTS:
-        if candidate == root or candidate.startswith(root + '/'):
-          raise ValueError(
-              f'Refusing dangerous host mount path: {host_path!r}'
-          )
+    """Returns `(canonical_host_path, target_path)` or raises ValueError."""
+    check_mount_spec(target_path, 'mount target_path')
+    return canonical_host_path(host_path, 'mount host_path'), target_path
 
   def __init__(self, mount_pairs, privileged=False):
-    validated_pairs = []
-    for host_path, target_path in mount_pairs:
-      self._validate_mount_pair(host_path, target_path)
-      validated_pairs.append((host_path, target_path))
-    self.mount_pairs = validated_pairs
+    self.mount_pairs = [
+        self._validate_mount_pair(host_path, target_path)
+        for host_path, target_path in mount_pairs
+    ]
     self.privileged = bool(privileged)
 
   @property
@@ -78,7 +39,9 @@ class MountCapability(BaseCapability):
   def get_docker_run_args(self, docker_node):
     volumes = []
     for host_path, target_path in self.mount_pairs:
-      self._validate_mount_pair(host_path, target_path)
+      # Re-resolve right before handing the spec to Docker and mount the
+      # resolved path, never a caller-supplied symlink.
+      host_path, target_path = self._validate_mount_pair(host_path, target_path)
       volumes.append('{}:{}'.format(host_path, target_path))
     args = {'volumes': volumes}
     if self.privileged:

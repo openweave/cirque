@@ -38,6 +38,23 @@ class _CtrlEndpoint:
   sock: socket.socket
 
 
+def _contained_socket_path(path: str, host_wpa_dir: str) -> Optional[str]:
+  """Returns the real path of `path` if it is a socket inside host_wpa_dir."""
+  try:
+    real_dir = os.path.realpath(host_wpa_dir)
+    real_path = os.path.realpath(path)
+    if (
+        real_path == real_dir
+        or os.path.commonpath([real_dir, real_path]) != real_dir
+    ):
+      return None
+    if not stat.S_ISSOCK(os.lstat(real_path).st_mode):
+      return None
+  except (OSError, ValueError):
+    return None
+  return real_path
+
+
 def resolve_ctrl_reply_path(
     peer_addr: object,
     host_wpa_dir: str,
@@ -49,6 +66,11 @@ def resolve_ctrl_reply_path(
   its bind-mounted directory, recvfrom() delivers the container path. This
   maps the basename into `host_wpa_dir` while rejecting empty, abstract, or
   self-echo paths.
+
+  The container chooses `peer_addr` and can write to `host_wpa_dir`, so the
+  result is only ever a socket whose real path (after resolving `..` and
+  symlinks) is inside `host_wpa_dir`. Anything else returns None, so replies
+  can never be sent to other host sockets.
   """
   if not isinstance(peer_addr, str) or not peer_addr:
     return None
@@ -58,16 +80,14 @@ def resolve_ctrl_reply_path(
   if not base or base in ('.', '..') or base == ifname:
     return None
   host_prefix = host_wpa_dir.rstrip(os.sep) + os.sep
-  if peer_addr.startswith(host_prefix) and os.path.exists(peer_addr):
-    return peer_addr
-  mapped = os.path.join(host_wpa_dir, base)
-  try:
-    if os.path.exists(mapped) and stat.S_ISSOCK(os.stat(mapped).st_mode):
-      return mapped
-  except OSError:
-    return None
-  if os.path.exists(peer_addr):
-    return peer_addr
+  candidates = [os.path.join(host_wpa_dir, base)]
+  if peer_addr.startswith(host_prefix):
+    candidates.insert(0, peer_addr)
+  for candidate in candidates:
+    resolved = _contained_socket_path(candidate, host_wpa_dir)
+    # Never answer into the server's own ctrl socket (self-echo).
+    if resolved is not None and os.path.basename(resolved) != ifname:
+      return resolved
   return None
 
 

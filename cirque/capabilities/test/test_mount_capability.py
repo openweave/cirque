@@ -18,6 +18,7 @@ import tempfile
 import unittest
 
 from cirque.capabilities.mountcapability import MountCapability
+from cirque.capabilities.weavecapability import WeaveCapability
 
 
 class TestMountCapability(unittest.TestCase):
@@ -27,7 +28,10 @@ class TestMountCapability(unittest.TestCase):
     self.assertEqual(mountcapability.name, 'Mount')
     args = mountcapability.get_docker_run_args(None)
     self.assertIn('volumes', args)
-    self.assertEqual('aaa:bbb', args['volumes'][0])
+    self.assertEqual(
+        '{}:bbb'.format(os.path.realpath(os.path.abspath('aaa'))),
+        args['volumes'][0],
+    )
     self.assertNotIn('privileged', args)
 
   def test_mount_capability_explicit_privileged_opt_in(self):
@@ -70,6 +74,148 @@ class TestMountCapability(unittest.TestCase):
     os.symlink('/etc', etc_link)
     with self.assertRaises(ValueError):
       MountCapability([(etc_link, '/mnt/target')])
+
+
+def _accepted(capability_cls, *args):
+  """Returns True if constructing and rendering the capability succeeds."""
+  try:
+    capability_cls(*args).get_docker_run_args(None)
+  except ValueError:
+    return False
+  return True
+
+
+class TestHostMountPathHardening(unittest.TestCase):
+  """Regression tests for host bind-mount denylist bypasses."""
+
+  def setUp(self):
+    super().setUp()
+    self.tmpdir = os.path.realpath(
+        tempfile.mkdtemp(prefix='cirque_mount_hardening_')
+    )
+    self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+  def test_rejects_ancestors_of_blocked_roots_and_device_dirs(self):
+    # Each of these either contains the Docker socket (/var, /run, /var/run)
+    # or exposes host devices or credentials.
+    accepted = []
+    for host_path in (
+        '/var',
+        '/var/',
+        '/var/run',
+        '/run',
+        '/run/',
+        '/dev',
+        '/dev/sda',
+        '/boot',
+        '/root',
+        '/root/.ssh',
+        '/tmp/../var/run',
+    ):
+      if _accepted(MountCapability, [(host_path, '/mnt/target')]):
+        accepted.append(host_path)
+    self.assertEqual(accepted, [], 'Dangerous host mounts were accepted')
+
+  def test_rejects_symlinks_to_blocked_roots_and_their_ancestors(self):
+    accepted = []
+    for name, target in (
+        ('var_run_link', '/var/run'),
+        ('run_link', '/run'),
+        ('var_link', '/var'),
+        ('dev_link', '/dev'),
+        ('root_link', '/'),
+    ):
+      link = os.path.join(self.tmpdir, name)
+      os.symlink(target, link)
+      if _accepted(MountCapability, [(link, '/mnt/target')]):
+        accepted.append(f'{name} -> {target}')
+    self.assertEqual(accepted, [], 'Symlinked dangerous mounts were accepted')
+
+  def test_mounts_canonical_path_not_raw_symlink(self):
+    real_dir = os.path.join(self.tmpdir, 'real')
+    os.mkdir(real_dir)
+    link = os.path.join(self.tmpdir, 'link')
+    os.symlink(real_dir, link)
+    cap = MountCapability([(link, '/mnt/target')])
+    self.assertEqual(
+        cap.get_docker_run_args(None)['volumes'], [f'{real_dir}:/mnt/target']
+    )
+    self.assertEqual(
+        cap.description['mount_pairs'], [(real_dir, '/mnt/target')]
+    )
+
+    # Repointing the symlink after validation must not change what is mounted.
+    os.unlink(link)
+    os.symlink('/etc', link)
+    self.assertEqual(
+        cap.get_docker_run_args(None)['volumes'], [f'{real_dir}:/mnt/target']
+    )
+
+  def test_relative_host_path_is_mounted_as_absolute_path(self):
+    cap = MountCapability([('relative_dir', '/mnt/target')])
+    expected = os.path.realpath(os.path.abspath('relative_dir'))
+    self.assertEqual(
+        cap.get_docker_run_args(None)['volumes'], [f'{expected}:/mnt/target']
+    )
+
+  def test_allows_ordinary_host_directories(self):
+    for host_path in (self.tmpdir, '/var/lib/cirque_data', '/opt/cirque'):
+      cap = MountCapability([(host_path, '/mnt/target')])
+      self.assertEqual(
+          cap.get_docker_run_args(None)['volumes'],
+          [f'{os.path.realpath(host_path)}:/mnt/target'],
+      )
+
+
+class TestWeaveCertPathHardening(unittest.TestCase):
+  """WeaveCapability mounts cert_path into a privileged container."""
+
+  def setUp(self):
+    super().setUp()
+    self.tmpdir = os.path.realpath(
+        tempfile.mkdtemp(prefix='cirque_weave_hardening_')
+    )
+    self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+    self.cert = os.path.join(self.tmpdir, 'device_provisioning.config')
+    with open(self.cert, 'w', encoding='utf-8') as f:
+      f.write('cert')
+
+  def test_rejects_docker_socket_and_blocked_roots(self):
+    accepted = []
+    for cert_path in (
+        '/var/run/docker.sock',
+        '/run/docker.sock',
+        '/etc/passwd',
+        '/',
+        '/proc/self/environ',
+        '/dev/null',
+    ):
+      if _accepted(WeaveCapability, cert_path):
+        accepted.append(cert_path)
+    self.assertEqual(accepted, [], 'Dangerous Weave cert paths were accepted')
+
+  def test_rejects_directories_and_missing_files(self):
+    accepted = [
+        path
+        for path in (self.tmpdir, os.path.join(self.tmpdir, 'missing.config'))
+        if _accepted(WeaveCapability, path)
+    ]
+    self.assertEqual(accepted, [], 'Non-regular Weave cert paths were accepted')
+
+  def test_rejects_symlink_to_docker_socket_name(self):
+    link = os.path.join(self.tmpdir, 'cert_link')
+    os.symlink('/var/run/docker.sock', link)
+    with self.assertRaises(ValueError):
+      WeaveCapability(link)
+
+  def test_mounts_canonical_regular_file_and_stays_privileged(self):
+    link = os.path.join(self.tmpdir, 'cert_link')
+    os.symlink(self.cert, link)
+    cap = WeaveCapability(link, '/mnt/config')
+    args = cap.get_docker_run_args(None)
+    self.assertEqual(args['volumes'], [f'{self.cert}:/mnt/config'])
+    self.assertTrue(args['privileged'])
+    self.assertEqual(cap.description['config'], self.cert)
 
 
 if __name__ == '__main__':
