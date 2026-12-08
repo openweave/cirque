@@ -64,7 +64,7 @@ API_LEVEL="${PTY_BRIDGE_API:-34}"
 # "25.2.9519653" before "26.1.10909125").
 if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
     NDK=$(find "$SDK_DIR/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null \
-        | sort -V | tail -n 1)
+        | sort -V | tail -n 1 || true)
 fi
 if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
     echo "Error: Android NDK not found. Please set ANDROID_NDK_HOME." >&2
@@ -78,8 +78,16 @@ if [ ! -x "$CC" ]; then
     exit 1
 fi
 
+TMP_OUT="$(mktemp "$SCRIPT_DIR/.pty_bridge.XXXXXX")"
+cleanup_tmp() {
+    rm -f "$TMP_OUT"
+}
+trap cleanup_tmp EXIT
+
 echo "Compiling pty_bridge.c with $CC..."
-"$CC" -O2 -static "$SCRIPT_DIR/pty_bridge.c" -o "$SCRIPT_DIR/pty_bridge"
+"$CC" -O2 -static "$SCRIPT_DIR/pty_bridge.c" -o "$TMP_OUT"
+chmod 755 "$TMP_OUT"
+mv -f "$TMP_OUT" "$SCRIPT_DIR/pty_bridge"
 echo "Cross-compilation successful:"
 # `file` is informational only; do not fail the build if it is missing.
 file "$SCRIPT_DIR/pty_bridge" 2>/dev/null || ls -l "$SCRIPT_DIR/pty_bridge"

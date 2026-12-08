@@ -2655,6 +2655,236 @@ class TestAndroidDockerNode(unittest.TestCase):
     self.assertEqual(res.get('status'), 'success')
     node.ensure_wifi_network_registered.assert_called_once()
 
+  def test_run_merges_xvnc_list_environment_with_dict(self):
+    """Regression: XvncCapability returns list environment ['DISPLAY=:0']."""
+    xvnc_like_cap = SimpleNamespace(
+        name='Xvnc',
+        get_docker_run_args=lambda node: {
+            'environment': ['DISPLAY=:0', 'XAUTHORITY=/tmp/.Xauth'],
+            'volumes': ['/tmp/.X11-unix/X0:/tmp/.X11-unix/X0'],
+        },
+        enable_capability=MagicMock(),
+        disable_capability=MagicMock(),
+        description={'display_id': 0},
+    )
+    dict_env_cap = SimpleNamespace(
+        name='CustomEnv',
+        get_docker_run_args=lambda node: {'environment': {'CUSTOM_VAR': 'yes'}},
+        enable_capability=MagicMock(),
+        disable_capability=MagicMock(),
+        description={},
+    )
+    node = AndroidDockerNode(
+        self.mock_client, capabilities=[xvnc_like_cap, dict_env_cap]
+    )
+    node.run(environment={'CALLER_ENV': '1'})
+    self.mock_client.containers.run.assert_called_once()
+    run_kwargs = self.mock_client.containers.run.call_args[1]
+    env = run_kwargs['environment']
+    self.assertIsInstance(env, dict)
+    self.assertEqual(env['DISPLAY'], ':0')
+    self.assertEqual(env['XAUTHORITY'], '/tmp/.Xauth')
+    self.assertEqual(env['CUSTOM_VAR'], 'yes')
+    self.assertEqual(env['CALLER_ENV'], '1')
+    self.assertEqual(env['ANDROID_SERIAL'], 'emulator-5554')
+    self.assertIn('/tmp/.X11-unix/X0:/tmp/.X11-unix/X0', run_kwargs['volumes'])
+
+  def test_wait_for_chiptool_commissioning_separate_line_chip_error(self):
+    """Regression: grep -E must preserve separate-line CHIP Error messages."""
+    import re
+
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+
+    def make_grep_exec(raw_logcat: str):
+      def fake_exec(cmd, **kwargs):
+        del kwargs
+        cmd_str = str(cmd)
+        if 'grep -E' in cmd_str:
+          m = re.search(r"grep -E '([^']+)'", cmd_str)
+          self.assertIsNotNone(m, f'Missing grep -E pattern in {cmd_str}')
+          pat = re.compile(m.group(1))
+          matched = [
+              line for line in raw_logcat.splitlines() if pat.search(line)
+          ]
+          return SimpleNamespace(
+              exit_code=0 if matched else 1,
+              output=('\n'.join(matched) + '\n').encode('utf-8'),
+          )
+        return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+      return fake_exec
+
+    # Separate-line CHIP Error 0x00000032 before onCommissioningComplete -> fail
+    raw_err_logcat = (
+        'E CHIP: CHIP Error 0x00000032: Timeout\n'
+        'D CHIP: onCommissioningComplete for nodeId 1\n'
+    )
+    self.mock_container.exec_run = make_grep_exec(raw_err_logcat)
+    res_fail = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_fail['status'], 'failed')
+    self.assertIn('CHIP Error 0x00000032', res_fail['logcat'])
+
+    # Both 0x00000000 and non-zero 0x00000032 -> must still fail
+    raw_mixed = (
+        'D CHIP: CHIP Error 0x00000000: Success\n'
+        'E CHIP: CHIP Error 0x00000032: Timeout\n'
+        'D CHIP: onCommissioningComplete for nodeId 1\n'
+    )
+    self.mock_container.exec_run = make_grep_exec(raw_mixed)
+    res_mixed = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_mixed['status'], 'failed')
+
+    # Only 0x00000000 (CHIP_NO_ERROR) -> success
+    raw_ok = (
+        'D CHIP: CHIP Error 0x00000000: Success\n'
+        'D CHIP: onCommissioningComplete for nodeId 1: 0\n'
+    )
+    self.mock_container.exec_run = make_grep_exec(raw_ok)
+    res_ok = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_ok['status'], 'success')
+    self.assertEqual(res_ok['commissioned_node_id'], 1)
+
+  def test_identifier_validation_and_shell_safety(self):
+    """Validates structured identifiers and shell quoting across helpers."""
+    # __init__ rejects malformed identifiers
+    for bad_avd in ('', '../etc', 'avd;id', '-flag', 'avd$(id)'):
+      with self.assertRaises(ValueError):
+        AndroidDockerNode(self.mock_client, avd_name=bad_avd)
+    for bad_tap in ('', 'tap0;id', 'a' * 16, '../tap0', '-tap0'):
+      with self.assertRaises(ValueError):
+        AndroidDockerNode(self.mock_client, tap_interface=bad_tap)
+    for bad_mac in ('', '02:00:00:00:00:01;id', 'not-a-mac'):
+      with self.assertRaises(ValueError):
+        AndroidDockerNode(self.mock_client, mac_address=bad_mac)
+    for bad_ip in ('', '10.0.1.5;id', '999.0.0.1', '10.0.1.5/24'):
+      with self.assertRaises(ValueError):
+        AndroidDockerNode(self.mock_client, ipv4_addr=bad_ip)
+    for bad_port in (0, -1, 65536, True):
+      with self.assertRaises(ValueError):
+        AndroidDockerNode(self.mock_client, adb_port=bad_port)
+
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+
+    # setup_tap_device rejects unsafe interface
+    with self.assertRaises(ValueError):
+      node.setup_tap_device('tap0; rm -rf /')
+
+    # _clean_avd_locks_and_runtime & _launch_emulator_process reject mutated avd
+    node.avd_name = "Pixel 6'API_34"
+    with self.assertRaises(ValueError):
+      node._clean_avd_locks_and_runtime()
+    with self.assertRaises(ValueError):
+      node._launch_emulator_process()
+    node.avd_name = 'Pixel_6_API_34'
+
+    # start_screen_recording validates size parameter
+    for bad_size in ('720x1280;id', '0x100', '1080', '720x1280 --foo'):
+      with self.assertRaises(ValueError):
+        node.start_screen_recording('test.mp4', size=bad_size)
+    rec = node.start_screen_recording('ok.mp4', size='720x1280')
+    self.assertTrue(rec['started'])
+    self.assertIn(
+        '--size 720x1280', str(self.mock_container.exec_run.call_args[0][0])
+    )
+    node._active_screen_recording = None
+
+    # start_pty_bridge validates host_ip, bt_port, bind_id
+    with self.assertRaises(ValueError):
+      node.start_pty_bridge(bt_port=0)
+    with self.assertRaises(ValueError):
+      node.start_pty_bridge(bt_port=23458, host_ip='10.0.2.2;id')
+    with self.assertRaises(ValueError):
+      node.start_pty_bridge(bt_port=23458, bind_id='hci0;reboot')
+
+    # interface & IP validation across guest Wi-Fi helpers
+    with self.assertRaises(ValueError):
+      node.get_guest_wlan_mac('wlan0;id')
+    with self.assertRaises(ValueError):
+      node._apply_guest_wifi_routes('wlan0;id', '10.0.1.5')
+    with self.assertRaises(ValueError):
+      node._apply_guest_wifi_routes('wlan0', '10.0.1.5;id')
+    with self.assertRaises(ValueError):
+      node._ensure_guest_wifi_ready('wlan0;id')
+    with self.assertRaises(ValueError):
+      node.setup_guest_wifi('wlan0;id')
+    with self.assertRaises(ValueError):
+      node.ensure_wifi_network_registered('wlan0', expected_ip='10.0.1.5;id')
+
+    # package, permission, activity, and extra key/value safety
+    with self.assertRaises(ValueError):
+      node.grant_app_runtime_permissions('com.bad;id')
+    with self.assertRaises(ValueError):
+      node.grant_app_runtime_permissions(
+          'com.example.app', permissions=['android.permission.CAMERA;id']
+      )
+    with self.assertRaises(ValueError):
+      node.start_app_activity('com.example.app/.Main;id')
+    with self.assertRaises(ValueError):
+      node.start_app_activity(
+          'com.example.app/.Main', extras={'bad;key': 'val'}
+      )
+
+    issued = []
+    self.mock_container.exec_run = lambda cmd, **kw: (
+        issued.append(cmd) or SimpleNamespace(exit_code=0, output=b'ok\n')
+    )
+    self.assertTrue(
+        node.start_app_activity(
+            'com.example.app/.MainActivity',
+            extras={'secret': "a'; $(id) \"b\""},
+        )
+    )
+    self.assertEqual(
+        self._guest_extras(issued[-1]),
+        {'secret': "a'; $(id) \"b\""},
+    )
+
+    # _chiptool_logcat_contains safely quotes metacharacters and leading '-'
+    issued.clear()
+    needle = "-v'; $(reboot) \""
+    self.mock_container.exec_run = lambda cmd, **kw: (
+        issued.append(cmd)
+        or SimpleNamespace(exit_code=0, output=needle.encode('utf-8'))
+    )
+    self.assertTrue(node._chiptool_logcat_contains(needle))
+    host_argv = shlex.split(issued[0])
+    self.assertEqual(host_argv[:2], ['adb', 'shell'])
+    self.assertEqual(len(host_argv), 3)
+    guest_parts = shlex.split(host_argv[2])
+    self.assertEqual(guest_parts[-2:], ['--', needle])
+
+    # run_chiptool_ble_wifi_commission quotes SSID/PSK with spaces & metachars
+    issued.clear()
+    self.mock_container.exec_run = lambda cmd, **kw: (
+        issued.append(cmd) or SimpleNamespace(exit_code=0, output=b'ok\n')
+    )
+    node.run_chiptool_ble_wifi_commission(
+        node_id='0x10',
+        ssid='My Home AP',
+        psk="p@ss'word; $(id)",
+        chip_tool_bin='/opt/chip-tool',
+    )
+    argv = shlex.split(issued[-1])
+    self.assertEqual(
+        argv,
+        [
+            '/opt/chip-tool',
+            'pairing',
+            'ble-wifi',
+            '16',
+            'My Home AP',
+            "p@ss'word; $(id)",
+            '20202021',
+            '3840',
+            '--ble-controller',
+            '0',
+            '--bypass-attestation-verifier',
+            'true',
+        ],
+    )
+
 
 if __name__ == '__main__':
   unittest.main()

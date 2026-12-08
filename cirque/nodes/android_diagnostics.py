@@ -26,9 +26,11 @@ REST path.
 """
 
 import base64
-import time
 import gzip
 import os
+import re
+import shlex
+import time
 from typing import Any, List, Set
 try:
   import requests
@@ -87,8 +89,22 @@ def _fetch_file_content(
       return b''
 
 
+# Safe single-component filename pattern (no path separators or shell chars).
+_SAFE_FILENAME_RE = re.compile(r'\A[A-Za-z0-9._-]+\Z')
+
+
+def _is_safe_filename(name: str) -> bool:
+  """Returns True when `name` is a single safe basename with no traversal."""
+  return (
+      isinstance(name, str)
+      and bool(_SAFE_FILENAME_RE.fullmatch(name))
+      and name not in ('.', '..')
+      and '..' not in name
+  )
+
+
 def _extract_recording_names(data: Any) -> Set[str]:
-  """Extracts basename of .mp4 recording names from list or dict response."""
+  """Extracts safe basenames of .mp4 recording names from list or dict."""
   names: Set[str] = set()
   items: List[Any] = []
   if isinstance(data, list):
@@ -102,10 +118,15 @@ def _extract_recording_names(data: Any) -> Set[str]:
     if isinstance(recs, list):
       items = recs
   for item in items:
+    raw_name = None
     if isinstance(item, str) and item.endswith('.mp4'):
-      names.add(os.path.basename(item))
+      raw_name = item
     elif isinstance(item, dict) and 'name' in item:
-      names.add(os.path.basename(str(item['name'])))
+      raw_name = str(item['name'])
+    if raw_name:
+      base = os.path.basename(raw_name)
+      if _is_safe_filename(base) and base.endswith('.mp4'):
+        names.add(base)
   return names
 
 
@@ -132,12 +153,14 @@ def _save_android_screen_recordings(
 
   try:
     test_instance.execute_device_cmd(
-        dev_id, "sh -c 'kill -2 $(pidof screenrecord) 2>/dev/null || true'"
+        dev_id,
+        "timeout 10 adb shell 'pkill -INT screenrecord 2>/dev/null "
+        "|| kill -2 $(pidof screenrecord) 2>/dev/null || true'",
     )
   except Exception as kill_err:  # pylint: disable=broad-except
     if hasattr(test_instance, 'logger') and test_instance.logger:
       test_instance.logger.debug(
-          'kill -2 screenrecord fallback ignored: %s', kill_err
+          'adb shell pkill -INT screenrecord fallback ignored: %s', kill_err
       )
 
   discovered_names = set()
@@ -174,7 +197,13 @@ def _save_android_screen_recordings(
     for line in str(ls_out).splitlines():
       candidate = line.strip()
       if candidate.endswith('.mp4'):
-        discovered_names.add(os.path.basename(candidate))
+        base = os.path.basename(candidate)
+        if _is_safe_filename(base):
+          discovered_names.add(base)
+        elif hasattr(test_instance, 'logger') and test_instance.logger:
+          test_instance.logger.warning(
+              'Skipping unsafe screen recording filename: %r', candidate
+          )
   except Exception as ls_err:  # pylint: disable=broad-except
     if hasattr(test_instance, 'logger') and test_instance.logger:
       test_instance.logger.debug(
@@ -183,6 +212,8 @@ def _save_android_screen_recordings(
 
   # 3. Pull and persist each discovered recording
   for rec_name in sorted(discovered_names):
+    if not _is_safe_filename(rec_name):
+      continue
     content = b''
     # REST endpoint binary fetch
     if requests is not None and hasattr(
@@ -207,11 +238,12 @@ def _save_android_screen_recordings(
     # Fallback: base64 shell extraction
     if not content:
       try:
-        b64_cmd = (
-            "sh -c 'base64 -w 0 /tmp/cirque_videos/"
-            f'{rec_name} 2>/dev/null || base64 /tmp/cirque_videos/{rec_name}'
-            " 2>/dev/null'"
+        video_path = shlex.quote(f'/tmp/cirque_videos/{rec_name}')
+        inner_cmd = (
+            f'base64 -w 0 {video_path} 2>/dev/null || '
+            f'base64 {video_path} 2>/dev/null'
         )
+        b64_cmd = f'sh -c {shlex.quote(inner_cmd)}'
         b64_res = test_instance.execute_device_cmd(dev_id, b64_cmd)
         if isinstance(b64_res, dict):
           b64_str = (
@@ -247,9 +279,6 @@ def _save_android_screen_recordings(
               'Failed to write screen recording %s: %s', rec_name, write_err
           )
 
-
-import gzip
-import time
 
 def _save_android_coverage_files(
     test_instance: Any, dev_id: str, short_id: str, log_dir: str
@@ -330,8 +359,17 @@ def _save_android_coverage_files(
   coverage_path = os.path.join(log_dir, 'profraw')
   os.makedirs(coverage_path, exist_ok=True)
   for remote_path in sorted(discovered_paths):
+    base_name = os.path.basename(remote_path)
+    if not _is_safe_filename(base_name):
+      if hasattr(test_instance, 'logger') and test_instance.logger:
+        test_instance.logger.warning(
+            'Skipping unsafe coverage filename: %r', remote_path
+        )
+      continue
     try:
-      b64_cmd = f"sh -c 'gzip -c {remote_path} 2>/dev/null | base64 -w 0 2>/dev/null'"
+      q_remote = shlex.quote(remote_path)
+      gzip_inner = f'gzip -c {q_remote} 2>/dev/null | base64 -w 0 2>/dev/null'
+      b64_cmd = f'sh -c {shlex.quote(gzip_inner)}'
       b64_res = test_instance.execute_device_cmd(dev_id, b64_cmd)
       if isinstance(b64_res, dict):
         b64_str = b64_res.get('output', '') or b64_res.get('return_value', '')
@@ -341,10 +379,11 @@ def _save_android_coverage_files(
         b64_str = b64_str.decode('utf-8', errors='replace')
       cleaned_b64 = ''.join(str(b64_str).split())
       if not cleaned_b64:
-        fb_b64_cmd = (
-            f"sh -c 'base64 -w 0 {remote_path} 2>/dev/null || "
-            f"base64 {remote_path} 2>/dev/null'"
+        fb_inner = (
+            f'base64 -w 0 {q_remote} 2>/dev/null || '
+            f'base64 {q_remote} 2>/dev/null'
         )
+        fb_b64_cmd = f'sh -c {shlex.quote(fb_inner)}'
         fb_b64_res = test_instance.execute_device_cmd(dev_id, fb_b64_cmd)
         fb_b64_str = (
             fb_b64_res.get('output', '') or fb_b64_res.get('return_value', '')

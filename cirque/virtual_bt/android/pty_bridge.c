@@ -111,6 +111,7 @@
 
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -138,13 +139,47 @@ static void sig_handler(int sig) {
     g_running = 0;
 }
 
+/* Writes exactly `len` bytes to a blocking fd, retrying on EINTR and short
+ * writes. Returns 0 on success, -1 on error or zero-length write. */
+static int write_exact(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t s = write(fd, buf + sent, len - sent);
+        if (s > 0) {
+            sent += (size_t)s;
+            continue;
+        }
+        if (s < 0 && errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/* Adds O_NONBLOCK while preserving existing file descriptor status flags. */
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
 /* Writes `n` bytes from `buf` to the TCP socket `sock_fd`. */
 static void write_all_to_tcp(int sock_fd, const uint8_t *buf, ssize_t n) {
     ssize_t sent = 0;
     while (g_running && sent < n) {
-        ssize_t s = write(sock_fd, buf + sent, n - sent);
+        ssize_t s = write(sock_fd, buf + sent, (size_t)(n - sent));
         if (s > 0) {
             sent += s;
+            continue;
+        }
+        if (s == 0) {
+            g_running = 0;
+            break;
+        }
+        if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -163,9 +198,15 @@ static void write_all_to_pty(int master_fd, const uint8_t *buf, ssize_t n) {
     ssize_t sent = 0;
     int eio_retries = 0;
     while (g_running && sent < n) {
-        ssize_t s = write(master_fd, buf + sent, n - sent);
+        ssize_t s = write(master_fd, buf + sent, (size_t)(n - sent));
         if (s > 0) {
             sent += s;
+            continue;
+        }
+        if (s == 0) {
+            break;
+        }
+        if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -200,8 +241,36 @@ int main(int argc, char *argv[]) {
 
     const char *symlink_path = argv[1];
     const char *host_ip = argv[2];
-    int port = atoi(argv[3]);
+    const char *port_str = argv[3];
     const char *bind_id = (argc >= 5) ? argv[4] : "android_hci0";
+
+    if (port_str[0] < '0' || port_str[0] > '9') {
+        fprintf(stderr, "[pty_bridge] Invalid port: %s\n", port_str);
+        return 1;
+    }
+    errno = 0;
+    char *endptr = NULL;
+    long port_val = strtol(port_str, &endptr, 10);
+    if (errno != 0 || endptr == port_str || *endptr != '\0' ||
+        port_val < 1 || port_val > 65535) {
+        fprintf(stderr, "[pty_bridge] Invalid port: %s\n", port_str);
+        return 1;
+    }
+    int port = (int)port_val;
+
+    if (bind_id[0] == '\0' || strchr(bind_id, '\r') != NULL ||
+        strchr(bind_id, '\n') != NULL) {
+        fprintf(stderr, "[pty_bridge] Invalid bind_id\n");
+        return 1;
+    }
+
+    char bind_msg[128];
+    int bind_len = snprintf(bind_msg, sizeof(bind_msg), "BIND %s\n", bind_id);
+    if (bind_len < 0 || (size_t)bind_len >= sizeof(bind_msg)) {
+        fprintf(stderr, "[pty_bridge] bind_id too long (max %zu bytes)\n",
+                sizeof(bind_msg) - sizeof("BIND \n"));
+        return 1;
+    }
 
     /* SIGPIPE is ignored so a server disconnect surfaces as EPIPE from
      * write() (handled in the loop) instead of killing the process. stdout
@@ -287,9 +356,7 @@ int main(int argc, char *argv[]) {
 
     /* Step 3: identify ourselves. The server associates this TCP stream
      * with virtual controller <bind_id>; all later bytes are raw H4. */
-    char bind_msg[128];
-    snprintf(bind_msg, sizeof(bind_msg), "BIND %s\n", bind_id);
-    if (write(sock_fd, bind_msg, strlen(bind_msg)) < 0) {
+    if (write_exact(sock_fd, bind_msg, (size_t)bind_len) < 0) {
         perror("write BIND");
         close(master_fd);
         close(sock_fd);
@@ -300,7 +367,14 @@ int main(int argc, char *argv[]) {
     /* Step 4: publish the PTY slave at the path the HAL opens. This is
      * done only now, after the server link is up, so the HAL can never
      * attach to a dead bridge. The slave is made world-readable/writable
-     * because the HAL runs as the bluetooth uid, not root. */
+     * BEFORE publishing the symlink so the bluetooth uid never races with
+     * restrictive default permissions. */
+    if (chmod(slave_name, 0666) < 0) {
+        perror("chmod");
+        close(master_fd);
+        close(sock_fd);
+        return 10;
+    }
     unlink(symlink_path);
     if (symlink(slave_name, symlink_path) < 0) {
         perror("symlink");
@@ -308,7 +382,6 @@ int main(int argc, char *argv[]) {
         close(sock_fd);
         return 10;
     }
-    chmod(slave_name, 0666);
     printf("[pty_bridge] Pointed %s -> %s\n", symlink_path, slave_name);
 
     /* Step 5: forwarding loop. Both fds are non-blocking and multiplexed
@@ -316,8 +389,12 @@ int main(int argc, char *argv[]) {
      * after a signal even when no traffic flows. Short writes are retried
      * until the whole chunk is delivered so H4 packets are never split
      * across a dropped tail. */
-    fcntl(master_fd, F_SETFL, O_NONBLOCK);
-    fcntl(sock_fd, F_SETFL, O_NONBLOCK);
+    if (set_nonblocking(master_fd) < 0) {
+        perror("fcntl master_fd");
+    }
+    if (set_nonblocking(sock_fd) < 0) {
+        perror("fcntl sock_fd");
+    }
 
     struct pollfd fds[2];
     fds[0].fd = master_fd;
@@ -349,7 +426,7 @@ int main(int argc, char *argv[]) {
                 total_pty_to_tcp += n;
                 write_all_to_tcp(sock_fd, buf, n);
             } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-                       errno != EIO) {
+                       errno != EIO && errno != EINTR) {
                 perror("read pty");
                 break;
             } else if (n == 0 || (n < 0 && errno == EIO)) {
@@ -373,7 +450,8 @@ int main(int argc, char *argv[]) {
             } else if (n == 0) {
                 printf("[pty_bridge] TCP peer closed connection.\n");
                 break;
-            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                       errno != EINTR) {
                 perror("read tcp");
                 break;
             }
@@ -387,6 +465,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    unlink(symlink_path);
     printf("[pty_bridge] Exiting. Stats: PTY->TCP: %ld, TCP->PTY: %ld\n",
            total_pty_to_tcp, total_tcp_to_pty);
     close(master_fd);
