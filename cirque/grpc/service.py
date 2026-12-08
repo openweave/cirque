@@ -14,8 +14,10 @@
 
 import atexit
 from concurrent import futures
+import os
 import socket
 import sys
+import threading
 
 from cirque.common.cirquelog import CirqueLog
 from cirque.common.taskrunner import TaskRunner
@@ -30,6 +32,24 @@ import grpc
 from grpc_status import rpc_status
 
 logger = None
+DEFAULT_GRPC_BIND_HOST = '127.0.0.1'
+
+
+def _decode_exec_output(output):
+  """Safely converts docker exec_run output (bytes, str, or stream) to str."""
+  if output is None:
+    return ''
+  if isinstance(output, bytes):
+    return output.decode('utf-8', errors='replace')
+  if isinstance(output, str):
+    return output
+  chunks = []
+  for chunk in output:
+    if isinstance(chunk, bytes):
+      chunks.append(chunk.decode('utf-8', errors='replace'))
+    elif chunk is not None:
+      chunks.append(str(chunk))
+  return ''.join(chunks)
 
 
 def convert_to_device_pb(device):
@@ -110,7 +130,7 @@ def add_thread_capability_to_config(device_config, thread_capability):
   device_config['thread_petition'] = thread_capability.petition_id
   device_config['rcp_mode'] = thread_capability.rcp_mode
   if thread_capability.daemons:
-    device_config['daemons'] = thread_capability.daemons
+    device_config['thread_daemon'] = list(thread_capability.daemons)
 
 
 def convert_thread_capability_to_pb(capability_description):
@@ -150,15 +170,15 @@ def convert_wifi_capability_to_pb(capability_description):
 def add_bluetooth_capability_to_config(device_config, bluetooth_capability):
   device_config['capability'].append('Bluetooth')
   if bluetooth_capability.num_btvirts:
-    device_config['num_btvirts'] = bluetooth_capability.num_btvirts
+    device_config['num_infs'] = bluetooth_capability.num_btvirts
   if bluetooth_capability.use_virtual_bt_tcp:
     device_config['use_virtual_bt_tcp'] = True
   if bluetooth_capability.control_port:
-    device_config['bt_control_port'] = bluetooth_capability.control_port
+    device_config['virtual_bt_control_port'] = bluetooth_capability.control_port
   if bluetooth_capability.hci_port:
-    device_config['bt_hci_port'] = bluetooth_capability.hci_port
+    device_config['virtual_bt_hci_port'] = bluetooth_capability.hci_port
   if bluetooth_capability.phy_port:
-    device_config['bt_phy_port'] = bluetooth_capability.phy_port
+    device_config['virtual_bt_phy_port'] = bluetooth_capability.phy_port
   if bluetooth_capability.bd_addr:
     device_config['bd_addr'] = bluetooth_capability.bd_addr
 
@@ -254,8 +274,12 @@ cirque_service = None
 
 def _exit_handler():
   global cirque_service
-  for home in cirque_service.homes.values():
-    home.destroy_home()
+  if cirque_service is not None:
+    with cirque_service._lock:
+      homes = list(cirque_service.homes.values())
+      cirque_service.homes.clear()
+    for home in homes:
+      home.destroy_home()
   TaskRunner.stop()
 
 
@@ -265,30 +289,47 @@ __exit_handler = _exit_handler
 class CirqueService(service_pb2_grpc.CirqueServiceServicer):
 
   def __init__(self):
+    self._lock = threading.RLock()
     self.homes = dict()
     self._next_home_id = 0
 
   @property
   def _CirqueService__next_home_id(self):
-    return self._next_home_id
+    with self._lock:
+      return self._next_home_id
 
   @_CirqueService__next_home_id.setter
   def _CirqueService__next_home_id(self, val):
-    self._next_home_id = val
+    with self._lock:
+      self._next_home_id = val
 
   def CreateCirqueHome(self, _, context):
-    home = CirqueHome(str(self._next_home_id))
-    self._next_home_id += 1
-    self.homes[home.home_id] = home
+    with self._lock:
+      home_id = str(self._next_home_id)
+      self._next_home_id += 1
+    home = CirqueHome(home_id)
+    with self._lock:
+      self.homes[home.home_id] = home
     return service_pb2.CreateCirqueHomeResponse(home_id=home.home_id)
 
   def CreateCirqueDevice(self, request, context):
-    if request.home_id is None or request.home_id not in self.homes:
+    with self._lock:
+      home = (
+          self.homes.get(request.home_id)
+          if request.home_id is not None
+          else None
+      )
+    if home is None:
       context.abort_with_status(
           rpc_status.to_status(status_pb2.Status(code=code_pb2.NOT_FOUND))
       )
       return service_pb2.CreateCirqueDeviceResponse()
-    elif request.specification is None:
+    has_spec = (
+        request.HasField('specification')
+        if hasattr(request, 'HasField')
+        else request.specification is not None
+    )
+    if not has_spec:
       context.abort_with_status(
           rpc_status.to_status(
               status_pb2.Status(code=code_pb2.INVALID_ARGUMENT)
@@ -340,133 +381,154 @@ class CirqueService(service_pb2_grpc.CirqueServiceServicer):
             device_config, specification.bluetooth_capability
         )
 
-      device_id = self.homes[request.home_id].add_device(device_config)
+      device_id = home.add_device(device_config)
       if device_id is None:
         context.abort_with_status(
             rpc_status.to_status(status_pb2.Status(code=code_pb2.INTERNAL))
         )
         return service_pb2.CreateCirqueDeviceResponse()
       else:
-        device = self.homes[request.home_id].get_device_state(device_id)
+        device = home.get_device_state(device_id)
         return service_pb2.CreateCirqueDeviceResponse(
             device=convert_to_device_pb(device)
         )
 
+  def _lookup_home_and_device(self, home_id, device_id):
+    with self._lock:
+      home = self.homes.get(home_id) if home_id is not None else None
+      if home is None or device_id is None or device_id not in home.devices:
+        return None
+      return home
+
   def ExecuteDeviceCommand(self, request, context):
-    if (
-        request.home_id is None
-        or request.home_id not in self.homes
-        or request.device_id is None
-        or request.device_id not in self.homes[request.home_id].devices
-    ):
+    home = self._lookup_home_and_device(request.home_id, request.device_id)
+    if home is None:
       context.abort_with_status(
           rpc_status.to_status(status_pb2.Status(code=code_pb2.NOT_FOUND))
       )
       return service_pb2.ExecuteDeviceCommandResponse()
 
-    ret = self.homes[request.home_id].execute_device_cmd(
+    ret = home.execute_device_cmd(
         cmd=request.command, node_id=request.device_id, stream=request.streaming
     )
+    if ret is None:
+      context.abort_with_status(
+          rpc_status.to_status(status_pb2.Status(code=code_pb2.INTERNAL))
+      )
+      return service_pb2.ExecuteDeviceCommandResponse()
 
-    if ret.exit_code != 0:
+    output_str = _decode_exec_output(ret.output)
+    if ret.exit_code is not None and ret.exit_code != 0:
       context.abort_with_status(
           rpc_status.to_status(
-              status_pb2.Status(code=code_pb2.ABORTED, message=ret.output)
+              status_pb2.Status(code=code_pb2.ABORTED, message=output_str)
           )
       )
       return service_pb2.ExecuteDeviceCommandResponse()
 
-    return service_pb2.ExecuteDeviceCommandResponse(output=ret.output)
+    return service_pb2.ExecuteDeviceCommandResponse(output=output_str)
 
   def ListCirqueHomes(self, request, context):
-    return service_pb2.ListCirqueHomesResponse(home_id=[*self.homes])
+    with self._lock:
+      home_ids = list(self.homes.keys())
+    return service_pb2.ListCirqueHomesResponse(home_id=home_ids)
 
   def ListCirqueHomeDevices(self, request, context):
-    if request.home_id is None or request.home_id not in self.homes:
+    with self._lock:
+      home = (
+          self.homes.get(request.home_id)
+          if request.home_id is not None
+          else None
+      )
+    if home is None:
       context.abort_with_status(
           rpc_status.to_status(status_pb2.Status(code=code_pb2.NOT_FOUND))
       )
       return service_pb2.ListCirqueHomeDevicesResponse()
-    devices = self.homes[request.home_id].get_home_devices().values()
+    devices = home.get_home_devices().values()
     device_pbs = [convert_to_device_pb(d) for d in devices]
     return service_pb2.ListCirqueHomeDevicesResponse(devices=device_pbs)
 
   def QueryCirqueDevice(self, request, context):
-    if (
-        request.home_id is None
-        or request.home_id not in self.homes
-        or request.device_id is None
-        or request.device_id not in self.homes[request.home_id].devices
-    ):
+    home = self._lookup_home_and_device(request.home_id, request.device_id)
+    if home is None:
       context.abort_with_status(
           rpc_status.to_status(status_pb2.Status(code=code_pb2.NOT_FOUND))
       )
       return service_pb2.QueryCirqueDeviceResponse()
-    device = self.homes[request.home_id].get_device_state(request.device_id)
+    device = home.get_device_state(request.device_id)
     return service_pb2.QueryCirqueDeviceResponse(
         device=convert_to_device_pb(device)
     )
 
   def StopCirqueDevice(self, request, context):
-    if (
-        request.home_id is None
-        or request.home_id not in self.homes
-        or request.device_id is None
-        or request.device_id not in self.homes[request.home_id].devices
-    ):
+    home = self._lookup_home_and_device(request.home_id, request.device_id)
+    if home is None:
       context.abort_with_status(
           rpc_status.to_status(status_pb2.Status(code=code_pb2.NOT_FOUND))
       )
     else:
-      self.homes[request.home_id].stop_device(request.device_id)
+      home.stop_device(request.device_id)
     return empty_pb2.Empty()
 
   def StopCirqueHome(self, request, context):
-    if request.home_id is None or request.home_id not in self.homes:
+    with self._lock:
+      home = (
+          self.homes.pop(request.home_id, None)
+          if request.home_id is not None
+          else None
+      )
+    if home is None:
       context.abort_with_status(
           rpc_status.to_status(status_pb2.Status(code=code_pb2.NOT_FOUND))
       )
     else:
-      self.homes[request.home_id].destroy_home()
-      del self.homes[request.home_id]
+      home.destroy_home()
     return empty_pb2.Empty()
 
   def GetCirqueDeviceLog(self, request, context):
-    if (
-        request.home_id is None
-        or request.home_id not in self.homes
-        or request.device_id is None
-        or request.device_id not in self.homes[request.home_id].devices
-    ):
+    home = self._lookup_home_and_device(request.home_id, request.device_id)
+    if home is None:
       context.abort_with_status(
           rpc_status.to_status(status_pb2.Status(code=code_pb2.NOT_FOUND))
       )
       return service_pb2.GetCirqueDeviceLogResponse()
-    tail = request.tail if request.tail is not None else 'all'
-    log = self.homes[request.home_id].get_device_log(
-        request.device_id, tail=tail
-    )
+    tail = request.tail if (request.tail is not None and request.tail > 0) else 'all'
+    log = home.get_device_log(request.device_id, tail=tail)
+    if isinstance(log, bytes):
+      log = log.decode('utf-8', errors='replace')
     return service_pb2.GetCirqueDeviceLogResponse(log=log)
 
 
-def serve(service_port=50051):
-  global cirque_service
+def serve(service_port=50051, bind_host=None):
+  global cirque_service, logger
+  if logger is None:
+    logger = CirqueLog.get_cirque_logger('grpc_service')
+  if bind_host is None:
+    bind_host = (
+        os.environ.get('CIRQUE_GRPC_BIND_HOST') or DEFAULT_GRPC_BIND_HOST
+    )
   cirque_service = CirqueService()
   atexit.register(_exit_handler)
   server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
   service_pb2_grpc.add_CirqueServiceServicer_to_server(cirque_service, server)
-  logger.info('running grpc service on port: {}'.format(service_port))
-  server.add_insecure_port('[::]:{}'.format(service_port))
+  bind_addr = (
+      f'[{bind_host}]:{service_port}'
+      if ':' in bind_host and not bind_host.startswith('[')
+      else f'{bind_host}:{service_port}'
+  )
+  logger.info('running grpc service on %s', bind_addr)
+  server.add_insecure_port(bind_addr)
   server.start()
   server.wait_for_termination()
 
 
-def main(service_port):
+def main(service_port, bind_host=None):
   global logger
   CirqueLog.setup_cirque_logger()
   TaskRunner.start()
   logger = CirqueLog.get_cirque_logger('grpc_service')
-  serve(service_port)
+  serve(service_port, bind_host=bind_host)
 
 
 if __name__ == '__main__':
@@ -475,9 +537,14 @@ if __name__ == '__main__':
     service_port = int(sys.argv[1])
     if service_port < 49151:
       raise PermissionError('please use port range in (49152 ~ 65535)')
-  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+  bind_host = (
+      os.environ.get('CIRQUE_GRPC_BIND_HOST') or DEFAULT_GRPC_BIND_HOST
+  )
+  probe_host = bind_host.strip('[]')
+  addr_family = socket.AF_INET6 if ':' in probe_host else socket.AF_INET
+  with socket.socket(addr_family, socket.SOCK_STREAM) as s:
     try:
-      s.bind(('', service_port))
+      s.bind((probe_host, service_port))
     except (OSError, PermissionError) as err:
       raise RuntimeError('{}:{!r}'.format(service_port, err)) from err
-  main(service_port)
+  main(service_port, bind_host=bind_host)

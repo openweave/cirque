@@ -22,25 +22,25 @@ class Task:
     def __init__(self, fn):
         self.fn = fn
         self.result = None
-        self.completed = None
+        self.completed = False
         self.exception = None
         self.cv = threading.Condition()
 
     def run(self):
         try:
             self.result = self.fn()
-        except Exception as ex:
+        except BaseException as ex:
             self.exception = ex
-
-        with self.cv:
-            self.completed = True
-            self.cv.notify_all()
+        finally:
+            with self.cv:
+                self.completed = True
+                self.cv.notify_all()
 
     def wait(self):
         with self.cv:
             while not self.completed:
                 self.cv.wait()
-        if self.exception:
+        if self.exception is not None:
             raise self.exception
         return self.result
 
@@ -52,47 +52,57 @@ class _TaskRunner:
         self.running = False
         self.th = None
 
+    def _ensure_started_locked(self, daemon: bool = False):
+        if self.running and self.th is not None and self.th.is_alive():
+            return
+        self.running = True
+        self.logger.info("Starting task runner.")
+        self.th = threading.Thread(target=self._run, daemon=daemon)
+        self.th.start()
+        self.logger.info("Task runner started.")
+
     def post_task(self, fn) -> Task:
-        if not self.running or self.th is None or not self.th.is_alive():
-            self.start(daemon=True)
         task = Task(fn)
         with self.queue_cv:
+            self._ensure_started_locked(daemon=True)
             self.queue.put(task)
             self.queue_cv.notify()
             self.logger.info("Task sent to runner thread.")
         return task
 
     def start(self, daemon: bool = False):
-        self.running = True
-        self.logger.info("Starting task runner.")
-        self.th = threading.Thread(target=lambda: self._run(), daemon=daemon)
-        self.th.start()
-        self.logger.info("Task runner started.")
+        with self.queue_cv:
+            self._ensure_started_locked(daemon=daemon)
 
     def stop(self):
         self.logger.info("Stopping runner thread.")
         with self.queue_cv:
             self.running = False
-            self.queue_cv.notify()
-        if self.th is not None and self.th.is_alive():
-            self.th.join()
+            self.queue_cv.notify_all()
+            th = self.th
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join()
 
     def _run(self):
+        current = threading.current_thread()
         self.logger.info("Task runner running.")
-        with self.queue_cv:
-            while self.running:
+        while True:
+            with self.queue_cv:
+                while self.running and self.th is current and self.queue.empty():
+                    self.logger.info("No task")
+                    self.queue_cv.wait()
+                if not self.running or self.th is not current:
+                    break
                 try:
                     task = self.queue.get_nowait()
-                    self.logger.info("Handled task.")
-                    taskStart = time.time()
-                    task.run()
-                    self.logger.info(
-                        "Task handling duration: %ss", time.time() - taskStart
-                    )
                 except queue.Empty:
-                    self.logger.info("No task")
-                    pass
-                self.queue_cv.wait()
+                    continue
+            self.logger.info("Handled task.")
+            task_start = time.time()
+            task.run()
+            self.logger.info(
+                "Task handling duration: %ss", time.time() - task_start
+            )
         self.logger.info("Task runner stopped.")
 
 TaskRunner = _TaskRunner()

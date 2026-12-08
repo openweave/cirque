@@ -11,72 +11,78 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests verifying defect 5: two-home allocation and active server guards."""
+"""Unit tests verifying two-home allocation and active server guards."""
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from cirque.capabilities.bluetoothcapability import BlueToothCapability
 from cirque.capabilities.wificapability import WiFiCapability
+from cirque.common.isolated_runtime_dirs import isolate_virtual_runtime_dirs
 from cirque.home.home import CirqueHome
 
 
+def setUpModule():
+  unittest.addModuleCleanup(isolate_virtual_runtime_dirs())
+
+
 class TestTwoHomeAllocation(unittest.TestCase):
-  """Tests for defect 5: preserve BLE_ADAPTS_LIST and WIFI_STATIONS_LIST across active homes."""
+  """Verifies BLE_ADAPTS_LIST and WIFI_STATIONS_LIST persist across active homes."""
 
   def setUp(self):
     super().setUp()
+    BlueToothCapability.stop_virtual_server()
+    WiFiCapability.stop_virtual_server()
     getattr(CirqueHome, '_ACTIVE_HOMES', set()).clear()
     BlueToothCapability.BLE_ADAPTS_LIST.clear()
     WiFiCapability.WIFI_STATIONS_LIST.clear()
-    BlueToothCapability._SHARED_VIRTUAL_SERVER = None
-    WiFiCapability._SHARED_VIRTUAL_SERVER = None
 
   def tearDown(self):
+    for home in list(getattr(CirqueHome, '_ACTIVE_HOMES', set())):
+      home.destroy_home()
+    BlueToothCapability.stop_virtual_server()
+    WiFiCapability.stop_virtual_server()
     getattr(CirqueHome, '_ACTIVE_HOMES', set()).clear()
     BlueToothCapability.BLE_ADAPTS_LIST.clear()
     WiFiCapability.WIFI_STATIONS_LIST.clear()
-    BlueToothCapability._SHARED_VIRTUAL_SERVER = None
-    WiFiCapability._SHARED_VIRTUAL_SERVER = None
     super().tearDown()
 
   @patch('docker.from_env')
   def test_two_home_allocation_preserves_lists(self, mock_docker):
-    """Verifies creating home2 while home1 is active does not clear capability lists."""
+    """Verifies real BlueToothCapability/WiFiCapability allocation across 2 homes."""
+    del mock_docker
     home1 = CirqueHome(home_id='home1')
     home1.create_home([])
 
-    # Simulate home1 allocating an adapter and station
-    BlueToothCapability.BLE_ADAPTS_LIST.append('hci0')
-    WiFiCapability.WIFI_STATIONS_LIST.append('wifi0')
+    # Exercise real capability allocation in home1.
+    bt1 = home1._make_capability('Bluetooth', {'use_virtual_bt_tcp': True})
+    wifi1 = home1._make_capability('WiFi', {'use_virtual_wifi_tcp': True})
+    self.assertEqual(bt1.ble_adapt, 'hci0')
+    self.assertEqual(wifi1.station_id, 'wifi0')
+    self.assertEqual(BlueToothCapability.BLE_ADAPTS_LIST, ['hci0'])
+    self.assertEqual(WiFiCapability.WIFI_STATIONS_LIST, ['wifi0'])
 
-    # Now create home2 while home1 is still active
+    # Create home2 while home1 is still active; allocations must NOT be wiped.
     home2 = CirqueHome(home_id='home2')
     home2.create_home([])
-
-    # Verify home1's allocations were NOT wiped out
     self.assertIn('hci0', BlueToothCapability.BLE_ADAPTS_LIST)
     self.assertIn('wifi0', WiFiCapability.WIFI_STATIONS_LIST)
 
-    # Simulate home2 allocating its adapter/station
-    idx_bt = 0
-    while f'hci{idx_bt}' in BlueToothCapability.BLE_ADAPTS_LIST:
-      idx_bt += 1
-    BlueToothCapability.BLE_ADAPTS_LIST.append(f'hci{idx_bt}')
-
-    idx_wifi = 0
-    while f'wifi{idx_wifi}' in WiFiCapability.WIFI_STATIONS_LIST:
-      idx_wifi += 1
-    WiFiCapability.WIFI_STATIONS_LIST.append(f'wifi{idx_wifi}')
-
+    # Exercise real capability allocation in home2 -> must receive hci1 & wifi1.
+    bt2 = home2._make_capability('Bluetooth', {'use_virtual_bt_tcp': True})
+    wifi2 = home2._make_capability('WiFi', {'use_virtual_wifi_tcp': True})
+    self.assertEqual(bt2.ble_adapt, 'hci1')
+    self.assertEqual(wifi2.station_id, 'wifi1')
     self.assertEqual(BlueToothCapability.BLE_ADAPTS_LIST, ['hci0', 'hci1'])
     self.assertEqual(WiFiCapability.WIFI_STATIONS_LIST, ['wifi0', 'wifi1'])
 
-    # Destroy both homes
+    # Destroy both homes and stop shared virtual servers.
     home1.destroy_home()
     home2.destroy_home()
+    BlueToothCapability.stop_virtual_server()
+    WiFiCapability.stop_virtual_server()
 
-    # Creating home3 after all active homes destroyed should safely clear lists
+    # Creating home3 after all active homes and servers stopped clears lists.
     home3 = CirqueHome(home_id='home3')
     home3.create_home([])
     self.assertEqual(len(BlueToothCapability.BLE_ADAPTS_LIST), 0)
@@ -85,10 +91,12 @@ class TestTwoHomeAllocation(unittest.TestCase):
 
   @patch('docker.from_env')
   def test_active_virtual_server_prevents_clearing(self, mock_docker):
-    """Verifies active virtual server prevents create_home from clearing lists."""
-    BlueToothCapability.BLE_ADAPTS_LIST.append('hci0')
-    WiFiCapability.WIFI_STATIONS_LIST.append('wifi0')
-    BlueToothCapability._SHARED_VIRTUAL_SERVER = MagicMock()
+    """Verifies active virtual BT/Wi-Fi servers prevent create_home from clearing."""
+    del mock_docker
+    bt_cap = BlueToothCapability(use_virtual_bt_tcp=True)
+    wifi_cap = WiFiCapability(use_virtual_wifi_tcp=True)
+    self.assertEqual(bt_cap.ble_adapt, 'hci0')
+    self.assertEqual(wifi_cap.station_id, 'wifi0')
 
     home = CirqueHome(home_id='home_with_server')
     home.create_home([])

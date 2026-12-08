@@ -268,14 +268,25 @@ class TestDockerTransport(unittest.TestCase):
         fake_container, sock_path, stop_wpa=True, timeout_s=0.2
     )
     self.assertGreater(len(fake_container.commands), 1)
-    self.assertTrue(
-        any('killall -9 wpa_supplicant' in c for c in fake_container.commands)
+    self.assertIn(
+        ['sh', '-c', 'killall -9 wpa_supplicant >/dev/null 2>&1 || true'],
+        fake_container.commands,
     )
     self.assertTrue(
         any(
-            'chmod 0777 /run/dbus/system_bus_socket' in c
+            isinstance(c, str) and 'chmod 0777 /run/dbus/system_bus_socket' in c
             for c in fake_container.commands
         )
+    )
+
+    # Verify stop_wpa=False does not invoke killall.
+    fake_no_wpa = FakeContainer()
+    docker_transport.prepare_container_dbus_socket(
+        fake_no_wpa, sock_path, stop_wpa=False, timeout_s=0.2
+    )
+    self.assertNotIn(
+        ['sh', '-c', 'killall -9 wpa_supplicant >/dev/null 2>&1 || true'],
+        fake_no_wpa.commands,
     )
 
     # Verify None container handles cleanly without error

@@ -169,7 +169,9 @@ def prepare_container_dbus_socket(
           f'echo hostuser:x:{uid}:{gid}:host:/tmp:/bin/sh >> /etc/passwd"'
       )
       if stop_wpa:
-        exec_run('killall -9 wpa_supplicant >/dev/null 2>&1 || true')
+        exec_run(
+            ['sh', '-c', 'killall -9 wpa_supplicant >/dev/null 2>&1 || true']
+        )
     wait_for_socket_file(sock_path, timeout_s=timeout_s)
     if callable(exec_run):
       exec_run('chmod 0777 /run/dbus/system_bus_socket')
