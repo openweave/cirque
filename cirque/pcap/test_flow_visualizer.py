@@ -541,6 +541,56 @@ class ThreadCaptureTest(FlowVisualizerTestBase):
     )
     self.assertTrue(events[2].details['wpan_decrypted'])
 
+  def test_mle_decoder_handles_truncated_headers_and_tlvs_safely(self):
+    ctx = fv.ThreadDecodeContext(
+        network_key=bytes.fromhex('00112233445566778899aabbccddeeff')
+    )
+    # 1-byte unencrypted MLE (0xff with no command byte) must not raise.
+    self.assertIsNone(fv._decode_mle(b'\xff', {}, ctx))
+    # 2-byte unencrypted MLE decodes cleanly.
+    self.assertEqual(
+        fv._decode_mle(b'\xff\x10', {}, ctx), {'command': 'Discovery Request'}
+    )
+    # Truncated IPv6 address bytes must not raise IndexError.
+    short_ip_lowpan = {'src_ip6_bytes': b'\xfe\x80', 'dst_ip6_bytes': b'\xff'}
+    secured_hdr = b'\x00\x15' + b'\x00' * 14
+    self.assertEqual(
+        fv._decode_mle(secured_hdr, short_ip_lowpan, ctx),
+        {'command': 'Secured'},
+    )
+    # Decrypted MLE payload with truncated Source Address TLV and truncated
+    # extended-length TLV must break cleanly without struct.error.
+    if fv.AESCCM is not None:
+      src_ip = bytes.fromhex('fe80000000000000723d7f13cf1772ba')
+      dst_ip = bytes.fromhex('ff020000000000000000000000000001')
+      sender = bytes([src_ip[8] ^ 0x02]) + src_ip[9:16]
+      aux = struct.pack('<BI', 0x15, 1) + struct.pack('>IB', 0, 1)
+      mle_key, _ = ctx.keys(0)
+      nonce = sender + struct.pack('>IB', 1, 5)
+      aad = src_ip + dst_ip + aux
+      lowpan = {'src_ip6_bytes': src_ip, 'dst_ip6_bytes': dst_ip}
+      for bad_plain in (
+          b'\x04\x00\x02',  # Source Address TLV missing 2-byte RLOC16
+          b'\x04\x00\x02\xab',  # Source Address TLV with only 1 byte
+          b'\x04\x01\xff\x00',  # Extended TLV missing 2nd length byte
+          b'\x04\x01\xff\x00\x20\xaa',  # Extended TLV exceeds buffer
+      ):
+        ct_and_mic = fv.AESCCM(mle_key, tag_length=4).encrypt(
+            nonce, bad_plain, aad
+        )
+        udp = b'\x00' + aux + ct_and_mic
+        res = fv._decode_mle(udp, lowpan, ctx)
+        self.assertIsNotNone(res)
+        self.assertEqual(res['command'], 'Advertisement')
+        self.assertNotIn('rloc16', res)
+
+  def test_dissect_pcap_directory_skips_oversized_incl_len_without_oom(self):
+    bad_pcap = os.path.join(self.temp_dir, 'wifi_corrupt.pcap')
+    with open(bad_pcap, 'wb') as f:
+      f.write(struct.pack('<IHHiIII', 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+      f.write(struct.pack('<IIII', 1700000000, 0, 0xFFFFFFFF, 0xFFFFFFFF))
+    self.assertEqual(fv.dissect_pcap_directory(self.temp_dir), [])
+
   def test_eth_pcap_ipv6_udp_dissected(self):
     eth_hdr = bytes.fromhex('3333000000fb0242fd00000186dd')
     ipv6_hdr = (
@@ -633,9 +683,10 @@ class ThreadKeysTest(FlowVisualizerTestBase):
     self.assertEqual(loaded['mesh_local_prefix'].hex(), 'fddead00beef0000')
 
   def test_parse_ot_ctl_output(self):
+    test_key = '00112233445566778899aabbccddeeff'
     raw = (
         f'{DATASET_TLVS}\r\nDone\r\n'
-        'Network Key: 00112233445566778899aabbccddeeff\r\nDone\r\n'
+        f'Network Key: {test_key}\r\nDone\r\n'
     )
     parsed = thread_keys.parse_ot_ctl_output(raw)
     self.assertEqual(parsed['network_key'], '00112233445566778899aabbccddeeff')

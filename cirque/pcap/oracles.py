@@ -38,6 +38,7 @@ __all__ = [
     'DLT_EN10MB',
     'DLT_IEEE802_15_4',
     'DLT_IEEE802_15_4_NOFCS',
+    'MAX_PCAP_PACKET_LEN',
     'MLE_CMD_ADVERTISEMENT',
     'MLE_CMD_CHILD_ID_REQUEST',
     'MLE_CMD_CHILD_ID_RESPONSE',
@@ -64,6 +65,7 @@ DLT_IEEE802_15_4_NOFCS = 230
 
 _PCAP_MAGIC_LE = b'\xd4\xc3\xb2\xa1'
 _PCAP_MAGIC_BE = b'\xa1\xb2\xc3\xd4'
+MAX_PCAP_PACKET_LEN = 16 * 1024 * 1024
 
 
 def iter_pcap_records_with_ts(path: str) -> Iterator[Tuple[int, float, bytes]]:
@@ -78,12 +80,22 @@ def iter_pcap_records_with_ts(path: str) -> Iterator[Tuple[int, float, bytes]]:
       endian = '>'
     else:
       raise ValueError(f'{path}: not a classic pcap file')
-    linktype = struct.unpack(endian + 'I', hdr[20:24])[0]
+    snaplen, linktype = struct.unpack(endian + 'II', hdr[16:24])
+    max_pkt_len = (
+        min(snaplen, MAX_PCAP_PACKET_LEN)
+        if snaplen > 0
+        else MAX_PCAP_PACKET_LEN
+    )
     while True:
       rec = f.read(16)
       if len(rec) < 16:
         return
       ts_sec, ts_usec, incl_len, _ = struct.unpack(endian + 'IIII', rec)
+      if incl_len > max_pkt_len:
+        raise ValueError(
+            f'{path}: packet length {incl_len} exceeds maximum allowed '
+            f'{max_pkt_len}'
+        )
       data = f.read(incl_len)
       if len(data) < incl_len:
         return

@@ -33,6 +33,7 @@ from cirque.capabilities.pcapcapability import (
     PcapWriter,
 )
 from cirque.pcap import flow_visualizer as fv
+from cirque.protocols.matter import icd
 from cirque.protocols.matter import session as ms
 
 I2R_KEY = bytes.fromhex('5eded244e5532b3cdc23409dbad052d2')
@@ -382,6 +383,102 @@ class UdpCaptureTest(unittest.TestCase):
       self.assertEqual(event.details['matter_session_type'], 'CASE')
     finally:
       shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class IcdCheckInTest(unittest.TestCase):
+  """Regression tests for SecureChannel::ICD_CheckIn header & bounds parsing."""
+
+  @staticmethod
+  def _build_checkin(
+      app_payload: bytes,
+      ex_flags: int = 0x00,
+      vendor_id: int = 0x0000,
+      protocol_id: int = 0x0000,
+      opcode: int = 0x50,
+      ack_counter: int = None,
+      secured_ext: bytes = None,
+      counter: int = 42,
+      source_node_id: int = 0x0102030405060708,
+  ) -> bytes:
+    msg_flags = 0x04  # source node ID present
+    hdr = struct.pack('<BHBI', msg_flags, 0, 0, counter)
+    hdr += struct.pack('<Q', source_node_id)
+    exch = struct.pack('<BBH', ex_flags, opcode, 0x2222)
+    if ex_flags & 0x10:
+      exch += struct.pack('<H', vendor_id)
+    exch += struct.pack('<H', protocol_id)
+    if ack_counter is not None:
+      exch += struct.pack('<I', ack_counter)
+    if secured_ext is not None:
+      exch += struct.pack('<H', len(secured_ext)) + secured_ext
+    return hdr + exch + app_payload
+
+  def test_minimum_33_byte_empty_app_data_checkin_accepted(self):
+    payload = bytes(range(33))  # 13B nonce + 4B counter + 16B MIC
+    parsed = icd.parse_matter_icd_checkin(self._build_checkin(payload))
+    self.assertIsNotNone(parsed)
+    self.assertEqual(parsed['payload_len'], 33)
+    self.assertEqual(parsed['nonce_hex'], payload[:13].hex())
+    self.assertEqual(parsed['msg_counter'], 42)
+    self.assertEqual(parsed['exchange_id'], 0x2222)
+
+  def test_34_byte_checkin_with_one_byte_app_data_accepted(self):
+    payload = bytes(range(34))
+    parsed = icd.parse_matter_icd_checkin(self._build_checkin(payload))
+    self.assertIsNotNone(parsed)
+    self.assertEqual(parsed['payload_len'], 34)
+    self.assertEqual(parsed['nonce_hex'], payload[:13].hex())
+
+  def test_32_byte_checkin_rejected(self):
+    payload = bytes(range(32))
+    self.assertIsNone(icd.parse_matter_icd_checkin(self._build_checkin(payload)))
+
+  def test_secured_extensions_0x08_skipped_cleanly(self):
+    payload = bytes(range(10, 43))  # 33 bytes
+    ext_bytes = b'\xAA\xBB\xCC\xDD\xEE'
+    raw = self._build_checkin(
+        payload, ex_flags=0x08, secured_ext=ext_bytes
+    )
+    parsed = icd.parse_matter_icd_checkin(raw)
+    self.assertIsNotNone(parsed)
+    self.assertEqual(parsed['payload_len'], 33)
+    self.assertEqual(parsed['nonce_hex'], payload[:13].hex())
+
+    # Truncated secured extension length or body must be rejected cleanly.
+    truncated_len = self._build_checkin(b'', ex_flags=0x08) + b'\x01'
+    self.assertIsNone(icd.parse_matter_icd_checkin(truncated_len))
+    truncated_body = (
+        self._build_checkin(b'', ex_flags=0x08)
+        + struct.pack('<H', 10)
+        + b'\x00' * 4
+    )
+    self.assertIsNone(icd.parse_matter_icd_checkin(truncated_body))
+
+  def test_exchange_flag_0x20_not_treated_as_secured_extension(self):
+    payload = bytes(range(20, 53))  # 33 bytes
+    raw = self._build_checkin(payload, ex_flags=0x20)
+    parsed = icd.parse_matter_icd_checkin(raw)
+    self.assertIsNotNone(parsed)
+    self.assertEqual(parsed['payload_len'], 33)
+    self.assertEqual(parsed['nonce_hex'], payload[:13].hex())
+
+  def test_ack_counter_skip_and_truncation_bounds(self):
+    payload = bytes(range(33))
+    raw = self._build_checkin(
+        payload,
+        ex_flags=0x02 | 0x08 | 0x10,
+        vendor_id=0x0000,
+        ack_counter=999,
+        secured_ext=b'\x01\x02\x03',
+    )
+    parsed = icd.parse_matter_icd_checkin(raw)
+    self.assertIsNotNone(parsed)
+    self.assertEqual(parsed['payload_len'], 33)
+    self.assertEqual(parsed['nonce_hex'], payload[:13].hex())
+
+    # Truncated ACK counter (ex_flags & 0x02 with < 4 trailing bytes).
+    truncated_ack = self._build_checkin(b'\x01\x02', ex_flags=0x02)
+    self.assertIsNone(icd.parse_matter_icd_checkin(truncated_ack))
 
 
 if __name__ == '__main__':

@@ -871,6 +871,8 @@ def _decode_lowpan(
       pos = 2 if flags & 0x0F == 0x0F else 1
       orig_len = 2 if flags & 0x20 else 8
       final_len = 2 if flags & 0x10 else 8
+      if pos + orig_len + final_len > len(payload):
+        return info
       mac_src = payload[pos : pos + orig_len]
       mac_dst = payload[pos + orig_len : pos + orig_len + final_len]
       pos += orig_len + final_len
@@ -904,13 +906,19 @@ def _decode_lowpan(
           return bytes(16)
         prefix = mesh_local_prefix if ci == 0 else None
       if mode == 0:
+        if pos + 16 > len(payload):
+          raise IndexError('truncated 6LoWPAN inline IPv6 address')
         addr = payload[pos : pos + 16]
         pos += 16
         return addr
       if mode == 1:
+        if pos + 8 > len(payload):
+          raise IndexError('truncated 6LoWPAN 64-bit IID')
         iid = payload[pos : pos + 8]
         pos += 8
       elif mode == 2:
+        if pos + 2 > len(payload):
+          raise IndexError('truncated 6LoWPAN 16-bit IID')
         iid = bytes.fromhex('000000fffe00') + payload[pos : pos + 2]
         pos += 2
       else:
@@ -924,10 +932,14 @@ def _decode_lowpan(
         dst = None
         pos += 6
       elif dam == 0:
+        if pos + 16 > len(payload):
+          raise IndexError('truncated 6LoWPAN multicast address')
         dst = payload[pos : pos + 16]
         pos += 16
       else:
         inline = {1: 6, 2: 4, 3: 1}[dam]
+        if pos + inline > len(payload):
+          raise IndexError('truncated 6LoWPAN compressed multicast address')
         data = payload[pos : pos + inline]
         pos += inline
         dst = bytearray(16)
@@ -994,6 +1006,8 @@ def _decode_mle(
   if not udp:
     return None
   if udp[0] == 255:
+    if len(udp) < 2:
+      return None
     return {'command': _MLE_COMMANDS.get(udp[1], f'0x{udp[1]:02x}')}
   if udp[0] != 0 or len(udp) < 16:
     return None
@@ -1006,7 +1020,13 @@ def _decode_mle(
   key_list = ctx.key_candidates(key_sequence)
   src_ip = lowpan.get('src_ip6_bytes')
   dst_ip = lowpan.get('dst_ip6_bytes')
-  if not key_list or not src_ip or not dst_ip:
+  if (
+      not key_list
+      or not src_ip
+      or not dst_ip
+      or len(src_ip) != 16
+      or len(dst_ip) != 16
+  ):
     return {'command': 'Secured'}
   sender = bytes([src_ip[8] ^ 0x02]) + src_ip[9:16]
   plain = None
@@ -1030,11 +1050,19 @@ def _decode_mle(
   pos = 1
   while pos + 2 <= len(plain):
     tlv_type, tlv_len = plain[pos], plain[pos + 1]
+    hdr_len = 2
+    if tlv_len == 0xFF:
+      if pos + 4 > len(plain):
+        break
+      tlv_len = struct.unpack_from('>H', plain, pos + 2)[0]
+      hdr_len = 4
+    if pos + hdr_len + tlv_len > len(plain):
+      break
     if tlv_type == 0 and tlv_len == 2:  # Source Address TLV
-      rloc16 = struct.unpack_from('>H', plain, pos + 2)[0]
+      rloc16 = struct.unpack_from('>H', plain, pos + hdr_len)[0]
       ctx.short_to_ext[rloc16] = sender
       info['rloc16'] = f'0x{rloc16:04x}'
-    pos += 2 + tlv_len
+    pos += hdr_len + tlv_len
   return info
 
 
@@ -2787,7 +2815,7 @@ def generate_flow_html(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{html.escape(title)}</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.tailwindcss.com" referrerpolicy="no-referrer"></script>
   <style>
     /* Fallback tokens on body so SVG fills never resolve to #000000 */
     body {{

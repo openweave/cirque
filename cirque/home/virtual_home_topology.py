@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import logging
 import os
 import re
+import shlex
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -117,7 +118,10 @@ for _ in range(300):
 
 # Generic Thread End Device joiner helper script.
 THREAD_JOINER_ATTACH_HELPER = r'''
-import glob, os, re, socket, struct, subprocess, sys, time
+import glob, os, re, shlex, socket, struct, subprocess, sys, time
+
+END_DEVICE_WPAN_IP = os.environ.get("CIRQUE_END_DEVICE_WPAN_IP", "fd11:33::2/64")
+TBR_CONTROL_ADDR = os.environ.get("CIRQUE_TBR_CONTROL_ADDR", "fd11:33::1")
 
 def sh(cmd):
   try:
@@ -209,8 +213,8 @@ for _ in range(300):
 
 st = sh("ot-ctl state")
 if any(s in st for s in ("child", "router", "leader")):
-  sh("ip -6 addr replace fd11:33::2/64 dev wpan0 nodad")
-  sh("ip -6 route replace fd11:22::/64 via fd11:33::1 dev wpan0")
+  sh(f"ip -6 addr replace {shlex.quote(END_DEVICE_WPAN_IP)} dev wpan0 nodad")
+  sh(f"ip -6 route replace fd11:22::/64 via {shlex.quote(TBR_CONTROL_ADDR)} dev wpan0")
   sh("ip -6 route replace fdde:ad00:beef:0::/64 dev wpan0")
   print("Configured wpan0 IPv6 and routes", flush=True)
 
@@ -254,13 +258,13 @@ if any(s in st for s in ("child", "router", "leader")):
         break
         
   if not ip6:
-    ip6 = "fd11:33::2"
+    ip6 = END_DEVICE_WPAN_IP.split("/", 1)[0]
     
   print(f"[SRP-Shim] Registering SRP for {instance_name} with IP {ip6}", flush=True)
-  sh(f"ot-ctl srp client host name {instance_name}")
-  sh(f"ot-ctl srp client host address {ip6}")
+  sh(f"ot-ctl srp client host name {shlex.quote(instance_name)}")
+  sh(f"ot-ctl srp client host address {shlex.quote(ip6)}")
   # Use hardcoded TTLs and service string like in original shim
-  sh(f"ot-ctl srp client service add {instance_name} _matter._tcp 5540 0 0 075349493D353030075341493D33303003543D31")
+  sh(f"ot-ctl srp client service add {shlex.quote(instance_name)} _matter._tcp 5540 0 0 075349493D353030075341493D33303003543D31")
   sh("ot-ctl srp client autostart enable")
   print("[SRP-Shim] SRP registration requested", flush=True)
   
@@ -270,83 +274,140 @@ if any(s in st for s in ("child", "router", "leader")):
 
 # Generic ThreadBorderRouter proxy helper script.
 THREAD_BORDER_ROUTER_PROXY_HELPER = r'''
-import os, select, socket, subprocess, sys, time
+import ipaddress, os, re, select, socket, subprocess, sys, time
+from xml.sax.saxutils import escape as xml_escape
 
 CONTROL_PORT = int(os.environ.get("CIRQUE_TBR_CONTROL_PORT", 5541))
 SERVICE_PORT = int(os.environ.get("CIRQUE_TBR_SERVICE_PORT", 5540))
 DEFAULT_TARGET_IP = os.environ.get("CIRQUE_TBR_TARGET_IP", "fd11:33::2")
 DEFAULT_TARGET_PORT = int(os.environ.get("CIRQUE_TBR_TARGET_PORT", 5540))
+AVAHI_SERVICES_DIR = os.environ.get("CIRQUE_AVAHI_SERVICES_DIR", "/etc/avahi/services")
 
-target_endpoint = (DEFAULT_TARGET_IP, DEFAULT_TARGET_PORT)
-client_endpoint = None
+_INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SERVICE_TYPE_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
 
-def publish_avahi_service(instance_name, service_type="_matter._tcp", port=5540):
+def normalize_ip(addr_str):
+  ip_obj = ipaddress.ip_address(str(addr_str).split("%", 1)[0])
+  if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+    return ip_obj.ipv4_mapped
+  return ip_obj
+
+def same_ip(addr_a, addr_b):
   try:
-    os.makedirs("/etc/avahi/services", exist_ok=True)
-    xml_content = f"""<?xml version="1.0" standalone='no'?>
+    return normalize_ip(addr_a) == normalize_ip(addr_b)
+  except ValueError:
+    return False
+
+def validate_registration(instance_name, target_ip, target_port, service_type="_matter._tcp"):
+  if not isinstance(instance_name, str) or not _INSTANCE_NAME_RE.match(instance_name):
+    raise ValueError(f"Invalid instance_name: {instance_name!r}")
+  if not isinstance(service_type, str) or not _SERVICE_TYPE_RE.match(service_type):
+    raise ValueError(f"Invalid service_type: {service_type!r}")
+  if not isinstance(target_ip, str) or "%" in target_ip:
+    raise ValueError(f"Invalid target_ip: {target_ip!r}")
+  parsed_ip = ipaddress.ip_address(target_ip)
+  if isinstance(target_port, bool):
+    raise ValueError(f"Invalid target_port: {target_port!r}")
+  port_int = int(target_port)
+  if not (1 <= port_int <= 65535):
+    raise ValueError(f"Invalid target_port: {target_port!r}")
+  return instance_name, str(parsed_ip), port_int, service_type
+
+def publish_avahi_service(instance_name, service_type="_matter._tcp", port=5540, services_dir=None):
+  if not isinstance(instance_name, str) or not _INSTANCE_NAME_RE.match(instance_name):
+    raise ValueError(f"Invalid instance_name: {instance_name!r}")
+  if not isinstance(service_type, str) or not _SERVICE_TYPE_RE.match(service_type):
+    raise ValueError(f"Invalid service_type: {service_type!r}")
+  if isinstance(port, bool):
+    raise ValueError(f"Invalid port: {port!r}")
+  port_int = int(port)
+  if not (1 <= port_int <= 65535):
+    raise ValueError(f"Invalid port: {port!r}")
+  base_dir = services_dir or AVAHI_SERVICES_DIR
+  os.makedirs(base_dir, exist_ok=True)
+  real_base = os.path.realpath(base_dir)
+  svc_path = os.path.join(real_base, f"tbr_{instance_name}.service")
+  real_svc = os.path.realpath(svc_path)
+  if os.path.dirname(real_svc) != real_base:
+    raise ValueError(f"Refusing to write service file outside {real_base}: {real_svc}")
+  safe_name = xml_escape(instance_name)
+  safe_type = xml_escape(service_type)
+  xml_content = f"""<?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
-  <name replace-wildcards="yes">{instance_name}</name>
+  <name replace-wildcards="yes">{safe_name}</name>
   <service>
-    <type>{service_type}</type>
-    <port>{port}</port>
+    <type>{safe_type}</type>
+    <port>{port_int}</port>
   </service>
 </service-group>
 """
-    svc_path = f"/etc/avahi/services/tbr_{instance_name}.service"
-    with open(svc_path, "w", encoding="utf-8") as f:
-      f.write(xml_content)
-    subprocess.run("avahi-daemon -r || killall -HUP avahi-daemon || true", shell=True, check=False)
-    print(f"Published Avahi service {instance_name} ({service_type}) on port {port}", flush=True)
-  except Exception as e:
-    print(f"Failed to publish Avahi service: {e}", flush=True)
-
-ctrl_sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-try:
-  ctrl_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-except (AttributeError, OSError) as e:
-  sys.stderr.write(f"Note: setsockopt IPV6_V6ONLY ignored: {e}\n")
-ctrl_sock.bind(("::", CONTROL_PORT))
-
-data_sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-try:
-  data_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-except (AttributeError, OSError) as e:
-  sys.stderr.write(f"Note: setsockopt IPV6_V6ONLY ignored: {e}\n")
-data_sock.bind(("::", SERVICE_PORT))
-
-print(f"ThreadBorderRouter Proxy Helper started on ports {CONTROL_PORT} and {SERVICE_PORT}", flush=True)
-sockets = [ctrl_sock, data_sock]
-
-while True:
+  with open(real_svc, "w", encoding="utf-8") as f:
+    f.write(xml_content)
   try:
-    readable, _, _ = select.select(sockets, [], [], 1.0)
-    for s in readable:
-      if s is ctrl_sock:
-        data, addr = ctrl_sock.recvfrom(4096)
-        text = data.decode("utf-8", "replace").strip()
-        print(f"Control packet from {addr}: {text}", flush=True)
-        if text.startswith("REGISTER"):
+    res = subprocess.run(["avahi-daemon", "-r"], check=False)
+    if res.returncode != 0:
+      subprocess.run(["killall", "-HUP", "avahi-daemon"], check=False)
+  except OSError:
+    pass
+  print(f"Published Avahi service {instance_name} ({service_type}) on port {port_int}", flush=True)
+  return real_svc
+
+def main():
+  target_endpoint = (DEFAULT_TARGET_IP, DEFAULT_TARGET_PORT)
+  client_endpoint = None
+
+  ctrl_sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+  try:
+    ctrl_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+  except (AttributeError, OSError) as e:
+    sys.stderr.write(f"Note: setsockopt IPV6_V6ONLY ignored: {e}\n")
+  ctrl_sock.bind(("::", CONTROL_PORT))
+
+  data_sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+  try:
+    data_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+  except (AttributeError, OSError) as e:
+    sys.stderr.write(f"Note: setsockopt IPV6_V6ONLY ignored: {e}\n")
+  data_sock.bind(("::", SERVICE_PORT))
+
+  print(f"ThreadBorderRouter Proxy Helper started on ports {CONTROL_PORT} and {SERVICE_PORT}", flush=True)
+  sockets = [ctrl_sock, data_sock]
+
+  while True:
+    try:
+      readable, _, _ = select.select(sockets, [], [], 1.0)
+      for s in readable:
+        if s is ctrl_sock:
+          data, addr = ctrl_sock.recvfrom(4096)
+          text = data.decode("utf-8", "replace").strip()
+          print(f"Control packet from {addr}: {text}", flush=True)
           parts = text.split()
-          if len(parts) >= 4:
-            inst = parts[1]
-            tip = parts[2]
-            tport = int(parts[3])
+          if parts and parts[0] == "REGISTER" and len(parts) >= 4:
             stype = parts[4] if len(parts) > 4 else "_matter._tcp"
-            target_endpoint = (tip, tport)
-            publish_avahi_service(inst, service_type=stype, port=SERVICE_PORT)
-      elif s is data_sock:
-        data, addr = data_sock.recvfrom(65535)
-        sender_ip = addr[0]
-        if sender_ip == target_endpoint[0] or sender_ip.endswith(target_endpoint[0]):
-          if client_endpoint is not None:
-            data_sock.sendto(data, client_endpoint)
-        else:
-          client_endpoint = addr
-          data_sock.sendto(data, target_endpoint)
-  except Exception as e:
-    print(f"Proxy helper error: {e}", flush=True)
-    time.sleep(0.5)
+            try:
+              inst, tip, tport, stype = validate_registration(
+                  parts[1], parts[2], parts[3], stype
+              )
+              publish_avahi_service(inst, service_type=stype, port=SERVICE_PORT)
+              target_endpoint = (tip, tport)
+            except (ValueError, OSError) as err:
+              print(f"Rejected REGISTER packet: {err}", flush=True)
+        elif s is data_sock:
+          data, addr = data_sock.recvfrom(65535)
+          sender_ip = addr[0]
+          if same_ip(sender_ip, target_endpoint[0]):
+            if client_endpoint is not None:
+              data_sock.sendto(data, client_endpoint)
+          else:
+            client_endpoint = addr
+            data_sock.sendto(data, target_endpoint)
+    except Exception as e:
+      print(f"Proxy helper error: {e}", flush=True)
+      time.sleep(0.5)
+
+if __name__ == "__main__":
+  main()
 '''
 
 
@@ -748,7 +809,7 @@ class VirtualHomeTopology:
             enable_thread=True,
             custom_capabilities=['Thread', 'WiFi', 'TrafficControl'],
             rcp_mode=True,
-            wifi_auto_connect=True,
+            wifi_auto_connect=wifi_auto_connect,
         ),
         VirtualHomeNodeSpec(
             name='matter_device',
@@ -813,11 +874,27 @@ class VirtualHomeTopology:
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl thread stop || true')
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl dataset init new')
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl dataset activetimestamp 1')
-    cls._exec_in_node(cirque_home, tbr_id, f'ot-ctl dataset channel {channel}')
-    cls._exec_in_node(cirque_home, tbr_id, f'ot-ctl dataset panid {pan_id}')
-    cls._exec_in_node(cirque_home, tbr_id, f'ot-ctl dataset extpanid {ext_pan_id}')
-    cls._exec_in_node(cirque_home, tbr_id, f'ot-ctl dataset networkkey {network_key}')
-    cls._exec_in_node(cirque_home, tbr_id, f'ot-ctl dataset meshlocalprefix {mesh_local_prefix}')
+    cls._exec_in_node(
+        cirque_home, tbr_id, f'ot-ctl dataset channel {shlex.quote(str(channel))}'
+    )
+    cls._exec_in_node(
+        cirque_home, tbr_id, f'ot-ctl dataset panid {shlex.quote(str(pan_id))}'
+    )
+    cls._exec_in_node(
+        cirque_home,
+        tbr_id,
+        f'ot-ctl dataset extpanid {shlex.quote(str(ext_pan_id))}',
+    )
+    cls._exec_in_node(
+        cirque_home,
+        tbr_id,
+        f'ot-ctl dataset networkkey {shlex.quote(str(network_key))}',
+    )
+    cls._exec_in_node(
+        cirque_home,
+        tbr_id,
+        f'ot-ctl dataset meshlocalprefix {shlex.quote(str(mesh_local_prefix))}',
+    )
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl dataset networkname CirqueTBR')
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl dataset commit active')
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl ifconfig up')
@@ -826,11 +903,19 @@ class VirtualHomeTopology:
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl state leader')
     time.sleep(1.0)
 
-    cls._exec_in_node(cirque_home, tbr_id, f'ot-ctl prefix add {on_mesh_prefix} paros med')
+    cls._exec_in_node(
+        cirque_home,
+        tbr_id,
+        f'ot-ctl prefix add {shlex.quote(str(on_mesh_prefix))} paros med',
+    )
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl route add fd11:22::/64 s med')
     cls._exec_in_node(cirque_home, tbr_id, 'ot-ctl netdata register')
 
-    cls._exec_in_node(cirque_home, tbr_id, f'ip -6 addr replace {tbr_wpan_ip} dev wpan0 nodad')
+    cls._exec_in_node(
+        cirque_home,
+        tbr_id,
+        f'ip -6 addr replace {shlex.quote(str(tbr_wpan_ip))} dev wpan0 nodad',
+    )
     cls._exec_in_node(cirque_home, tbr_id, 'ip -6 route replace fd11:22::/64 dev wlan0 || true')
 
     return cls.get_thread_active_dataset(cirque_home, tbr_id)
@@ -887,9 +972,11 @@ class VirtualHomeTopology:
     ).decode('ascii')
     cmd = (
         'kill -9 $(cat /tmp/tbr_proxy.pid 2>/dev/null) 2>/dev/null || true; '
-        f'echo "{b64_proxy}" | base64 -d > /tmp/tbr_proxy_helper.py && '
-        f'CIRQUE_TBR_CONTROL_PORT={control_port} CIRQUE_TBR_SERVICE_PORT={service_port} '
-        f'CIRQUE_TBR_TARGET_IP={default_target_ip} CIRQUE_TBR_TARGET_PORT={service_port} '
+        f'echo {shlex.quote(b64_proxy)} | base64 -d > /tmp/tbr_proxy_helper.py && '
+        f'CIRQUE_TBR_CONTROL_PORT={shlex.quote(str(control_port))} '
+        f'CIRQUE_TBR_SERVICE_PORT={shlex.quote(str(service_port))} '
+        f'CIRQUE_TBR_TARGET_IP={shlex.quote(str(default_target_ip))} '
+        f'CIRQUE_TBR_TARGET_PORT={shlex.quote(str(service_port))} '
         'nohup python3 /tmp/tbr_proxy_helper.py >/tmp/tbr_proxy.log 2>&1 & '
         'echo $! > /tmp/tbr_proxy.pid'
     )
@@ -911,8 +998,9 @@ class VirtualHomeTopology:
     ).decode('ascii')
     cmd = (
         'kill -9 $(cat /tmp/dataset_helper.pid 2>/dev/null) 2>/dev/null || true; '
-        f'echo "{b64_helper}" | base64 -d > /tmp/dataset_helper.py && '
-        f'CIRQUE_TBR_CONTROL_ADDR={tbr_wpan_ip} '
+        f'echo {shlex.quote(b64_helper)} | base64 -d > /tmp/dataset_helper.py && '
+        f'CIRQUE_END_DEVICE_WPAN_IP={shlex.quote(str(end_device_wpan_ip))} '
+        f'CIRQUE_TBR_CONTROL_ADDR={shlex.quote(str(tbr_wpan_ip))} '
         'nohup python3 /tmp/dataset_helper.py >/tmp/dataset_helper.log 2>&1 & '
         'echo $! > /tmp/dataset_helper.pid'
     )
@@ -1050,16 +1138,19 @@ class VirtualHomeTopology:
         node_id,
         (
             'gdbus call --system --dest fi.w1.wpa_supplicant1 '
-            f'--object-path {iface_path} '
+            f'--object-path {shlex.quote(iface_path)} '
             '--method fi.w1.wpa_supplicant1.Interface.Scan '
             "\"{'Type': <'active'>}\""
         ),
     )
+    esc_ssid = ssid.replace('\\', '\\\\').replace("'", "\\'")
+    esc_psk = wifi_psk.replace('\\', '\\\\').replace("'", "\\'")
+    gvariant_arg = f"{{'ssid': <'{esc_ssid}'>, 'psk': <'{esc_psk}'>}}"
     add_net_cmd = (
         'gdbus call --system --dest fi.w1.wpa_supplicant1 '
-        f'--object-path {iface_path} '
+        f'--object-path {shlex.quote(iface_path)} '
         '--method fi.w1.wpa_supplicant1.Interface.AddNetwork '
-        f"\"{{'ssid': <'{ssid}'>, 'psk': <'{wifi_psk}'>}}\""
+        f'{shlex.quote(gvariant_arg)}'
     )
     add_net_out = cls._exec_in_node(cirque_home, node_id, add_net_cmd)
     match = re.search(
@@ -1071,8 +1162,9 @@ class VirtualHomeTopology:
         node_id,
         (
             'gdbus call --system --dest fi.w1.wpa_supplicant1 '
-            f'--object-path {iface_path} '
-            f'--method fi.w1.wpa_supplicant1.Interface.SelectNetwork {net_path}'
+            f'--object-path {shlex.quote(iface_path)} '
+            '--method fi.w1.wpa_supplicant1.Interface.SelectNetwork '
+            f'{shlex.quote(net_path)}'
         ),
     )
     transitional_states = (
@@ -1117,7 +1209,9 @@ class VirtualHomeTopology:
   ) -> str:
     """Returns the dynamic SLAAC IPv6 address on wlan0 inside a container node."""
     addr_out = cls._exec_in_node(
-        cirque_home, node_id, f'ip -6 addr show dev wlan0 scope {scope}'
+        cirque_home,
+        node_id,
+        f'ip -6 addr show dev wlan0 scope {shlex.quote(scope)}',
     )
     ip_match = re.search(r'inet6\s+(fd11:22:[0-9a-fA-F:]+)/\d+', addr_out)
     if not ip_match:
@@ -1187,7 +1281,7 @@ class VirtualHomeTopology:
     ctrl_ip = cls._read_wlan0_ipv4(cirque_home, controller_id)
     dev_ip = cls._read_wlan0_ipv4(cirque_home, device_id)
     ping_out = cls._exec_in_node(
-        cirque_home, controller_id, f'ping -c 2 -W 2 {dev_ip}'
+        cirque_home, controller_id, f'ping -c 2 -W 2 {shlex.quote(dev_ip)}'
     )
     return {
         'controller_wpa': ctrl_wpa,
@@ -1259,6 +1353,8 @@ class VirtualHomeTopology:
         else (chip_app_bin if chip_app_bin is not None else cls.get_default_device_app_bin())
     )
     app_proc = os.path.basename(effective_app_bin) if effective_app_bin else 'device-app'
+    q_app_proc = shlex.quote(app_proc)
+    q_app_bin = shlex.quote(effective_app_bin)
 
     reset_cmd = (
         '# _exec_in_node in-container wpa reset\n'
@@ -1270,8 +1366,8 @@ class VirtualHomeTopology:
         ' /fi/w1/wpa_supplicant1/Interfaces/0 --method'
         ' fi.w1.wpa_supplicant1.Interface.Disconnect || true; ip -4 addr flush'
         ' dev wlan0 || true; ip -6 addr flush dev wlan0 scope global || true;'
-        f' killall -9 {app_proc} 2>/dev/null || true;'
-        f' pkill -9 -f {app_proc} 2>/dev/null || true; pkill -9 -f all-clusters 2>/dev/null || true;'
+        f' killall -9 {q_app_proc} 2>/dev/null || true;'
+        f' pkill -9 -f {q_app_proc} 2>/dev/null || true; pkill -9 -f all-clusters 2>/dev/null || true;'
         ' fuser -k 5540/tcp 5540/udp || true; rm -rf /tmp/chip_* /tmp/chip-all-clusters.log;'
         ' sysctl -w net.ipv6.conf.wlan0.accept_ra=2 >/dev/null 2>&1 || true;'
         ' sysctl -w net.ipv6.conf.wlan0.autoconf=1 >/dev/null 2>&1 || true;'
@@ -1281,24 +1377,25 @@ class VirtualHomeTopology:
     if controller_id:
       ctrl_bin = cls.get_default_controller_bin()
       ctrl_proc = os.path.basename(ctrl_bin) if ctrl_bin else 'controller-cli'
+      q_ctrl_proc = shlex.quote(ctrl_proc)
       cls._exec_in_node(
           cirque_home,
           controller_id,
-          f'pkill -9 -f {ctrl_proc} || true; pkill -9 -f "tool" 2>/dev/null || true; rm -rf /tmp/chip_*',
+          f'pkill -9 -f {q_ctrl_proc} || true; pkill -9 -f "tool" 2>/dev/null || true; rm -rf /tmp/chip_*',
       )
 
     # Wait for process death
     start_time = time.time()
     while time.time() - start_time < timeout_sec:
       ec, out = cls._exec_in_node_with_exit_code(
-          cirque_home, device_id, f'pidof {app_proc}'
+          cirque_home, device_id, f'pidof {q_app_proc}'
       )
       if ec != 0 or not out.strip():
         break
       cls._exec_in_node(
           cirque_home,
           device_id,
-          f'killall -9 {app_proc} 2>/dev/null || true; pkill -9 -f {app_proc} 2>/dev/null || true; pkill -9 -f all-clusters 2>/dev/null || true',
+          f'killall -9 {q_app_proc} 2>/dev/null || true; pkill -9 -f {q_app_proc} 2>/dev/null || true; pkill -9 -f all-clusters 2>/dev/null || true',
       )
       time.sleep(0.15)
 
@@ -1321,10 +1418,11 @@ class VirtualHomeTopology:
     if controller_id:
       ctrl_bin = cls.get_default_controller_bin()
       ctrl_proc = os.path.basename(ctrl_bin) if ctrl_bin else 'controller-cli'
+      q_ctrl_proc = shlex.quote(ctrl_proc)
       cls._exec_in_node(
           cirque_home,
           controller_id,
-          f'pkill -9 -f {ctrl_proc} || true; pkill -9 -f "tool" 2>/dev/null || true; rm -rf /tmp/chip_*',
+          f'pkill -9 -f {q_ctrl_proc} || true; pkill -9 -f "tool" 2>/dev/null || true; rm -rf /tmp/chip_*',
       )
 
     # Clean any stale virtual Bluetooth components across runs
@@ -1352,9 +1450,11 @@ class VirtualHomeTopology:
 
     # Launch fresh device application binary with clean KVS and bound to wlan0
     app_cmd = (
-        f'nohup {effective_app_bin} --wifi=wlan0'
-        f' --interface-id {wlan0_ifindex} --discriminator {discriminator}'
-        f' --passcode {passcode} --ble-controller 1 --KVS /tmp/chip_kvs 2>&1'
+        f'nohup {q_app_bin} --wifi=wlan0'
+        f' --interface-id {shlex.quote(wlan0_ifindex)}'
+        f' --discriminator {shlex.quote(str(discriminator))}'
+        f' --passcode {shlex.quote(str(passcode))}'
+        ' --ble-controller 1 --KVS /tmp/chip_kvs 2>&1'
         ' | tee /tmp/chip-all-clusters.log > /proc/1/fd/1 &'
     )
     cls._exec_in_node(cirque_home, device_id, app_cmd)
@@ -1447,9 +1547,11 @@ class VirtualHomeTopology:
         device_wifi_psk if device_wifi_psk is not None else wifi_psk
     )
     pairing_cmd = (
-        f'{effective_chip_tool_bin} pairing ble-wifi {node_id} {ssid} {psk_to_provision}'
-        f' {pin_to_use} {discriminator} --ble-controller 0'
-        ' --bypass-attestation-verifier true'
+        f'{shlex.quote(effective_chip_tool_bin)} pairing ble-wifi'
+        f' {shlex.quote(str(node_id))} {shlex.quote(ssid)}'
+        f' {shlex.quote(psk_to_provision)}'
+        f' {shlex.quote(str(pin_to_use))} {shlex.quote(str(discriminator))}'
+        ' --ble-controller 0 --bypass-attestation-verifier true'
     )
     pairing_ec, pairing_out = cls._exec_in_node_with_exit_code(
         cirque_home, controller_id, pairing_cmd
@@ -1544,12 +1646,18 @@ class VirtualHomeTopology:
       logger.warning('Failed to read pre-op Wi-Fi counters: %s', exc)
 
     # Operational CASE interactions: OnOff::Toggle, OnOff::Read, ICMP ping
-    toggle_cmd = f'{effective_chip_tool_bin} onoff toggle {node_id} 1'
+    toggle_cmd = (
+        f'{shlex.quote(effective_chip_tool_bin)} onoff toggle'
+        f' {shlex.quote(str(node_id))} 1'
+    )
     toggle_ec, toggle_out = cls._exec_in_node_with_exit_code(
         cirque_home, controller_id, toggle_cmd
     )
 
-    read_cmd = f'{effective_chip_tool_bin} onoff read on-off {node_id} 1'
+    read_cmd = (
+        f'{shlex.quote(effective_chip_tool_bin)} onoff read on-off'
+        f' {shlex.quote(str(node_id))} 1'
+    )
     read_ec, read_out = cls._exec_in_node_with_exit_code(
         cirque_home, controller_id, read_cmd
     )
@@ -1567,7 +1675,7 @@ class VirtualHomeTopology:
       logger.warning('Failed to read post-op Wi-Fi counters: %s', exc)
 
     ping_out = cls._exec_in_node(
-        cirque_home, controller_id, f'ping -c 2 -W 2 {dev_ip}'
+        cirque_home, controller_id, f'ping -c 2 -W 2 {shlex.quote(dev_ip)}'
     )
     packet_loss_zero = bool(re.search(r'(?<!\d)0%\s+packet\s+loss', ping_out))
     dev_wpa = cls._read_wpa_state(cirque_home, device_id)
@@ -1835,11 +1943,13 @@ class VirtualHomeTopology:
     app_base = (
         os.path.basename(effective_app_bin) if effective_app_bin else 'device-app'
     )
+    q_app_base = shlex.quote(app_base)
+    q_app_bin = shlex.quote(effective_app_bin)
     cls._exec_in_node(
         cirque_home,
         device_id,
-        f'killall -9 {app_base} 2>/dev/null || true; '
-        f'pkill -9 -f {app_base} 2>/dev/null || true; '
+        f'killall -9 {q_app_base} 2>/dev/null || true; '
+        f'pkill -9 -f {q_app_base} 2>/dev/null || true; '
         'pkill -9 -f all-clusters 2>/dev/null || true; '
         'fuser -k 5540/tcp 5540/udp 2>/dev/null || true; '
         'rm -rf /tmp/chip_* /tmp/device_app.log',
@@ -1855,15 +1965,15 @@ class VirtualHomeTopology:
     start_time = time.time()
     while time.time() - start_time < timeout_sec:
       ec, out = cls._exec_in_node_with_exit_code(
-          cirque_home, device_id, f'pidof {app_base}'
+          cirque_home, device_id, f'pidof {q_app_base}'
       )
       if ec != 0 or not out.strip():
         break
       cls._exec_in_node(
           cirque_home,
           device_id,
-          f'killall -9 {app_base} 2>/dev/null || true; '
-          f'pkill -9 -f {app_base} 2>/dev/null || true',
+          f'killall -9 {q_app_base} 2>/dev/null || true; '
+          f'pkill -9 -f {q_app_base} 2>/dev/null || true',
       )
       time.sleep(0.15)
 
@@ -1924,14 +2034,15 @@ class VirtualHomeTopology:
         cirque_home,
         device_id,
         'kill -9 $(cat /tmp/dataset_helper.pid 2>/dev/null) 2>/dev/null'
-        f' || true; echo "{b64_helper}" | base64 -d > /tmp/dataset_helper.py'
+        f' || true; echo {shlex.quote(b64_helper)} | base64 -d > /tmp/dataset_helper.py'
         ' && nohup python3 /tmp/dataset_helper.py >/tmp/dataset_helper.log'
         ' 2>&1 & echo $! > /tmp/dataset_helper.pid',
     )
 
     app_cmd = (
-        f'nohup {effective_app_bin} --thread'
-        f' --discriminator {discriminator} --passcode {passcode}'
+        f'nohup {q_app_bin} --thread'
+        f' --discriminator {shlex.quote(str(discriminator))}'
+        f' --passcode {shlex.quote(str(passcode))}'
         ' --ble-controller 1 --KVS /tmp/chip_kvs 2>&1'
         ' | tee /tmp/device_app.log > /proc/1/fd/1 &'
     )
@@ -1999,15 +2110,23 @@ class VirtualHomeTopology:
     cls._enforce_eth0_mdns_isolation(cirque_home, device_id)
 
     devices = getattr(cirque_home, 'home', {}).get('devices', {})
-    if 'thread_border_router' in devices:
+    tbr_id = next(
+        (
+            dev_id
+            for dev_id, node in devices.items()
+            if getattr(node, 'type', None)
+            in ('ThreadBorderRouter', 'thread_border_router')
+            or dev_id == 'thread_border_router'
+        ),
+        None,
+    )
+    if tbr_id is not None:
       ec_tbr_wlan, _ = cls._exec_in_node_with_exit_code(
-          cirque_home, 'thread_border_router', 'ip link show wlan0'
+          cirque_home, tbr_id, 'ip link show wlan0'
       )
       if ec_tbr_wlan == 0:
-        cls._associate_wpa_and_dhcp(
-            cirque_home, 'thread_border_router', ssid, wifi_psk
-        )
-      cls._enforce_eth0_mdns_isolation(cirque_home, 'thread_border_router')
+        cls._associate_wpa_and_dhcp(cirque_home, tbr_id, ssid, wifi_psk)
+      cls._enforce_eth0_mdns_isolation(cirque_home, tbr_id)
 
     if restart_app:
       cls.clean_thread_device_state_and_restart(

@@ -40,7 +40,8 @@ def parse_matter_icd_checkin(data: bytes) -> Optional[Dict[str, Any]]:
   """Parses one Matter UDP payload as SecureChannel::ICD_CheckIn (0x0000:0x50).
 
   Returns None unless the message is an unsecured-session message carrying
-  the ICD_CheckIn opcode with a >= 35-byte Check-In payload.
+  the ICD_CheckIn opcode with a >= 33-byte Check-In payload (13B nonce +
+  4B uint32 counter + >= 0B ApplicationData + 16B MIC).
   """
   if len(data) < 14:
     return None
@@ -91,7 +92,9 @@ def parse_matter_icd_checkin(data: bytes) -> Optional[Dict[str, Any]]:
   p_idx += 2
   if ex_flags & 0x02:
     p_idx += 4
-  if ex_flags & 0x20:
+    if p_idx > len(data):
+      return None
+  if ex_flags & 0x08:  # Secured extensions (kExchangeFlag_SecuredExtension)
     if p_idx + 2 > len(data):
       return None
     sx_len = struct.unpack_from('<H', data, p_idx)[0]
@@ -100,12 +103,12 @@ def parse_matter_icd_checkin(data: bytes) -> Optional[Dict[str, Any]]:
     return None
   app_payload = data[p_idx:]
   # SecureChannel protocol (0x0000:0x0000), ICD_CheckIn opcode (0x50),
-  # >= 35-byte Check-In payload.
+  # >= 33-byte Check-In payload (13B nonce + 4B counter + 16B MIC minimum).
   if (
       vendor_id != 0x0000
       or protocol_id != 0x0000
       or opcode != 0x50
-      or len(app_payload) < 35
+      or len(app_payload) < 33
   ):
     return None
   return {
