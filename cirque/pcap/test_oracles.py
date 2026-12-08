@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from cirque.pcap import oracles
+from cirque.pcap.summarize_pcap import read_pcap_records, summarize_pcap
 from cirque.protocols.matter import icd
 
 
@@ -93,6 +94,46 @@ class TestGenericOracles(unittest.TestCase):
       f.write(b'\x00' * 24)
     with self.assertRaises(ValueError):
       list(oracles.iter_pcap_records(p))
+
+  def test_oversized_incl_len_rejected_without_oom(self):
+    # Crafted PCAP headers with 4 GiB / oversized incl_len must raise ValueError
+    # before attempting f.read(incl_len).
+    cases = [
+        ('huge_u32_with_normal_snaplen.pcap', 65535, 0xFFFFFFFF),
+        ('exceeds_snaplen.pcap', 65535, 65536),
+        (
+            'exceeds_hard_cap_with_huge_snaplen.pcap',
+            0xFFFFFFFF,
+            oracles.MAX_PCAP_PACKET_LEN + 1,
+        ),
+        (
+            'exceeds_hard_cap_with_zero_snaplen.pcap',
+            0,
+            oracles.MAX_PCAP_PACKET_LEN + 1,
+        ),
+    ]
+    for name, snaplen, incl_len in cases:
+      p = self._path(name)
+      with open(p, 'wb') as f:
+        f.write(
+            struct.pack(
+                '<IHHiIII',
+                0xA1B2C3D4,
+                2,
+                4,
+                0,
+                0,
+                snaplen,
+                oracles.DLT_EN10MB,
+            )
+        )
+        f.write(struct.pack('<IIII', 1, 0, incl_len, incl_len))
+      with self.assertRaises(ValueError):
+        list(oracles.iter_pcap_records_with_ts(p))
+      with self.assertRaises(ValueError):
+        read_pcap_records(p)
+      with self.assertRaises(ValueError):
+        summarize_pcap(p)
 
   def test_hci_le_connection_complete_handles(self):
     p = self._path('bt.pcap')

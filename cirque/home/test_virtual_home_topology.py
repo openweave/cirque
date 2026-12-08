@@ -21,6 +21,7 @@ partial active dataset as committed by Android CHIPTool.
 
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -1671,6 +1672,282 @@ class VirtualHomeThreadBorderRouterTest(unittest.TestCase):
     self.assertEqual(state, "(<'associating'>,)")
     self.assertEqual(poll_count[0], 51)
     self.assertEqual(mock_sleep.call_count, 50)
+
+  def test_tbr_proxy_helper_validation_xml_escape_and_ip_normalization(self):
+    from cirque.home import virtual_home_topology as vht
+
+    ns = {'__name__': 'tbr_proxy_unit'}
+    exec(compile(vht.THREAD_BORDER_ROUTER_PROXY_HELPER, 'tbr_proxy.py', 'exec'), ns)
+
+    validate = ns['validate_registration']
+    publish = ns['publish_avahi_service']
+    same_ip = ns['same_ip']
+
+    # Valid IPv6 and IPv4 registrations succeed.
+    self.assertEqual(
+        validate('AABBCCDD-11223344', 'fd11:33::2', '5540', '_matter._tcp'),
+        ('AABBCCDD-11223344', 'fd11:33::2', 5540, '_matter._tcp'),
+    )
+    self.assertEqual(
+        validate('dev_01', '10.0.1.2', 5540, '_http._tcp'),
+        ('dev_01', '10.0.1.2', 5540, '_http._tcp'),
+    )
+
+    # Invalid instance names, service types, IPs, and ports are rejected.
+    for bad_inst in ('', '../escape', 'bad/name', '<xml>', 'a' * 65, 'a b'):
+      with self.assertRaises(ValueError):
+        validate(bad_inst, 'fd11:33::2', 5540)
+    for bad_stype in ('', '../bad', '_MATTER._TCP', '<svc>', 'a' * 65, 'a b'):
+      with self.assertRaises(ValueError):
+        validate('valid_1', 'fd11:33::2', 5540, bad_stype)
+    for bad_ip in ('', 'not-an-ip', 'fd11:33::2%wpan0', '10.0.1.2;id'):
+      with self.assertRaises(ValueError):
+        validate('valid_1', bad_ip, 5540)
+    for bad_port in (0, -1, 65536, 'abc', True):
+      with self.assertRaises(ValueError):
+        validate('valid_1', 'fd11:33::2', bad_port)
+
+    # publish_avahi_service writes XML inside services_dir and blocks symlink
+    # traversal outside services_dir.
+    with tempfile.TemporaryDirectory() as tmpdir:
+      services_dir = os.path.join(tmpdir, 'services')
+      os.makedirs(services_dir)
+      with mock.patch.object(ns['subprocess'], 'run') as mock_run:
+        mock_run.return_value = mock.Mock(returncode=0)
+        written = publish(
+            'NODE_01',
+            service_type='_matter._tcp',
+            port=5540,
+            services_dir=services_dir,
+        )
+      self.assertTrue(os.path.isfile(written))
+      self.assertEqual(os.path.dirname(written), os.path.realpath(services_dir))
+      with open(written, encoding='utf-8') as f:
+        xml_text = f.read()
+      self.assertIn('<name replace-wildcards="yes">NODE_01</name>', xml_text)
+      self.assertIn('<type>_matter._tcp</type>', xml_text)
+      self.assertIn('<port>5540</port>', xml_text)
+
+      outside = os.path.join(tmpdir, 'outside.service')
+      escape_link = os.path.join(services_dir, 'tbr_ESCAPE_LINK.service')
+      os.symlink(outside, escape_link)
+      with self.assertRaises(ValueError):
+        publish('ESCAPE_LINK', services_dir=services_dir)
+      self.assertFalse(os.path.exists(outside))
+
+      with self.assertRaises(ValueError):
+        publish('../evil', services_dir=services_dir)
+      with self.assertRaises(ValueError):
+        publish('NODE_01', service_type='<bad>', services_dir=services_dir)
+      with self.assertRaises(ValueError):
+        publish('NODE_01', port=70000, services_dir=services_dir)
+
+    # IP comparison normalizes IPv6 and IPv4-mapped IPv6 and rejects suffix spoofing.
+    self.assertTrue(same_ip('fd11:33::2', 'fd11:33::2'))
+    self.assertTrue(same_ip('fd11:33:0:0:0:0:0:2', 'fd11:33::2'))
+    self.assertTrue(same_ip('fe80::1%wpan0', 'fe80::1'))
+    self.assertTrue(same_ip('::ffff:10.0.1.2', '10.0.1.2'))
+    self.assertTrue(same_ip('10.0.1.2', '::ffff:10.0.1.2'))
+    self.assertFalse(same_ip('110.0.1.2', '10.0.1.2'))
+    self.assertFalse(same_ip('::ffff:110.0.1.2', '10.0.1.2'))
+    self.assertFalse(same_ip('fd11:33::12', 'fd11:33::2'))
+    self.assertFalse(same_ip('not-an-ip', 'fd11:33::2'))
+
+  def test_joiner_helper_and_prepare_export_wpan_ip_and_tbr_addr(self):
+    from cirque.home import virtual_home_topology as vht
+
+    home = FakeCirqueHome()
+    VirtualHomeTopology.prepare_thread_end_device_joiner(
+        cirque_home=home,
+        device_id='dev_node',
+        end_device_wpan_ip='fd11:44::9/64',
+        tbr_wpan_ip='fd11:44::1',
+    )
+    joiner_cmd = next(c for _, c in home.calls if 'dataset_helper.py' in c)
+    self.assertIn('CIRQUE_END_DEVICE_WPAN_IP=fd11:44::9/64', joiner_cmd)
+    self.assertIn('CIRQUE_TBR_CONTROL_ADDR=fd11:44::1', joiner_cmd)
+
+    # Run THREAD_JOINER_ATTACH_HELPER with custom env vars against fake ot-ctl
+    # and fake ip binaries to verify both env vars are honored at runtime.
+    with tempfile.TemporaryDirectory() as fake_dir:
+      ot_ctl = os.path.join(fake_dir, 'ot-ctl')
+      with open(ot_ctl, 'w', encoding='utf-8') as f:
+        f.write('#!/bin/sh\necho "child"\necho "Done"\n')
+      os.chmod(ot_ctl, 0o755)
+      ip_bin = os.path.join(fake_dir, 'ip')
+      with open(ip_bin, 'w', encoding='utf-8') as f:
+        f.write(
+            '#!/bin/sh\n'
+            'echo "$*" >> "$FAKE_IP_LOG"\n'
+            'exit 0\n'
+        )
+      os.chmod(ip_bin, 0o755)
+      helper_path = os.path.join(fake_dir, 'joiner.py')
+      with open(helper_path, 'w', encoding='utf-8') as f:
+        f.write(vht.THREAD_JOINER_ATTACH_HELPER)
+      ip_log = os.path.join(fake_dir, 'ip.log')
+      env = dict(os.environ)
+      env['PATH'] = fake_dir + os.pathsep + env.get('PATH', '')
+      env['FAKE_IP_LOG'] = ip_log
+      env['CIRQUE_END_DEVICE_WPAN_IP'] = 'fd11:44::9/64'
+      env['CIRQUE_TBR_CONTROL_ADDR'] = 'fd11:44::1'
+      proc = subprocess.Popen(
+          [sys.executable, helper_path],
+          env=env,
+          stdout=subprocess.PIPE,
+          stderr=subprocess.PIPE,
+          text=True,
+      )
+      try:
+        seen_configured = False
+        for line in proc.stdout:
+          if 'Configured wpan0 IPv6 and routes' in line:
+            seen_configured = True
+            break
+        self.assertTrue(seen_configured)
+      finally:
+        proc.terminate()
+        try:
+          proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+          proc.kill()
+          proc.wait(timeout=5)
+      with open(ip_log, encoding='utf-8') as f:
+        ip_calls = [line.strip() for line in f]
+      self.assertIn('-6 addr replace fd11:44::9/64 dev wpan0 nodad', ip_calls)
+      self.assertIn(
+          '-6 route replace fd11:22::/64 via fd11:44::1 dev wpan0', ip_calls
+      )
+
+  def test_default_android_emulator_ble_thread_config_wires_wifi_auto_connect(
+      self,
+  ):
+    with mock.patch.object(
+        VirtualHomeTopology, 'resolve_chip_build_mount', return_value=None
+    ):
+      cfg_false = VirtualHomeTopology.default_android_emulator_ble_thread_config(
+          wifi_auto_connect=False
+      )
+      self.assertFalse(cfg_false['thread_border_router']['wifi_auto_connect'])
+      cfg_true = VirtualHomeTopology.default_android_emulator_ble_thread_config(
+          wifi_auto_connect=True
+      )
+      self.assertTrue(cfg_true['thread_border_router']['wifi_auto_connect'])
+
+  def test_verify_android_emulator_ble_thread_looks_up_tbr_by_node_type_and_key(
+      self,
+  ):
+    class FakeTbrNode:
+      type = 'ThreadBorderRouter'
+
+    for tbr_key, tbr_obj in (
+        ('a' * 64, FakeTbrNode()),
+        ('thread_border_router', object()),
+    ):
+      with self.subTest(tbr_key=tbr_key):
+        def handler(nid, cmd):
+          if 'State' in cmd:
+            return '("completed",)'
+          if 'iptables' in cmd:
+            return (
+                '-A OUTPUT -o eth0 -p udp --dport 5353 -j DROP\n'
+                '-A INPUT -i eth0 -p udp --dport 5353 -j DROP\n'
+            )
+          if 'ot-ctl state' in cmd:
+            return 'child'
+          if 'ip -4 addr' in cmd:
+            return 'inet 10.0.1.33/24'
+          return 'OK'
+
+        home = FakeCirqueHome(handler=handler)
+        android_node = FakeAndroidNode()
+        android_node.container = FakeContainer(output=b'inet 10.0.1.77/24')
+        home.home['devices']['android_ctrl'] = android_node
+        home.home['devices'][tbr_key] = tbr_obj
+
+        with mock.patch.object(
+            VirtualHomeTopology, 'clean_thread_device_state_and_restart'
+        ), mock.patch.object(
+            BlueToothCapability,
+            'get_or_start_virtual_server',
+            return_value=FakeBluetoothServer(),
+        ), mock.patch.object(
+            WiFiCapability,
+            'get_or_start_virtual_server',
+            return_value=FakeWiFiServer(),
+        ), mock.patch.object(
+            WiFiCapability, '_SHARED_DOCKER_MANAGER', FakeDockerManager()
+        ):
+          res = (
+              VirtualHomeTopology.verify_android_emulator_ble_thread_commissioning(
+                  cirque_home=home,
+                  controller_id='android_ctrl',
+                  device_id='dev_node',
+                  restart_app=True,
+              )
+          )
+        self.assertEqual(res['status'], 'success')
+        tbr_cmds = [cmd for nid, cmd in home.calls if nid == tbr_key]
+        self.assertTrue(any('ip link show wlan0' in c for c in tbr_cmds))
+        self.assertTrue(any('AddNetwork' in c for c in tbr_cmds))
+        self.assertTrue(any('iptables' in c for c in tbr_cmds))
+
+  def test_shell_quoting_prevents_command_injection(self):
+    # Verify _associate_wpa_and_dhcp quotes hostile SSID/PSK so /bin/sh never
+    # executes embedded substitutions.
+    hostile_ssid = "Home$(touch /tmp/cirque_pwned)'AP"
+    hostile_psk = 'pass;touch /tmp/cirque_pwned2`id`"x'
+
+    def handler(nid, cmd):
+      if 'State' in cmd:
+        return '("completed",)'
+      if 'ip -4 addr' in cmd:
+        return 'inet 10.0.1.12/24'
+      if 'AddNetwork' in cmd:
+        return '("/fi/w1/wpa_supplicant1/Interfaces/0/Networks/0",)'
+      return 'OK'
+
+    home = FakeCirqueHome(handler=handler)
+    VirtualHomeTopology._associate_wpa_and_dhcp(
+        home, 'dev', hostile_ssid, hostile_psk
+    )
+    add_cmd = next(c for _, c in home.calls if 'AddNetwork' in c)
+    # Unwrap outer `sh -c '...'` and parse inner argv with shlex.split.
+    outer = shlex.split(add_cmd)
+    self.assertEqual(outer[:2], ['sh', '-c'])
+    inner_argv = shlex.split(outer[2])
+    self.assertEqual(inner_argv[0], 'gdbus')
+    gvariant = inner_argv[-1]
+    self.assertIn("Home$(touch /tmp/cirque_pwned)\\'AP", gvariant)
+    self.assertIn('pass;touch /tmp/cirque_pwned2`id`"x', gvariant)
+
+    # Verify form_thread_border_router_network & prepare_thread_end_device_joiner
+    # & start_thread_border_router_proxy shell-quote hostile values.
+    home_tbr = FakeCirqueHome(handler=lambda nid, cmd: 'disabled')
+    VirtualHomeTopology.form_thread_border_router_network(
+        home_tbr, 'tbr', pan_id='0x1234;id', tbr_wpan_ip='fd11:33::1/64;id'
+    )
+    pan_cmd = next(c for _, c in home_tbr.calls if 'dataset panid' in c)
+    pan_inner = shlex.split(shlex.split(pan_cmd)[2])
+    self.assertEqual(pan_inner[-1], '0x1234;id')
+
+    home_proxy = FakeCirqueHome()
+    VirtualHomeTopology.start_thread_border_router_proxy(
+        home_proxy, 'tbr', default_target_ip='fd11:33::2;id'
+    )
+    proxy_cmd = home_proxy.calls[0][1]
+    self.assertIn(shlex.quote('fd11:33::2;id'), shlex.split(proxy_cmd)[2])
+
+    home_joiner = FakeCirqueHome()
+    VirtualHomeTopology.prepare_thread_end_device_joiner(
+        home_joiner,
+        'dev',
+        end_device_wpan_ip='fd11:33::2/64;id',
+        tbr_wpan_ip='fd11:33::1;id',
+    )
+    joiner_inner = shlex.split(home_joiner.calls[0][1])[2]
+    self.assertIn(shlex.quote('fd11:33::2/64;id'), joiner_inner)
+    self.assertIn(shlex.quote('fd11:33::1;id'), joiner_inner)
 
 
 if __name__ == '__main__':

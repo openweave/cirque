@@ -34,6 +34,15 @@ DLT_NAMES: Dict[int, str] = {
     256: 'BLUETOOTH_LE_LL_WITH_PHDR',
 }
 
+MAX_PCAP_PACKET_LEN = 16 * 1024 * 1024
+
+
+def _max_pcap_packet_len(snaplen: int) -> int:
+  """Returns the upper bound on a single PCAP record's incl_len."""
+  if snaplen > 0:
+    return min(snaplen, MAX_PCAP_PACKET_LEN)
+  return MAX_PCAP_PACKET_LEN
+
 
 def read_pcap_records(filepath: str) -> List[Tuple[float, bytes]]:
   """Reads all (timestamp, frame_bytes) records from a PCAP file."""
@@ -64,7 +73,8 @@ def read_pcap_records(filepath: str) -> List[Tuple[float, bytes]]:
     else:
       raise ValueError(f'Invalid PCAP magic: 0x{magic:08x}')
 
-    _, _, _, _, _, _ = struct.unpack(f'{endian}HHiIII', hdr_bytes[4:])
+    _, _, _, _, snaplen, _ = struct.unpack(f'{endian}HHiIII', hdr_bytes[4:])
+    max_pkt_len = _max_pcap_packet_len(snaplen)
 
     while True:
       rec_hdr = f.read(16)
@@ -73,6 +83,11 @@ def read_pcap_records(filepath: str) -> List[Tuple[float, bytes]]:
       if len(rec_hdr) < 16:
         raise ValueError('Truncated PCAP record header')
       sec, subsec, incl_len, _ = struct.unpack(f'{endian}IIII', rec_hdr)
+      if incl_len > max_pkt_len:
+        raise ValueError(
+            f'PCAP record length {incl_len} exceeds maximum allowed '
+            f'{max_pkt_len}'
+        )
       data = f.read(incl_len)
       if len(data) < incl_len:
         raise ValueError(
@@ -115,6 +130,7 @@ def summarize_pcap(filepath: str) -> Dict[str, Any]:
     v_maj, v_min, tz, sigfigs, snaplen, dlt = struct.unpack(
         f'{endian}HHiIII', hdr_bytes[4:]
     )
+    max_pkt_len = _max_pcap_packet_len(snaplen)
 
     records = 0
     total_payload_bytes = 0
@@ -128,6 +144,11 @@ def summarize_pcap(filepath: str) -> Dict[str, Any]:
       if len(rec_hdr) < 16:
         raise ValueError('Truncated PCAP record header')
       sec, subsec, incl_len, orig_len = struct.unpack(f'{endian}IIII', rec_hdr)
+      if incl_len > max_pkt_len:
+        raise ValueError(
+            f'PCAP record length {incl_len} exceeds maximum allowed '
+            f'{max_pkt_len}'
+        )
       data = f.read(incl_len)
       if len(data) < incl_len:
         raise ValueError('Truncated packet data')
