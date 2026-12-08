@@ -608,7 +608,13 @@ class DockerVirtualBtManager:
       raise
 
   def _generate_tcp_relay_script(self) -> None:
-    """Writes a helper that relays container TCP to a mounted Unix socket."""
+    """Writes a helper that relays container TCP to a mounted Unix socket.
+
+    The relay listens on 127.0.0.1 only. Its client is the emulator inside the
+    same container, which reaches it through the QEMU user-network alias
+    10.0.2.2 (the container's loopback); peer containers on the Docker bridge
+    must not be able to reach the host's shared HCI socket.
+    """
     script = (
         '#!/usr/bin/env python3\n'
         'import select, socket, sys, threading\n'
@@ -629,7 +635,7 @@ class DockerVirtualBtManager:
         '  port, usock = int(sys.argv[1]), sys.argv[2]\n'
         '  srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
         '  srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n'
-        '  srv.bind(("0.0.0.0", port))\n'
+        '  srv.bind(("127.0.0.1", port))\n'
         '  srv.listen(16)\n'
         '  while True:\n'
         '    c, _ = srv.accept()\n'

@@ -378,16 +378,21 @@ class TestWeaveAndThreadCapabilities(unittest.TestCase):
   """Regression tests for WeaveCapability and ThreadCapability hardening."""
 
   def test_weave_capability_validates_paths_and_daemon_argv(self):
+    cert_dir = os.path.realpath(tempfile.mkdtemp(prefix='cirque_weave_cert_'))
+    self.addCleanup(shutil.rmtree, cert_dir, ignore_errors=True)
+    cert = os.path.join(cert_dir, 'cert')
+    with open(cert, 'w', encoding='utf-8') as f:
+      f.write('cert')
     with self.assertRaises(ValueError):
-      WeaveCapability('/tmp/cert:ro')
+      WeaveCapability(cert + ':ro')
     with self.assertRaises(ValueError):
-      WeaveCapability('/tmp/cert', '/mnt/target:rw')
+      WeaveCapability(cert, '/mnt/target:rw')
     with self.assertRaises(ValueError):
-      WeaveCapability('/tmp/cert', daemon='nldaemon; id')
+      WeaveCapability(cert, daemon='nldaemon; id')
 
-    cap = WeaveCapability('/tmp/cert', '/mnt/config', daemon='nldaemon')
+    cap = WeaveCapability(cert, '/mnt/config', daemon='nldaemon')
     self.assertEqual(
-        cap.get_docker_run_args(None)['volumes'], ['/tmp/cert:/mnt/config']
+        cap.get_docker_run_args(None)['volumes'], [f'{cert}:/mnt/config']
     )
     mock_container = MagicMock()
     cap.disable_capability(SimpleNamespace(container=mock_container))

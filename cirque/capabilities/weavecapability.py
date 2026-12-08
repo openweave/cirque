@@ -15,6 +15,8 @@
 import re
 
 from cirque.capabilities.basecapability import BaseCapability
+from cirque.capabilities.hostpath import canonical_host_file
+from cirque.capabilities.hostpath import check_mount_spec
 
 _DAEMON_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 
@@ -22,32 +24,22 @@ _DAEMON_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 class WeaveCapability(BaseCapability):
 
   @staticmethod
-  def _validate_mount_path(path, label):
-    if (
-        not isinstance(path, str)
-        or not path
-        or ':' in path
-        or '\x00' in path
-        or '\r' in path
-        or '\n' in path
-    ):
-      raise ValueError(f'Invalid Weave {label}: {path!r}')
-
-  @staticmethod
   def _validate_daemon(daemon):
     if not isinstance(daemon, str) or not _DAEMON_NAME_RE.fullmatch(daemon):
       raise ValueError(f'Invalid Weave daemon name: {daemon!r}')
 
   def __init__(self, cert_path, cert_target_path=None, daemon='nldaemon'):
-    self._validate_mount_path(cert_path, 'cert_path')
+    # The container runs privileged, so cert_path goes through the same
+    # host-path guard as MountCapability and must be a regular file.
+    canonical_cert = canonical_host_file(cert_path, 'Weave cert_path')
     resolved_target = (
         cert_target_path
         if cert_target_path
         else '/mnt/stateful_partition/nestlabs/device_provisioning.config'
     )
-    self._validate_mount_path(resolved_target, 'cert_target_path')
+    check_mount_spec(resolved_target, 'Weave cert_target_path')
     self._validate_daemon(daemon)
-    self.cert_path = cert_path
+    self.cert_path = canonical_cert
     self.cert_target_path = resolved_target
     self.daemon = daemon
 
@@ -56,15 +48,16 @@ class WeaveCapability(BaseCapability):
     return 'Weave'
 
   def get_docker_run_args(self, docker_node):
-    self._validate_mount_path(self.cert_path, 'cert_path')
-    self._validate_mount_path(self.cert_target_path, 'cert_target_path')
+    cert_path = canonical_host_file(self.cert_path, 'Weave cert_path')
+    check_mount_spec(self.cert_target_path, 'Weave cert_target_path')
     return {
-        'volumes': ['{}:{}'.format(self.cert_path, self.cert_target_path)],
+        'volumes': ['{}:{}'.format(cert_path, self.cert_target_path)],
         'sysctls': {
             'net.ipv6.conf.all.disable_ipv6': 0,
             'net.ipv4.conf.all.forwarding': 1,
             'net.ipv6.conf.all.forwarding': 1,
         },
+        # nldaemon needs a privileged container.
         'privileged': True,
     }
 

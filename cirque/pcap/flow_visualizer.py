@@ -37,8 +37,8 @@ option may be repeated). The file may define two module attributes:
       Dissectors only ever see copies of recorded events.
   FLOW_LAYERS: Dict[str, Dict[str, Any]]
       Display metadata per layer name: 'label' (pill text), 'color' (a
-      lowercase Tailwind color family such as 'amber') and 'order' (sort key;
-      lower sorts first).
+      lowercase Tailwind color family such as 'amber'; unknown names fall
+      back to 'slate') and 'order' (sort key; lower sorts first).
 
 The same dissector callables can be registered on a running MCP server with
 `register_flow_dissector()` and the layer metadata with
@@ -2678,20 +2678,288 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
 # -----------------------------------------------------------------------------
 
 
+# Tailwind color families accepted as FLOW_LAYERS 'color' values, mapped to
+# their 500 shade (as an RGB triple, used at 20% alpha for badge fills) and
+# 600 shade (badge text).
+_LAYER_BADGE_PALETTE: Dict[str, Tuple[str, str]] = {
+    'slate': ('100 116 139', '#475569'),
+    'gray': ('107 114 128', '#4b5563'),
+    'zinc': ('113 113 122', '#52525b'),
+    'neutral': ('115 115 115', '#525252'),
+    'stone': ('120 113 108', '#57534e'),
+    'red': ('239 68 68', '#dc2626'),
+    'orange': ('249 115 22', '#ea580c'),
+    'amber': ('245 158 11', '#d97706'),
+    'yellow': ('234 179 8', '#ca8a04'),
+    'lime': ('132 204 22', '#65a30d'),
+    'green': ('34 197 94', '#16a34a'),
+    'emerald': ('16 185 129', '#059669'),
+    'teal': ('20 184 166', '#0d9488'),
+    'cyan': ('6 182 212', '#0891b2'),
+    'sky': ('14 165 233', '#0284c7'),
+    'blue': ('59 130 246', '#2563eb'),
+    'indigo': ('99 102 241', '#4f46e5'),
+    'violet': ('139 92 246', '#7c3aed'),
+    'purple': ('168 85 247', '#9333ea'),
+    'fuchsia': ('217 70 239', '#c026d3'),
+    'pink': ('236 72 153', '#db2777'),
+    'rose': ('244 63 94', '#e11d48'),
+}
+
+_SPACING = {
+    '0.2': '0.05rem',
+    '0.5': '0.125rem',
+    '1': '0.25rem',
+    '1.5': '0.375rem',
+    '2': '0.5rem',
+    '2.5': '0.625rem',
+    '3': '0.75rem',
+    '3.5': '0.875rem',
+    '4': '1rem',
+    '5': '1.25rem',
+    '6': '1.5rem',
+    '8': '2rem',
+    '36': '9rem',
+    '64': '16rem',
+}
+_AMBER_500 = '245 158 11'
+_SIBLINGS = '>:not([hidden])~:not([hidden])'
+
+# The report is a single self-contained file: it embeds captures, logs and
+# decrypted session data, so it loads no third-party script or stylesheet.
+# These are the utility classes its markup uses, as (class, selector suffix,
+# declarations). Responsive variants live in _RESPONSIVE_UTILITY_RULES.
+_UTILITY_RULES: Tuple[Tuple[str, str, str], ...] = (
+    ('accent-[var(--primary)]', '', 'accent-color:var(--primary)'),
+    ('antialiased', '',
+     '-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale'),
+    ('appearance-none', '', '-webkit-appearance:none;appearance:none'),
+    ('block', '', 'display:block'),
+    ('break-all', '', 'word-break:break-all'),
+    ('cursor-pointer', '', 'cursor:pointer'),
+    ('flex', '', 'display:flex'),
+    ('inline-flex', '', 'display:inline-flex'),
+    ('grid', '', 'display:grid'),
+    ('grid-cols-1', '', 'grid-template-columns:repeat(1,minmax(0,1fr))'),
+    ('flex-1', '', 'flex:1 1 0%'),
+    ('flex-col', '', 'flex-direction:column'),
+    ('flex-wrap', '', 'flex-wrap:wrap'),
+    ('items-center', '', 'align-items:center'),
+    ('items-end', '', 'align-items:flex-end'),
+    ('justify-between', '', 'justify-content:space-between'),
+    ('justify-center', '', 'justify-content:center'),
+    ('overflow-x-auto', '', 'overflow-x:auto'),
+    ('overflow-y-auto', '', 'overflow-y:auto'),
+    ('truncate', '',
+     'overflow:hidden;text-overflow:ellipsis;white-space:nowrap'),
+    ('mx-auto', '', 'margin-left:auto;margin-right:auto'),
+    ('min-h-screen', '', 'min-height:100vh'),
+    ('min-w-[780px]', '', 'min-width:780px'),
+    ('max-w-7xl', '', 'max-width:80rem'),
+    ('max-w-[180px]', '', 'max-width:180px'),
+    ('max-h-[520px]', '', 'max-height:520px'),
+    ('h-[680px]', '', 'height:680px'),
+    ('w-full', '', 'width:100%'),
+    ('border', '', 'border-width:1px'),
+    ('border-t', '', 'border-top-width:1px'),
+    ('border-b', '', 'border-bottom-width:1px'),
+    ('border-transparent', '', 'border-color:transparent'),
+    ('border-[var(--border)]', '', 'border-color:var(--border)'),
+    ('border-[var(--primary)]', '', 'border-color:var(--primary)'),
+    ('border-amber-500/40', '', f'border-color:rgb({_AMBER_500} / 0.4)'),
+    ('border-amber-500/50', '', f'border-color:rgb({_AMBER_500} / 0.5)'),
+    ('divide-y', _SIBLINGS, 'border-top-width:1px;border-bottom-width:0'),
+    ('divide-[var(--border)]', _SIBLINGS, 'border-color:var(--border)'),
+    ('rounded', '', 'border-radius:0.25rem'),
+    ('rounded-md', '', 'border-radius:0.375rem'),
+    ('rounded-lg', '', 'border-radius:0.5rem'),
+    ('rounded-xl', '', 'border-radius:0.75rem'),
+    ('rounded-full', '', 'border-radius:9999px'),
+    ('shadow-sm', '', 'box-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05)'),
+    ('bg-[var(--background)]', '', 'background-color:var(--background)'),
+    ('bg-[var(--card)]', '', 'background-color:var(--card)'),
+    ('bg-[var(--primary)]', '', 'background-color:var(--primary)'),
+    ('bg-[var(--secondary)]', '', 'background-color:var(--secondary)'),
+    ('bg-amber-500/10', '', f'background-color:rgb({_AMBER_500} / 0.1)'),
+    ('bg-amber-500/20', '', f'background-color:rgb({_AMBER_500} / 0.2)'),
+    ('text-[var(--foreground)]', '', 'color:var(--foreground)'),
+    ('text-[var(--muted-foreground)]', '', 'color:var(--muted-foreground)'),
+    ('text-[var(--primary)]', '', 'color:var(--primary)'),
+    ('text-[var(--primary-foreground)]', '',
+     'color:var(--primary-foreground)'),
+    ('text-[var(--secondary-foreground)]', '',
+     'color:var(--secondary-foreground)'),
+    ('text-amber-700', '', 'color:#b45309'),
+    ('text-amber-800', '', 'color:#92400e'),
+    ('placeholder-[var(--muted-foreground)]', '::placeholder',
+     'color:var(--muted-foreground)'),
+    ('text-[9px]', '', 'font-size:9px'),
+    ('text-[10px]', '', 'font-size:10px'),
+    ('text-[11px]', '', 'font-size:11px'),
+    ('text-xs', '', 'font-size:0.75rem;line-height:1rem'),
+    ('text-sm', '', 'font-size:0.875rem;line-height:1.25rem'),
+    ('text-xl', '', 'font-size:1.25rem;line-height:1.75rem'),
+    ('text-left', '', 'text-align:left'),
+    ('text-center', '', 'text-align:center'),
+    ('font-mono', '',
+     'font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'
+     '"Liberation Mono","Courier New",monospace'),
+    ('font-medium', '', 'font-weight:500'),
+    ('font-semibold', '', 'font-weight:600'),
+    ('font-bold', '', 'font-weight:700'),
+    ('uppercase', '', 'text-transform:uppercase'),
+    ('tabular-nums', '', 'font-variant-numeric:tabular-nums'),
+    ('tracking-tight', '', 'letter-spacing:-0.025em'),
+    ('tracking-wider', '', 'letter-spacing:0.05em'),
+    ('leading-relaxed', '', 'line-height:1.625'),
+    ('transition-all', '',
+     'transition-property:all;'
+     'transition-timing-function:cubic-bezier(0.4,0,0.2,1);'
+     'transition-duration:150ms'),
+    ('transition-colors', '',
+     'transition-property:color,background-color,border-color,fill,stroke;'
+     'transition-timing-function:cubic-bezier(0.4,0,0.2,1);'
+     'transition-duration:150ms'),
+    ('transition-opacity', '',
+     'transition-property:opacity;'
+     'transition-timing-function:cubic-bezier(0.4,0,0.2,1);'
+     'transition-duration:150ms'),
+    ('duration-150', '', 'transition-duration:150ms'),
+    ('hover:bg-[var(--accent)]', ':hover', 'background-color:var(--accent)'),
+    ('hover:bg-[var(--secondary)]', ':hover',
+     'background-color:var(--secondary)'),
+    ('hover:bg-amber-500/20', ':hover',
+     f'background-color:rgb({_AMBER_500} / 0.2)'),
+    ('hover:text-[var(--foreground)]', ':hover', 'color:var(--foreground)'),
+    ('hover:opacity-90', ':hover', 'opacity:0.9'),
+    ('focus:outline-none', ':focus',
+     'outline:2px solid transparent;outline-offset:2px'),
+    ('focus-visible:ring-2', ':focus-visible',
+     'box-shadow:0 0 0 2px var(--ring,#0284c7)'),
+    ('focus-visible:ring-[var(--ring)]', ':focus-visible',
+     'box-shadow:0 0 0 2px var(--ring)'),
+) + tuple(
+    (f'{prefix}-{step}', '', f'{prop}:{_SPACING[step]}')
+    for prefix, prop, steps in (
+        ('w', 'width', ('2', '4', '8')),
+        ('h', 'height', ('2', '4', '8', '36')),
+        ('gap', 'gap', ('1', '1.5', '2', '3', '4', '6')),
+        ('p', 'padding', ('0.5', '2', '3', '4')),
+        ('pb', 'padding-bottom', ('2', '4')),
+        ('pr', 'padding-right', ('1',)),
+        ('pt', 'padding-top', ('2',)),
+        ('ml', 'margin-left', ('1.5',)),
+        ('mr', 'margin-right', ('1',)),
+        ('mt', 'margin-top', ('0.5', '1', '2')),
+    )
+    for step in steps
+) + tuple(
+    (f'px-{step}', '',
+     f'padding-left:{_SPACING[step]};padding-right:{_SPACING[step]}')
+    for step in ('1', '1.5', '2', '2.5', '3', '3.5')
+) + tuple(
+    (f'py-{step}', '',
+     f'padding-top:{_SPACING[step]};padding-bottom:{_SPACING[step]}')
+    for step in ('0.2', '0.5', '1', '1.5')
+) + tuple(
+    (f'space-y-{step}', _SIBLINGS, f'margin-top:{_SPACING[step]}')
+    for step in ('1', '1.5', '2', '2.5', '3', '4', '6')
+)
+
+_RESPONSIVE_UTILITY_RULES: Tuple[Tuple[str, int, Tuple[str, ...]], ...] = (
+    ('sm', 640, (
+        'flex-row', 'items-center', 'justify-between', 'p-5', 'p-6',
+        'text-2xl', 'text-sm', 'w-64',
+    )),
+    ('md', 768, ('flex-row', 'items-center', 'justify-between')),
+    ('lg', 1024, (
+        'col-span-5', 'col-span-7', 'flex-row', 'grid-cols-12',
+        'items-center', 'justify-between',
+    )),
+)
+
+_RESPONSIVE_DECLARATIONS = {
+    'flex-row': 'flex-direction:row',
+    'items-center': 'align-items:center',
+    'justify-between': 'justify-content:space-between',
+    'p-5': f'padding:{_SPACING["5"]}',
+    'p-6': f'padding:{_SPACING["6"]}',
+    'text-2xl': 'font-size:1.5rem;line-height:2rem',
+    'text-sm': 'font-size:0.875rem;line-height:1.25rem',
+    'w-64': f'width:{_SPACING["64"]}',
+    'col-span-5': 'grid-column:span 5/span 5',
+    'col-span-7': 'grid-column:span 7/span 7',
+    'grid-cols-12': 'grid-template-columns:repeat(12,minmax(0,1fr))',
+}
+
+# Minimal element reset so utility classes behave as written (borders are
+# opt-in, buttons are unstyled, headings inherit size).
+_REPORT_BASE_CSS = (
+    '*,::before,::after{box-sizing:border-box;border-width:0;'
+    'border-style:solid;border-color:var(--border,#e5e7eb)}'
+    'html{line-height:1.5;-webkit-text-size-adjust:100%}'
+    'body{margin:0;line-height:inherit}'
+    'h1,h2,h3,h4,h5,h6,p,pre{margin:0}'
+    'h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}'
+    'button,input,select,textarea{font-family:inherit;font-size:100%;'
+    'font-weight:inherit;line-height:inherit;color:inherit;margin:0;padding:0}'
+    'button,[type="button"]{background-color:transparent;'
+    'background-image:none;cursor:pointer}'
+    'pre,code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;'
+    'font-size:1em}'
+    'svg{display:block;vertical-align:middle}'
+)
+
+
+def _css_class_selector(name: str) -> str:
+  """Returns a CSS class selector for `name`, escaping Tailwind syntax."""
+  return '.' + re.sub(r'([^A-Za-z0-9_-])', r'\\\1', name)
+
+
+def _utility_css() -> str:
+  rules = [_REPORT_BASE_CSS]
+  for name, suffix, declarations in _UTILITY_RULES:
+    rules.append(f'{_css_class_selector(name)}{suffix}{{{declarations}}}')
+  for variant, min_width, names in _RESPONSIVE_UTILITY_RULES:
+    body = ''.join(
+        f'{_css_class_selector(f"{variant}:{name}")}'
+        f'{{{_RESPONSIVE_DECLARATIONS[name]}}}'
+        for name in names
+    )
+    rules.append(f'@media (min-width:{min_width}px){{{body}}}')
+  return '\n    '.join(rules)
+
+
+_REPORT_UTILITY_CSS = _utility_css()
+
+
+def _layer_badge_css(colors) -> str:
+  """Returns badge rules for the `bg-<c>-500/20 text-<c>-600` pairs in use."""
+  rules = []
+  for color in sorted(set(colors) | {'slate'}):
+    rgb_500, hex_600 = _LAYER_BADGE_PALETTE[color]
+    rules.append(
+        f'{_css_class_selector(f"bg-{color}-500/20")}'
+        f'{{background-color:rgb({rgb_500} / 0.2)}}'
+        f'{_css_class_selector(f"text-{color}-600")}{{color:{hex_600}}}'
+    )
+  return '\n    '.join(rules)
+
+
 def generate_flow_html(
     events: List[FlowEvent],
     output_path: str,
     title: str = 'Cirque Cross-Layer Flow Studio',
     layers: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
-  """Generates an interactive, Tailwind-powered HTML5 Studio with Play/Pause/Scrub.
+  """Generates a self-contained interactive HTML5 Studio with Play/Pause/Scrub.
 
   Layer filter pills, counts and badge colors are derived from the layers
   present in `events` plus the display metadata in DEFAULT_FLOW_LAYERS and
   `layers` (see the module docstring).
 
   Meets all ui_taste_auditor.py craft invariants:
-    - Tailwind CDN loaded
+    - No external scripts or stylesheets (all CSS is inline)
     - 3-tier semantic token variables (var(--card), var(--background), etc.)
     - No local :root color overrides
     - No gradient headline text or uncalibrated purple/violet accents
@@ -2775,15 +3043,16 @@ def generate_flow_html(
           <button type="button" id="filter-btn-DECRYPTED_WIRE"
             onclick="setLayerFilter('DECRYPTED_WIRE', event)"
             class="px-2.5 py-1 rounded-md text-xs font-semibold border
-              border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-200 hover:bg-amber-500/20
+              border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20
               focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
             Decrypted Wire ({decrypted_wire_count})
           </button>"""
   layer_colors = {}
   for name in shown_layers:
     color = str(layer_meta.get(name, {}).get('color', 'slate'))
-    layer_colors[name] = color if re.fullmatch(r'[a-z]+', color) else 'slate'
+    layer_colors[name] = color if color in _LAYER_BADGE_PALETTE else 'slate'
   json_layer_colors = _json_for_script(layer_colors)
+  layer_badge_css = _layer_badge_css(layer_colors.values())
 
   initial_index = default_sequence_focus_index(events)
   # Aliases are keyed by the exact (lower-cased) endpoint strings of the
@@ -2815,8 +3084,9 @@ def generate_flow_html(
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{html.escape(title)}</title>
-  <script src="https://cdn.tailwindcss.com" referrerpolicy="no-referrer"></script>
   <style>
+    {_REPORT_UTILITY_CSS}
+    {layer_badge_css}
     /* Fallback tokens on body so SVG fills never resolve to #000000 */
     body {{
       --background: #f8fafc;
@@ -3375,7 +3645,7 @@ def generate_flow_html(
         ...ALL_EVENTS.map(ev => ev.layer).filter(Boolean),
       ])
     );
-    // Badge classes are built at runtime; the Tailwind Play CDN generates them.
+    // Badge classes are built at runtime; their rules are emitted inline.
     function layerBadgeClass(layer) {{
       const color = LAYER_COLORS[layer] || 'slate';
       return `bg-${{color}}-500/20 text-${{color}}-600`;
@@ -4046,7 +4316,7 @@ def generate_flow_html(
 
         const isDecr = ev.details && (ev.details.decrypted || (ev.layer === 'MATTER' && (ev.details.evidence === 'wire' || ev.details.evidence === 'host_hci')));
         const decrBadge = isDecr
-          ? '<span class="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40">DECRYPTED</span>'
+          ? '<span class="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-700 border border-amber-500/40">DECRYPTED</span>'
           : '';
         row.innerHTML = `
           <div class="flex items-center justify-between gap-2">

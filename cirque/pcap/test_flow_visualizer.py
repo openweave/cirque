@@ -21,6 +21,7 @@ ThreadRadioSniffer from two OpenThread simulation nodes (network key
 
 import calendar
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -696,6 +697,89 @@ class ThreadKeysTest(FlowVisualizerTestBase):
     with self.assertRaises(ValueError):
       thread_keys.write_thread_key_files(self.temp_dir, network_key='abc')
     self.assertIsNone(thread_keys.load_thread_key_file(self.temp_dir))
+
+
+# Class names that are JS/CSS hooks rather than styling utilities.
+_HOOK_CLASSES = frozenset({
+    'message-arrow-group',
+    'participant-column',
+    'participant-lifeline',
+    'participant-lifeline-group',
+    'seq-gutter',
+    'stage-divider',
+})
+_UTILITY_TOKEN_RE = re.compile(r'^[a-z][a-z0-9:\-\[\]\(\)\./]*$')
+_UTILITY_PREFIXES = (
+    'bg-', 'border', 'flex', 'font-', 'gap-', 'grid', 'h-', 'hover:',
+    'focus-visible:', 'inline-', 'p-', 'px-', 'py-', 'rounded', 'space-y-',
+    'text-', 'transition', 'w-',
+)
+
+
+def _inline_style(page):
+  return '\n'.join(re.findall(r'<style>(.*?)</style>', page, re.S))
+
+
+def _defined_classes(css):
+  """Returns the unescaped class names used in CSS selectors."""
+  names = set()
+  for raw in re.findall(r'\.((?:\\.|[A-Za-z0-9_-])+)', css):
+    names.add(re.sub(r'\\(.)', r'\1', raw))
+  return names
+
+
+def _used_classes(page):
+  """Returns class tokens from markup and from JS class-list literals."""
+  used = set()
+  for attr in re.findall(r'class="([^"]*)"', page):
+    used.update(t for t in attr.split() if '$' not in t and '{' not in t)
+  for literal in re.findall(r"'([^'\n]+)'", page):
+    tokens = literal.split()
+    if (tokens and all(_UTILITY_TOKEN_RE.match(t) for t in tokens)
+        and any(t.startswith(_UTILITY_PREFIXES) for t in tokens)):
+      used.update(tokens)
+  return used
+
+
+class ReportAssetsTest(FlowVisualizerTestBase):
+  """The HTML report embeds captures and logs, so it loads no remote code."""
+
+  def _render(self, events=None, **kwargs):
+    out = os.path.join(self.temp_dir, 'studio_assets.html')
+    fv.generate_flow_html(
+        events or [_event('hci', 1.0, layer='BT')], out, **kwargs)
+    with open(out, encoding='utf-8') as f:
+      return f.read()
+
+  def test_report_loads_no_external_scripts_or_stylesheets(self):
+    page = self._render()
+    external = re.findall(
+        r'<(?:script|link)\b[^>]*\b(?:src|href)\s*=\s*["\']?'
+        r'(?:https?:)?//[^"\'\s>]+',
+        page,
+        re.I,
+    )
+    self.assertEqual(external, [])
+    self.assertNotIn('cdn.tailwindcss.com', page)
+
+  def test_inline_stylesheet_defines_every_utility_class(self):
+    decr = _event('m', 2.0, layer='MATTER', decrypted=True, evidence='wire')
+    page = self._render([_event('hci', 1.0, layer='BT'), decr])
+    defined = _defined_classes(_inline_style(page))
+    missing = sorted(_used_classes(page) - defined - _HOOK_CLASSES)
+    self.assertEqual(missing, [])
+
+  def test_layer_badge_colors_are_defined_inline(self):
+    page = self._render(layers={
+        'APP': {'label': 'App', 'color': 'amber'},
+        'ODD': {'label': 'Odd', 'color': 'notacolor'},
+    })
+    defined = _defined_classes(_inline_style(page))
+    for color in ('amber', 'blue', 'emerald', 'slate'):
+      self.assertIn(f'bg-{color}-500/20', defined)
+      self.assertIn(f'text-{color}-600', defined)
+    # Unknown palette names fall back to slate instead of an unstyled badge.
+    self.assertIn('"ODD": "slate"', page)
 
 
 if __name__ == '__main__':

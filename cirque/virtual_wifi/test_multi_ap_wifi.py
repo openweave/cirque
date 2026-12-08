@@ -16,7 +16,6 @@
 import os
 import shutil
 import socket
-import stat
 import struct
 import subprocess
 import tempfile
@@ -1282,9 +1281,9 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
     ext_file = os.path.join(tmp_rt, 'external_peer')
     with open(ext_file, 'w', encoding='utf-8') as f:
       f.write('')
-    self.assertEqual(
-        resolve_ctrl_reply_path(ext_file, os.path.join(tmp_rt, 'sub'), 'wlan0'),
-        ext_file,
+    # A path outside host_wpa_dir is never a reply target, even if it exists.
+    self.assertIsNone(
+        resolve_ctrl_reply_path(ext_file, os.path.join(tmp_rt, 'sub'), 'wlan0')
     )
 
     # WpaCtrlIfaceServer error handling (handler raising -> FAIL\n)
@@ -1478,10 +1477,9 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
       bad_ep.sock.sendto.assert_not_called()
       bad_ep.sock.recvfrom.side_effect = None
       bad_ep.sock.recvfrom.return_value = (b'PING', os.path.join(td, 'cli'))
-      with mock.patch('os.path.exists', return_value=True), mock.patch(
-          'os.stat',
-          return_value=SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600),
-      ):
+      # A real client socket inside host_wpa_dir is a valid reply target.
+      with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as cli_sock:
+        cli_sock.bind(os.path.join(td, 'cli'))
         bad_ep.sock.sendto.side_effect = OSError('send err')
         ctrl_srv._handle_readable_endpoint(bad_ep)
         bad_ep.sock.sendto.assert_called_once()
