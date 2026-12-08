@@ -13,11 +13,14 @@
 # limitations under the License.
 """Docker HCI PTY, Unix control proxy, hciconfig, and BlueZ bridge."""
 
+import json
 import logging
 import os
 import pty
 import select
+import shutil
 import socket
+import tempfile
 import threading
 import time
 import tty
@@ -100,10 +103,10 @@ _ORG_BLUEZ_DBUS_CONF_XML = (
 _HCICONFIG_SHIM_TEMPLATE = """#!/usr/bin/env python3
 import json, os, socket, struct, sys
 
-HOST = os.environ.get('VIRTUAL_BT_HOST', '{host}')
-PORT = int(os.environ.get('VIRTUAL_BT_CONTROL_PORT', '{control_port}'))
-RUNTIME_DIR = '{runtime_dir}'
-UNIX_CONTROL_SOCKS = ('/dev/virtual_bt/control.sock', '{control_sock_path}')
+HOST = os.environ.get('VIRTUAL_BT_HOST', {host_literal})
+PORT = int(os.environ.get('VIRTUAL_BT_CONTROL_PORT', {control_port_literal}))
+RUNTIME_DIR = {runtime_dir_literal}
+UNIX_CONTROL_SOCKS = ('/dev/virtual_bt/control.sock', {control_sock_path_literal})
 
 def rpc(cmd, **params):
   payload = (json.dumps({{'cmd': cmd, **params}}) + '\\n').encode('utf-8')
@@ -304,66 +307,133 @@ if __name__ == '__main__':
 
 
 class VirtualPtyHciBridge:
-  """Bridges a POSIX PTY device (/tmp/cirque_virtual_bt/hciX) to TCP H4."""
+  """Bridges a POSIX PTY device (<runtime_dir>/hciX) to TCP H4."""
 
   def __init__(
       self,
       controller_id: str,
       host: str,
       hci_tcp_port: int,
-      runtime_dir: str = '/tmp/cirque_virtual_bt',
+      runtime_dir: Optional[str] = None,
   ):
     self.controller_id = controller_id
     self.host = host
     self.hci_tcp_port = hci_tcp_port
-    self.runtime_dir = runtime_dir
+    self._owns_runtime_dir = runtime_dir is None
+    self.runtime_dir = (
+        runtime_dir
+        if runtime_dir is not None
+        else tempfile.mkdtemp(prefix='cirque_virtual_bt_pty_')
+    )
     self.master_fd: Optional[int] = None
     self.slave_fd: Optional[int] = None
     self.slave_name: str = ''
-    self.symlink_path: str = os.path.join(runtime_dir, controller_id)
+    self.symlink_path: str = os.path.join(self.runtime_dir, controller_id)
+    self._created_symlink = False
     self._running = False
     self._thread: Optional[threading.Thread] = None
     self._sock: Optional[socket.socket] = None
+    self._wake_r: Optional[int] = None
+    self._wake_w: Optional[int] = None
+
+  def _cleanup_resources(self) -> None:
+    """Closes sockets/FDs and removes the symlink created by this bridge."""
+    sock, self._sock = self._sock, None
+    if sock is not None:
+      try:
+        sock.close()
+      except OSError as exc:
+        logger.debug('PTY sock close: %s', exc)
+    for attr in ('master_fd', 'slave_fd', '_wake_r', '_wake_w'):
+      fd = getattr(self, attr)
+      setattr(self, attr, None)
+      if fd is not None:
+        try:
+          os.close(fd)
+        except OSError as exc:
+          logger.debug('PTY %s close: %s', attr, exc)
+    if self._created_symlink and os.path.lexists(self.symlink_path):
+      try:
+        os.unlink(self.symlink_path)
+      except OSError as exc:
+        logger.debug('PTY symlink unlink: %s', exc)
+    self._created_symlink = False
+    if self._owns_runtime_dir and os.path.isdir(self.runtime_dir):
+      shutil.rmtree(self.runtime_dir, ignore_errors=True)
 
   def start(self) -> str:
     """Starts the PTY-to-TCP H4 relay thread and returns the device symlink."""
     os.makedirs(self.runtime_dir, exist_ok=True)
-    self.master_fd, self.slave_fd = pty.openpty()
-    tty.setraw(self.slave_fd)
-    os.set_blocking(self.master_fd, False)
-    self.slave_name = os.ttyname(self.slave_fd)
     try:
-      os.chmod(self.slave_name, 0o666)
-    except OSError as exc:
-      logger.debug('chmod pty failed: %s', exc)
-    if os.path.lexists(self.symlink_path):
+      self.master_fd, self.slave_fd = pty.openpty()
+      tty.setraw(self.slave_fd)
+      os.set_blocking(self.master_fd, False)
+      self.slave_name = os.ttyname(self.slave_fd)
       try:
-        os.unlink(self.symlink_path)
+        os.chmod(self.slave_name, 0o666)
       except OSError as exc:
-        logger.debug('unlink old pty symlink failed: %s', exc)
-    os.symlink(self.slave_name, self.symlink_path)
-    # The controller's dedicated H4 port may still be coming up; retry
-    # refused connections for up to ~10 s before a final attempt.
-    for _ in range(20):
-      try:
+        logger.debug('chmod pty failed: %s', exc)
+      if os.path.lexists(self.symlink_path):
+        try:
+          os.unlink(self.symlink_path)
+        except OSError as exc:
+          logger.debug('unlink old pty symlink failed: %s', exc)
+      os.symlink(self.slave_name, self.symlink_path)
+      self._created_symlink = True
+      self._wake_r, self._wake_w = os.pipe()
+      os.set_blocking(self._wake_r, False)
+      os.set_blocking(self._wake_w, False)
+      # The controller's dedicated H4 port may still be coming up; retry
+      # refused connections for up to ~10 s before a final attempt.
+      for _ in range(20):
+        try:
+          self._sock = socket.create_connection(
+              (self.host, self.hci_tcp_port), timeout=5.0
+          )
+          break
+        except ConnectionRefusedError:
+          time.sleep(0.5)
+      else:
         self._sock = socket.create_connection(
             (self.host, self.hci_tcp_port), timeout=5.0
         )
-        break
-      except ConnectionRefusedError:
-        time.sleep(0.5)
-    else:
-      self._sock = socket.create_connection(
-          (self.host, self.hci_tcp_port), timeout=5.0
+      self._sock.settimeout(None)
+      self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+      self._running = True
+      self._thread = threading.Thread(
+          target=self._pump_loop,
+          name=f'pty-h4-{self.controller_id}',
+          daemon=True,
       )
-    self._sock.settimeout(None)
-    self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    self._running = True
-    self._thread = threading.Thread(
-        target=self._pump_loop, name=f'pty-h4-{self.controller_id}', daemon=True
-    )
-    self._thread.start()
-    return self.symlink_path
+      self._thread.start()
+      return self.symlink_path
+    except BaseException:
+      self._running = False
+      self._cleanup_resources()
+      raise
+
+  def _write_all_master(self, master_fd: int, data: bytes) -> bool:
+    """Writes all bytes to non-blocking master_fd, retrying partial writes."""
+    view = memoryview(data)
+    while view and self._running:
+      try:
+        written = os.write(master_fd, view)
+        if written <= 0:
+          return False
+        view = view[written:]
+      except BlockingIOError:
+        r_fds = [self._wake_r] if self._wake_r is not None else []
+        try:
+          rlist, wlist, _ = select.select(r_fds, [master_fd], [], 0.1)
+        except (ValueError, OSError):
+          return False
+        if rlist or not self._running:
+          return False
+        if not wlist:
+          continue
+      except OSError:
+        return False
+    return not view
 
   def _relay_single_fd(
       self, fd: int, master_fd: int, sock: socket.socket
@@ -373,65 +443,76 @@ class VirtualPtyHciBridge:
       try:
         data = os.read(master_fd, 4096)
         if not data:
+          self._running = False
           return False
         sock.sendall(data)
         return True
+      except BlockingIOError:
+        return True
       except OSError:
+        self._running = False
         return False
     try:
       data = sock.recv(4096)
       if not data:
         self._running = False
         return False
-      try:
-        os.write(master_fd, data)
-      except BlockingIOError as exc:
-        logger.debug('Master fd write would block: %s', exc)
+      if not self._write_all_master(master_fd, data):
+        self._running = False
+        return False
       return True
     except OSError:
       self._running = False
       return False
 
   def _pump_loop(self) -> None:
-    master_fd, sock = self.master_fd, self._sock
+    master_fd, sock, wake_r = self.master_fd, self._sock, self._wake_r
     if master_fd is None or sock is None:
       return
     try:
       sock_fd = sock.fileno()
     except OSError:
       return
+    watch_fds = [master_fd, sock_fd]
+    if wake_r is not None:
+      watch_fds.append(wake_r)
     while self._running:
       try:
-        rlist, _, _ = select.select([master_fd, sock_fd], [], [], 0.1)
+        rlist, _, _ = select.select(watch_fds, [], [], 0.1)
       except (ValueError, OSError):
+        self._running = False
+        break
+      if wake_r is not None and wake_r in rlist:
+        self._running = False
         break
       for fd in rlist:
         if not self._running or not self._relay_single_fd(fd, master_fd, sock):
+          self._running = False
           break
 
   def stop(self) -> None:
     self._running = False
-    if self._sock is not None:
+    wake_w = self._wake_w
+    if wake_w is not None:
       try:
-        self._sock.close()
+        os.write(wake_w, b'\x01')
       except OSError as exc:
-        logger.debug('PTY sock close: %s', exc)
-      self._sock = None
-    for fd in (self.master_fd, self.slave_fd):
-      if fd is not None:
-        try:
-          os.close(fd)
-        except OSError as exc:
-          logger.debug('PTY fd close: %s', exc)
-    self.master_fd = None
-    self.slave_fd = None
-    if os.path.lexists(self.symlink_path):
+        logger.debug('PTY wake write: %s', exc)
+    sock = self._sock
+    if sock is not None:
       try:
-        os.unlink(self.symlink_path)
+        sock.shutdown(socket.SHUT_RDWR)
       except OSError as exc:
-        logger.debug('PTY symlink unlink: %s', exc)
-    if self._thread is not None and self._thread.is_alive():
-      self._thread.join(timeout=1.5)
+        logger.debug('PTY sock shutdown: %s', exc)
+    thread = self._thread
+    if (
+        thread is not None
+        and thread.is_alive()
+        and thread is not threading.current_thread()
+    ):
+      thread.join(timeout=2.0)
+    self._thread = None
+    self._cleanup_resources()
 
 
 class DockerVirtualBtManager:
@@ -454,24 +535,21 @@ class DockerVirtualBtManager:
       hci_port: TCP port of the server's shared H4 channel.
       phy_port: TCP port of the server's link-layer PHY channel.
       runtime_dir: Host directory for sockets, PTY links, and generated files.
-        Defaults to $CIRQUE_VIRTUAL_BT_RUNTIME_DIR or /tmp/cirque_virtual_bt
-        (falling back to /tmp/cirque_virtual_bt_<uid> when unwritable).
+        Defaults to $CIRQUE_VIRTUAL_BT_RUNTIME_DIR or a private temporary
+        directory created via tempfile.mkdtemp(prefix='cirque_virtual_bt_').
       gatt_profile: BLE GATT profile the adapter bridges emulate. Defaults to
         cirque.virtual_bt.gatt_profile.get_default_profile(), resolved when a
         bridge first needs it.
     """
+    self._owns_runtime_dir = False
+    self._fallback_conf_dir: Optional[str] = None
     if runtime_dir is None:
       env_runtime_dir = os.environ.get('CIRQUE_VIRTUAL_BT_RUNTIME_DIR')
       if env_runtime_dir:
         runtime_dir = env_runtime_dir
       else:
-        default_dir = '/tmp/cirque_virtual_bt'
-        if os.path.lexists(default_dir) and not os.access(
-            default_dir, os.W_OK
-        ):
-          runtime_dir = f'/tmp/cirque_virtual_bt_{os.getuid()}'
-        else:
-          runtime_dir = default_dir
+        runtime_dir = tempfile.mkdtemp(prefix='cirque_virtual_bt_')
+        self._owns_runtime_dir = True
     self.host = host
     self.host_gateway = host
     self.control_port = control_port
@@ -523,6 +601,10 @@ class DockerVirtualBtManager:
       if self._shared_hci_proxy is not None:
         self._shared_hci_proxy.stop()
       self._control_proxy.stop()
+      if self._owns_runtime_dir and os.path.isdir(self.runtime_dir):
+        shutil.rmtree(self.runtime_dir, ignore_errors=True)
+      if self._fallback_conf_dir and os.path.isdir(self._fallback_conf_dir):
+        shutil.rmtree(self._fallback_conf_dir, ignore_errors=True)
       raise
 
   def _generate_tcp_relay_script(self) -> None:
@@ -551,16 +633,24 @@ class DockerVirtualBtManager:
         '  srv.listen(16)\n'
         '  while True:\n'
         '    c, _ = srv.accept()\n'
-        '    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)\n'
-        '    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n'
-        '    u.connect(usock)\n'
+        '    u = None\n'
+        '    try:\n'
+        '      c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)\n'
+        '      u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n'
+        '      u.connect(usock)\n'
+        '    except OSError:\n'
+        '      for s in (c, u):\n'
+        '        if s is not None:\n'
+        '          try: s.close()\n'
+        '          except OSError: pass\n'
+        '      continue\n'
         '    threading.Thread(target=pump, args=(c, u), daemon=True).start()\n'
         'if __name__ == "__main__": main()\n'
     )
     write_executable_script(self.tcp_relay_path, script, mode=0o755)
 
   def _generate_org_bluez_dbus_conf(self) -> str:
-    """Writes /tmp/cirque_virtual_bt/org.bluez.conf for container D-Bus."""
+    """Writes org.bluez.conf under runtime_dir for container D-Bus."""
     os.makedirs(self.runtime_dir, exist_ok=True)
     try:
       if os.path.exists(self.org_bluez_conf_path):
@@ -571,8 +661,8 @@ class DockerVirtualBtManager:
       with open(self.org_bluez_conf_path, 'w', encoding='utf-8') as f:
         f.write(_ORG_BLUEZ_DBUS_CONF_XML)
     except PermissionError:
-      fallback_dir = f'/tmp/cirque_virtual_bt_{os.getuid()}'
-      os.makedirs(fallback_dir, exist_ok=True)
+      fallback_dir = tempfile.mkdtemp(prefix='cirque_virtual_bt_conf_')
+      self._fallback_conf_dir = fallback_dir
       self.org_bluez_conf_path = os.path.join(fallback_dir, 'org.bluez.conf')
       with open(self.org_bluez_conf_path, 'w', encoding='utf-8') as f:
         f.write(_ORG_BLUEZ_DBUS_CONF_XML)
@@ -591,10 +681,10 @@ class DockerVirtualBtManager:
   def _generate_hciconfig_shim(self) -> None:
     """Generates a drop-in hciconfig binary script backed by Unix/TCP socket."""
     script = _HCICONFIG_SHIM_TEMPLATE.format(
-        host=self.host,
-        control_port=self.control_port,
-        control_sock_path=self.control_sock_path,
-        runtime_dir=self.runtime_dir,
+        host_literal=json.dumps(str(self.host)),
+        control_port_literal=json.dumps(str(int(self.control_port))),
+        control_sock_path_literal=json.dumps(str(self.control_sock_path)),
+        runtime_dir_literal=json.dumps(str(self.runtime_dir)),
     )
     write_executable_script(self.hciconfig_path, script, mode=0o755)
 
@@ -671,5 +761,10 @@ class DockerVirtualBtManager:
       for proxy in list(self.hci_proxies.values()):
         proxy.stop()
       self.hci_proxies.clear()
-      for cid in list(self.adapter_bridges.keys()):
+      all_cids = set(self.adapter_bridges) | set(self.pty_bridges)
+      for cid in list(all_cids):
         self.unregister_controller(cid)
+    if self._owns_runtime_dir and os.path.isdir(self.runtime_dir):
+      shutil.rmtree(self.runtime_dir, ignore_errors=True)
+    if self._fallback_conf_dir and os.path.isdir(self._fallback_conf_dir):
+      shutil.rmtree(self._fallback_conf_dir, ignore_errors=True)

@@ -21,6 +21,7 @@ import logging
 import os
 import time
 from typing import Dict, Optional, Set
+from xml.sax.saxutils import escape as xml_escape
 
 from cirque.virtual_bt.adapter_bridge import VirtualBluezAdapterBridge
 from cirque.virtual_bt.gatt_profile import BleGattProfile, get_default_profile
@@ -141,6 +142,9 @@ BLUEZ_INTROSPECT_XML = """
 
 def build_dbus_bus_conf_xml(socket_path: str) -> str:
   """Returns the permissive D-Bus daemon configuration XML for socket_path."""
+  escaped_socket_path = xml_escape(
+      str(socket_path), {'"': '&quot;', "'": '&apos;'}
+  )
   doctype = (
       '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus '
       'Configuration 1.0//EN"\n '
@@ -149,7 +153,7 @@ def build_dbus_bus_conf_xml(socket_path: str) -> str:
   return f"""{doctype}
 <busconfig>
   <type>system</type>
-  <listen>unix:path={socket_path}</listen>
+  <listen>unix:path={escaped_socket_path}</listen>
   <auth>EXTERNAL</auth>
   <auth>ANONYMOUS</auth>
   <allow_anonymous/>

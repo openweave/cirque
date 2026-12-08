@@ -95,6 +95,10 @@ CCCD_INDICATE = 0x0002
 # Bluetooth Base UUID suffix for 16-bit UUID expansion
 BLUETOOTH_BASE_UUID_SUFFIX = '-0000-1000-8000-00805f9b34fb'
 
+# Bounds on ATT Prepare Write queue per connection (prevents unbounded growth)
+MAX_PREPARE_WRITE_QUEUE = 64
+MAX_PREPARE_WRITE_BYTES = 64 * 1024
+
 
 def uuid_to_bytes(uuid_val: Union[int, str]) -> bytes:
   """Converts a 16-bit int or UUID string into little-endian wire bytes."""
@@ -123,13 +127,18 @@ def bytes_to_uuid_str(raw: bytes) -> str:
 
 def uuid_matches(u1: Union[int, str, bytes], u2: Union[int, str, bytes]) -> bool:
   """Compares two UUID representations for semantic equality."""
-  b1 = uuid_to_bytes(u1) if not isinstance(u1, bytes) else u1
-  b2 = uuid_to_bytes(u2) if not isinstance(u2, bytes) else u2
-  if len(b1) == len(b2):
-    return b1 == b2
-  s1 = bytes_to_uuid_str(b1)
-  s2 = bytes_to_uuid_str(b2)
-  return s1 == s2
+  try:
+    b1 = uuid_to_bytes(u1) if not isinstance(u1, bytes) else u1
+    b2 = uuid_to_bytes(u2) if not isinstance(u2, bytes) else u2
+    if len(b1) not in (2, 16) or len(b2) not in (2, 16):
+      return False
+    if len(b1) == len(b2):
+      return b1 == b2
+    s1 = bytes_to_uuid_str(b1)
+    s2 = bytes_to_uuid_str(b2)
+    return s1 == s2
+  except ValueError:
+    return False
 
 
 @dataclass
@@ -359,69 +368,185 @@ class AttDatabase:
     return None
 
 
+@dataclass
+class _AttConnectionState:
+  """Per-connection ATT bearer state (Bluetooth Core Spec Vol 3, Part F)."""
+
+  effective_mtu: int = 23
+  cccd_states: Dict[int, int] = field(default_factory=dict)
+  prepare_write_queue: List[Tuple[int, int, bytes]] = field(
+      default_factory=list
+  )
+
+
 class AttServer:
   """ATT Protocol Server handling incoming requests against an AttDatabase."""
 
-  def __init__(self, database: Optional[AttDatabase] = None, mtu: int = 517):
+  def __init__(
+      self,
+      database: Optional[AttDatabase] = None,
+      mtu: int = 517,
+      *,
+      max_prepare_write_queue: int = MAX_PREPARE_WRITE_QUEUE,
+      max_prepare_write_bytes: int = MAX_PREPARE_WRITE_BYTES,
+  ):
     self.database = database or AttDatabase()
     self.mtu = mtu
-    self.effective_mtu = 23
-    self.cccd_states: Dict[int, int] = {}
-    self._prepare_write_queue: List[Tuple[int, int, bytes]] = []
+    self.max_prepare_write_queue = max_prepare_write_queue
+    self.max_prepare_write_bytes = max_prepare_write_bytes
+    self._conn_states: Dict[int, _AttConnectionState] = {}
+    self._last_conn_handle: int = 0
     self.on_write_callback: Optional[Callable[[int, bytes], None]] = None
     self.on_cccd_callback: Optional[Callable[[int, int], None]] = None
 
-  def reset_connection_state(self) -> None:
+  def _get_conn_state(
+      self, conn_handle: Optional[int] = None
+  ) -> _AttConnectionState:
+    handle = self._last_conn_handle if conn_handle is None else conn_handle
+    return self._conn_states.setdefault(handle, _AttConnectionState())
+
+  def get_effective_mtu(self, conn_handle: Optional[int] = None) -> int:
+    """Returns the negotiated ATT_MTU for conn_handle (default 23)."""
+    handle = self._last_conn_handle if conn_handle is None else conn_handle
+    state = self._conn_states.get(handle)
+    return state.effective_mtu if state is not None else 23
+
+  def get_cccd_states(
+      self, conn_handle: Optional[int] = None
+  ) -> Dict[int, int]:
+    """Returns the CCCD state map for conn_handle."""
+    return self._get_conn_state(conn_handle).cccd_states
+
+  def get_prepare_write_queue(
+      self, conn_handle: Optional[int] = None
+  ) -> List[Tuple[int, int, bytes]]:
+    """Returns the pending prepare-write queue for conn_handle."""
+    return self._get_conn_state(conn_handle).prepare_write_queue
+
+  def snapshot_connection_state(
+      self, conn_handle: int
+  ) -> Tuple[int, Optional[_AttConnectionState]]:
+    """Snapshots conn_handle state and active handle for isolated replay."""
+    existing = self._conn_states.get(conn_handle)
+    copied = (
+        _AttConnectionState(
+            effective_mtu=existing.effective_mtu,
+            cccd_states=dict(existing.cccd_states),
+            prepare_write_queue=list(existing.prepare_write_queue),
+        )
+        if existing is not None
+        else None
+    )
+    return (self._last_conn_handle, copied)
+
+  def restore_connection_state(
+      self,
+      conn_handle: int,
+      snapshot: Tuple[int, Optional[_AttConnectionState]],
+  ) -> None:
+    """Restores a snapshot previously taken by snapshot_connection_state."""
+    prev_last, prev_state = snapshot
+    if prev_state is None:
+      self._conn_states.pop(conn_handle, None)
+    else:
+      self._conn_states[conn_handle] = prev_state
+    self._last_conn_handle = prev_last
+
+  @property
+  def effective_mtu(self) -> int:
+    return self.get_effective_mtu()
+
+  @effective_mtu.setter
+  def effective_mtu(self, value: int) -> None:
+    self._get_conn_state().effective_mtu = int(value)
+
+  @property
+  def cccd_states(self) -> Dict[int, int]:
+    return self._get_conn_state().cccd_states
+
+  @cccd_states.setter
+  def cccd_states(self, value: Dict[int, int]) -> None:
+    self._get_conn_state().cccd_states = dict(value)
+
+  @property
+  def _prepare_write_queue(self) -> List[Tuple[int, int, bytes]]:
+    return self._get_conn_state().prepare_write_queue
+
+  @_prepare_write_queue.setter
+  def _prepare_write_queue(self, value: List[Tuple[int, int, bytes]]) -> None:
+    self._get_conn_state().prepare_write_queue = list(value)
+
+  def reset_connection_state(
+      self, conn_handle: Optional[int] = None
+  ) -> None:
     """Resets per-connection ATT state (default MTU 23 and CCCD flags)."""
-    self.effective_mtu = 23
-    self.cccd_states.clear()
-    self._prepare_write_queue.clear()
+    if conn_handle is None:
+      self._conn_states.clear()
+      self._last_conn_handle = 0
+      return
+    self._conn_states.pop(conn_handle, None)
+    if self._last_conn_handle == conn_handle:
+      self._last_conn_handle = next(iter(self._conn_states), 0)
 
   def set_database(self, database: AttDatabase) -> None:
     self.database = database
     self.reset_connection_state()
 
-  def is_indication_enabled(self, cccd_handle: int) -> bool:
+  def is_indication_enabled(
+      self, cccd_handle: int, conn_handle: Optional[int] = None
+  ) -> bool:
     """Returns True if CCCD at cccd_handle has indications (0x0002) enabled."""
-    return bool(self.cccd_states.get(cccd_handle, 0) & CCCD_INDICATE)
+    handle = self._last_conn_handle if conn_handle is None else conn_handle
+    state = self._conn_states.get(handle)
+    if state is None:
+      return False
+    return bool(state.cccd_states.get(cccd_handle, 0) & CCCD_INDICATE)
 
-  def is_notification_enabled(self, cccd_handle: int) -> bool:
+  def is_notification_enabled(
+      self, cccd_handle: int, conn_handle: Optional[int] = None
+  ) -> bool:
     """Returns True if CCCD at cccd_handle has notifications (0x0001) enabled."""
-    return bool(self.cccd_states.get(cccd_handle, 0) & CCCD_NOTIFY)
+    handle = self._last_conn_handle if conn_handle is None else conn_handle
+    state = self._conn_states.get(handle)
+    if state is None:
+      return False
+    return bool(state.cccd_states.get(cccd_handle, 0) & CCCD_NOTIFY)
 
   def handle_request(
       self, conn_handle: int, att_pdu: bytes
   ) -> Optional[bytes]:
     """Dispatches an incoming ATT PDU and returns the response PDU or None."""
-    del conn_handle
     if not att_pdu:
       return None
+    self._last_conn_handle = conn_handle
     opcode = att_pdu[0]
     payload = att_pdu[1:]
 
     if opcode == ATT_OP_EXCHANGE_MTU_REQ:
-      return self._handle_exchange_mtu(payload)
+      return self._handle_exchange_mtu(payload, conn_handle)
     if opcode == ATT_OP_READ_BY_GROUP_TYPE_REQ:
-      return self._handle_read_by_group_type(payload)
+      return self._handle_read_by_group_type(payload, conn_handle)
     if opcode == ATT_OP_FIND_BY_TYPE_VALUE_REQ:
-      return self._handle_find_by_type_value(payload)
+      return self._handle_find_by_type_value(payload, conn_handle)
     if opcode == ATT_OP_READ_BY_TYPE_REQ:
-      return self._handle_read_by_type(payload)
+      return self._handle_read_by_type(payload, conn_handle)
     if opcode == ATT_OP_FIND_INFO_REQ:
-      return self._handle_find_info(payload)
+      return self._handle_find_info(payload, conn_handle)
     if opcode == ATT_OP_READ_REQ:
-      return self._handle_read(payload)
+      return self._handle_read(payload, conn_handle)
     if opcode == ATT_OP_READ_BLOB_REQ:
-      return self._handle_read_blob(payload)
+      return self._handle_read_blob(payload, conn_handle)
     if opcode == ATT_OP_WRITE_REQ:
-      return self._handle_write(payload, need_response=True)
+      return self._handle_write(
+          payload, need_response=True, conn_handle=conn_handle
+      )
     if opcode == ATT_OP_WRITE_CMD:
-      self._handle_write(payload, need_response=False)
+      self._handle_write(payload, need_response=False, conn_handle=conn_handle)
       return None
     if opcode == ATT_OP_PREPARE_WRITE_REQ:
-      return self._handle_prepare_write(payload)
+      return self._handle_prepare_write(payload, conn_handle)
     if opcode == ATT_OP_EXECUTE_WRITE_REQ:
-      return self._handle_execute_write(payload)
+      return self._handle_execute_write(payload, conn_handle)
     # Unknown or unsupported opcode
     return struct.pack(
         '<BBHB', ATT_OP_ERROR_RSP, opcode, 0x0000, ATT_ERR_REQ_NOT_SUPPORTED
@@ -433,7 +558,9 @@ class AttServer:
     """Convenience alias for handle_request."""
     return self.handle_request(conn_handle, att_pdu)
 
-  def _handle_exchange_mtu(self, payload: bytes) -> bytes:
+  def _handle_exchange_mtu(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 2:
       return struct.pack(
           '<BBHB',
@@ -443,10 +570,14 @@ class AttServer:
           ATT_ERR_INVALID_PDU,
       )
     client_mtu = struct.unpack('<H', payload[:2])[0]
-    self.effective_mtu = max(23, min(client_mtu, self.mtu))
+    self._get_conn_state(conn_handle).effective_mtu = max(
+        23, min(client_mtu, self.mtu)
+    )
     return struct.pack('<BH', ATT_OP_EXCHANGE_MTU_RSP, self.mtu)
 
-  def _handle_read_by_group_type(self, payload: bytes) -> bytes:
+  def _handle_read_by_group_type(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 6:
       return struct.pack(
           '<BBHB',
@@ -493,7 +624,7 @@ class AttServer:
       )
     elem_len = 4 + len(matches[0].value)
     packed_items = bytearray()
-    max_payload = self.effective_mtu - 2  # Opcode (1) + Length (1)
+    max_payload = self.get_effective_mtu(conn_handle) - 2  # Opcode + Length
     for m in matches:
       if 4 + len(m.value) != elem_len:
         break
@@ -507,7 +638,9 @@ class AttServer:
         + bytes(packed_items)
     )
 
-  def _handle_find_by_type_value(self, payload: bytes) -> bytes:
+  def _handle_find_by_type_value(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 6:
       return struct.pack(
           '<BBHB',
@@ -534,8 +667,8 @@ class AttServer:
       if h > end_h:
         break
       attr = self.database.attributes[h]
-      if uuid_matches(attr.type_uuid, type_bytes) and uuid_matches(
-          attr.value, expected_val
+      if uuid_matches(attr.type_uuid, type_bytes) and (
+          attr.value == expected_val or uuid_matches(attr.value, expected_val)
       ):
         matches.append(attr)
 
@@ -548,7 +681,7 @@ class AttServer:
           ATT_ERR_ATTRIBUTE_NOT_FOUND,
       )
     packed_items = bytearray()
-    max_payload = self.effective_mtu - 1  # Opcode (1)
+    max_payload = self.get_effective_mtu(conn_handle) - 1  # Opcode (1)
     for m in matches:
       if len(packed_items) + 4 > max_payload:
         break
@@ -556,7 +689,9 @@ class AttServer:
 
     return struct.pack('<B', ATT_OP_FIND_BY_TYPE_VALUE_RSP) + bytes(packed_items)
 
-  def _handle_read_by_type(self, payload: bytes) -> bytes:
+  def _handle_read_by_type(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 6:
       return struct.pack(
           '<BBHB',
@@ -603,11 +738,12 @@ class AttServer:
           start_h,
           ATT_ERR_ATTRIBUTE_NOT_FOUND,
       )
-    max_val_len = min(253, max(1, self.effective_mtu - 4))
+    eff_mtu = self.get_effective_mtu(conn_handle)
+    max_val_len = min(253, max(1, eff_mtu - 4))
     first_val = matches[0].value[:max_val_len]
     elem_len = 2 + len(first_val)
     packed_items = bytearray()
-    max_payload = self.effective_mtu - 2
+    max_payload = eff_mtu - 2
     for m in matches:
       m_val = m.value[:max_val_len]
       if 2 + len(m_val) != elem_len:
@@ -622,7 +758,9 @@ class AttServer:
         + bytes(packed_items)
     )
 
-  def _handle_find_info(self, payload: bytes) -> bytes:
+  def _handle_find_info(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 4:
       return struct.pack(
           '<BBHB',
@@ -659,7 +797,7 @@ class AttServer:
     first_len = len(matches[0].type_uuid)
     fmt = 0x01 if first_len == 2 else 0x02
     elem_len = 2 + first_len
-    max_payload = self.effective_mtu - 2
+    max_payload = self.get_effective_mtu(conn_handle) - 2
     packed_items = bytearray()
     for m in matches:
       if len(m.type_uuid) != first_len:
@@ -671,7 +809,7 @@ class AttServer:
 
     return struct.pack('<BB', ATT_OP_FIND_INFO_RSP, fmt) + bytes(packed_items)
 
-  def _handle_read(self, payload: bytes) -> bytes:
+  def _handle_read(self, payload: bytes, conn_handle: int = 0) -> bytes:
     if len(payload) < 2:
       return struct.pack(
           '<BBHB',
@@ -698,10 +836,12 @@ class AttServer:
             'ATT on_read callback exception on handle 0x%04x: %s', handle, exc
         )
     val = attr.value
-    max_len = self.effective_mtu - 1
+    max_len = self.get_effective_mtu(conn_handle) - 1
     return struct.pack('<B', ATT_OP_READ_RSP) + val[:max_len]
 
-  def _handle_read_blob(self, payload: bytes) -> bytes:
+  def _handle_read_blob(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 4:
       return struct.pack(
           '<BBHB',
@@ -736,13 +876,28 @@ class AttServer:
           handle,
           ATT_ERR_INVALID_OFFSET,
       )
-    max_len = self.effective_mtu - 1
+    max_len = self.get_effective_mtu(conn_handle) - 1
     return (
         struct.pack('<B', ATT_OP_READ_BLOB_RSP)
         + val[offset : offset + max_len]
     )
 
-  def _handle_write(self, payload: bytes, need_response: bool) -> Optional[bytes]:
+  def _apply_cccd_write(
+      self, conn_handle: int, attr: AttAttribute, data: bytes
+  ) -> None:
+    """Commits a validated 2-byte CCCD value for conn_handle and notifies."""
+    cccd_val = struct.unpack('<H', data)[0]
+    attr.value = data
+    self._get_conn_state(conn_handle).cccd_states[attr.handle] = cccd_val
+    if self.on_cccd_callback is not None:
+      try:
+        self.on_cccd_callback(attr.handle, cccd_val)
+      except Exception as exc:
+        logger.warning('CCCD callback exception: %s', exc)
+
+  def _handle_write(
+      self, payload: bytes, need_response: bool, conn_handle: int = 0
+  ) -> Optional[bytes]:
     req_opcode = ATT_OP_WRITE_REQ if need_response else ATT_OP_WRITE_CMD
     if len(payload) < 2:
       if not need_response:
@@ -772,20 +927,13 @@ class AttServer:
         if not need_response:
           return None
         return struct.pack(
-          '<BBHB',
-          ATT_OP_ERROR_RSP,
-          req_opcode,
-          handle,
-          ATT_ERR_INVALID_ATTR_VALUE_LEN,
+            '<BBHB',
+            ATT_OP_ERROR_RSP,
+            req_opcode,
+            handle,
+            ATT_ERR_INVALID_ATTR_VALUE_LEN,
         )
-      cccd_val = struct.unpack('<H', data)[0]
-      attr.value = data
-      self.cccd_states[handle] = cccd_val
-      if self.on_cccd_callback is not None:
-        try:
-          self.on_cccd_callback(handle, cccd_val)
-        except Exception as exc:
-          logger.warning('CCCD callback exception: %s', exc)
+      self._apply_cccd_write(conn_handle, attr, data)
       if need_response:
         return struct.pack('<B', ATT_OP_WRITE_RSP)
       return None
@@ -809,7 +957,9 @@ class AttServer:
       return struct.pack('<B', ATT_OP_WRITE_RSP)
     return None
 
-  def _handle_prepare_write(self, payload: bytes) -> bytes:
+  def _handle_prepare_write(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 4:
       return struct.pack(
           '<BBHB',
@@ -828,10 +978,25 @@ class AttServer:
           handle,
           ATT_ERR_INVALID_HANDLE,
       )
-    self._prepare_write_queue.append((handle, offset, chunk))
+    queue = self._get_conn_state(conn_handle).prepare_write_queue
+    queued_bytes = sum(len(item[2]) for item in queue)
+    if (
+        len(queue) >= self.max_prepare_write_queue
+        or queued_bytes + len(chunk) > self.max_prepare_write_bytes
+    ):
+      return struct.pack(
+          '<BBHB',
+          ATT_OP_ERROR_RSP,
+          ATT_OP_PREPARE_WRITE_REQ,
+          handle,
+          ATT_ERR_PREPARE_QUEUE_FULL,
+      )
+    queue.append((handle, offset, chunk))
     return struct.pack('<B', ATT_OP_PREPARE_WRITE_RSP) + payload
 
-  def _handle_execute_write(self, payload: bytes) -> bytes:
+  def _handle_execute_write(
+      self, payload: bytes, conn_handle: int = 0
+  ) -> bytes:
     if len(payload) < 1:
       return struct.pack(
           '<BBHB',
@@ -841,8 +1006,9 @@ class AttServer:
           ATT_ERR_INVALID_PDU,
       )
     flags = payload[0]
-    queued = list(self._prepare_write_queue)
-    self._prepare_write_queue.clear()
+    queue = self._get_conn_state(conn_handle).prepare_write_queue
+    queued = list(queue)
+    queue.clear()
     if flags == 0x00:
       return struct.pack('<B', ATT_OP_EXECUTE_WRITE_RSP)
     if flags != 0x01:
@@ -884,7 +1050,21 @@ class AttServer:
 
     for handle in ordered_handles:
       attr = self.database.attributes[handle]
+      if attr.is_cccd and len(staged[handle]) != 2:
+        return struct.pack(
+            '<BBHB',
+            ATT_OP_ERROR_RSP,
+            ATT_OP_EXECUTE_WRITE_REQ,
+            handle,
+            ATT_ERR_INVALID_ATTR_VALUE_LEN,
+        )
+
+    for handle in ordered_handles:
+      attr = self.database.attributes[handle]
       data = bytes(staged[handle])
+      if attr.is_cccd:
+        self._apply_cccd_write(conn_handle, attr, data)
+        continue
       attr.value = data
       if attr.on_write is not None:
         try:
@@ -1169,6 +1349,10 @@ def decode_read_by_group_type_rsp(
   if len(pdu) < 2 or pdu[0] != ATT_OP_READ_BY_GROUP_TYPE_RSP:
     raise ValueError(f'Invalid ATT Read By Group Type Response: {pdu!r}')
   elem_len = pdu[1]
+  if elem_len < 4:
+    raise ValueError(
+        f'Invalid ATT Read By Group Type Response element length: {elem_len}'
+    )
   items = []
   raw = pdu[2:]
   for offset in range(0, len(raw), elem_len):
@@ -1210,6 +1394,10 @@ def decode_read_by_type_rsp(
   if len(pdu) < 2 or pdu[0] != ATT_OP_READ_BY_TYPE_RSP:
     raise ValueError(f'Invalid ATT Read By Type Response: {pdu!r}')
   elem_len = pdu[1]
+  if elem_len < 5:
+    raise ValueError(
+        f'Invalid ATT Read By Type Response element length: {elem_len}'
+    )
   items = []
   raw = pdu[2:]
   for offset in range(0, len(raw), elem_len):
@@ -1232,6 +1420,8 @@ def decode_find_info_rsp(pdu: bytes) -> List[Tuple[int, bytes]]:
   if len(pdu) < 2 or pdu[0] != ATT_OP_FIND_INFO_RSP:
     raise ValueError(f'Invalid ATT Find Info Response: {pdu!r}')
   fmt = pdu[1]
+  if fmt not in (0x01, 0x02):
+    raise ValueError(f'Invalid ATT Find Info Response format: 0x{fmt:02X}')
   unit_len = 4 if fmt == 0x01 else 18
   items = []
   raw = pdu[2:]

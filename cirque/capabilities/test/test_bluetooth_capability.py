@@ -317,26 +317,25 @@ class TestVirtualBluetoothControllerSystem(unittest.TestCase):
       self.assertNotIn('PSCAN', out)
       self.assertNotIn('ISCAN', out)
 
-      # Verify per-container D-Bus directory and org.bluez.conf are mounted
-      # without forcing network_mode: host (preserving docker_network: Ipv6).
-      rt_dir = os.environ.get('CIRQUE_VIRTUAL_BT_RUNTIME_DIR')
-      if not rt_dir:
-        rt_dir = '/tmp/cirque_virtual_bt'
-        if os.path.lexists(rt_dir) and not os.access(rt_dir, os.W_OK):
-          rt_dir = f'/tmp/cirque_virtual_bt_{os.getuid()}'
+      # Verify per-container D-Bus directory, read-only bin/ overlay, and
+      # org.bluez.conf are mounted without forcing network_mode: host.
+      rt_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.runtime_dir
+      bin_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.bin_dir
       self.assertIn(
           f'{rt_dir}/containers/hci0/dbus:/run/dbus',
           args0['volumes'],
       )
-      expected_conf_mounts = {
-          f'{rt_dir}/org.bluez.conf:/etc/dbus-1/system.d/org.bluez.conf:ro',
-          f'/tmp/cirque_virtual_bt_{os.getuid()}/org.bluez.conf:'
-          '/etc/dbus-1/system.d/org.bluez.conf:ro',
-      }
-      self.assertTrue(
-          expected_conf_mounts.intersection(args0['volumes']),
-          f'Missing org.bluez.conf mount in {args0["volumes"]}',
+      self.assertIn(f'{rt_dir}:/dev/virtual_bt', args0['volumes'])
+      self.assertIn(f'{bin_dir}:/dev/virtual_bt/bin:ro', args0['volumes'])
+      self.assertGreater(
+          args0['volumes'].index(f'{bin_dir}:/dev/virtual_bt/bin:ro'),
+          args0['volumes'].index(f'{rt_dir}:/dev/virtual_bt'),
       )
+      self.assertIn(
+          f'{rt_dir}/org.bluez.conf:/etc/dbus-1/system.d/org.bluez.conf:ro',
+          args0['volumes'],
+      )
+      self.assertEqual(cap0.virtual_bt_host, '127.0.0.1')
       self.assertNotIn('network_mode', args0)
       dbus_svc = BlueToothCapability._SHARED_BLUEZ_DBUS
       self.assertIsNotNone(dbus_svc)
@@ -1328,56 +1327,116 @@ class TestGattDiscoveryAndAttDatabase(unittest.TestCase):
   def test_docker_manager_runtime_dir_unwritable_fallback_and_env_override(
       self,
   ):
-    """Unwritable /tmp/cirque_virtual_bt falls back to per-UID runtime_dir."""
+    """Unset env allocates a private mkdtemp dir; explicit env is honored."""
+    import stat
     from unittest.mock import patch
-
-    real_lexists = os.path.lexists
-    real_access = os.access
-
-    def _fake_lexists(path):
-      if path == '/tmp/cirque_virtual_bt':
-        return True
-      return real_lexists(path)
-
-    def _fake_access(path, mode):
-      if path == '/tmp/cirque_virtual_bt' and (mode & os.W_OK):
-        return False
-      return real_access(path, mode)
 
     env_without_rt = {
         k: v
         for k, v in os.environ.items()
         if k != 'CIRQUE_VIRTUAL_BT_RUNTIME_DIR'
     }
-    with (
-        patch.dict(os.environ, env_without_rt, clear=True),
-        patch('os.path.lexists', side_effect=_fake_lexists),
-        patch('os.access', side_effect=_fake_access),
-    ):
-      mgr = DockerVirtualBtManager(
+    with patch.dict(os.environ, env_without_rt, clear=True):
+      mgr1 = DockerVirtualBtManager(
           '127.0.0.1', self.control_port, self.hci_port, self.phy_port
       )
+      mgr2 = DockerVirtualBtManager(
+          '127.0.0.1', self.control_port, self.hci_port, self.phy_port
+      )
+      rt1, rt2 = mgr1.runtime_dir, mgr2.runtime_dir
       try:
-        self.assertEqual(
-            mgr.runtime_dir, f'/tmp/cirque_virtual_bt_{os.getuid()}'
+        self.assertTrue(
+            os.path.basename(rt1).startswith('cirque_virtual_bt_'), rt1
         )
+        self.assertNotEqual(rt1, '/tmp/cirque_virtual_bt')
+        self.assertNotEqual(rt1, f'/tmp/cirque_virtual_bt_{os.getuid()}')
+        self.assertNotEqual(rt1, rt2)
+        self.assertEqual(stat.S_IMODE(os.stat(rt1).st_mode), 0o700)
       finally:
-        mgr.stop_all()
+        mgr1.stop_all()
+        mgr2.stop_all()
+      self.assertFalse(os.path.exists(rt1))
+      self.assertFalse(os.path.exists(rt2))
 
     explicit_dir = tempfile.mkdtemp(prefix='cirque_vbt_explicit_env_')
     try:
       with patch.dict(
           os.environ, {'CIRQUE_VIRTUAL_BT_RUNTIME_DIR': explicit_dir}
       ):
-        mgr2 = DockerVirtualBtManager(
+        mgr3 = DockerVirtualBtManager(
             '127.0.0.1', self.control_port, self.hci_port, self.phy_port
         )
         try:
-          self.assertEqual(mgr2.runtime_dir, explicit_dir)
+          self.assertEqual(mgr3.runtime_dir, explicit_dir)
         finally:
-          mgr2.stop_all()
+          mgr3.stop_all()
+        # Caller-provided runtime_dir must not be deleted by stop_all().
+        self.assertTrue(os.path.isdir(explicit_dir))
     finally:
       shutil.rmtree(explicit_dir, ignore_errors=True)
+
+  def test_default_virtual_bt_host_loopback_and_env_override(self):
+    """VirtualBluetoothServer defaults to 127.0.0.1 and honors env override."""
+    from unittest.mock import patch
+
+    BlueToothCapability.stop_virtual_server()
+    BlueToothCapability.BLE_ADAPTS_LIST.clear()
+    env_no_host = {
+        k: v for k, v in os.environ.items() if k != 'CIRQUE_VIRTUAL_BT_HOST'
+    }
+    try:
+      with patch.dict(os.environ, env_no_host, clear=True):
+        srv = BlueToothCapability.get_or_start_virtual_server()
+        self.assertEqual(srv.host, '127.0.0.1')
+      BlueToothCapability.stop_virtual_server()
+
+      with patch.dict(os.environ, {'CIRQUE_VIRTUAL_BT_HOST': '0.0.0.0'}):
+        srv2 = BlueToothCapability.get_or_start_virtual_server()
+        self.assertEqual(srv2.host, '0.0.0.0')
+    finally:
+      BlueToothCapability.stop_virtual_server()
+      BlueToothCapability.BLE_ADAPTS_LIST.clear()
+
+  def test_legacy_ble_adapts_list_bytes_vs_str_cleanup(self):
+    """Legacy btvirt adapter allocation and cleanup handle str/bytes cleanly."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    BlueToothCapability.BLE_ADAPTS_LIST.clear()
+    cap = BlueToothCapability.__new__(BlueToothCapability)
+    cap.logger = BlueToothCapability.__dict__.get('logger') or unittest.mock.MagicMock()
+    cap.use_virtual_bt_tcp = False
+    cap.ble_adapt = ''
+    cap.ble_adapt_id = 0
+
+    fake_hciconfig = SimpleNamespace(returncode=0, stdout=b'hci0:\nhci1:\n', stderr=b'')
+    try:
+      with patch(
+          'cirque.capabilities.bluetoothcapability.utils.host_run',
+          return_value=fake_hciconfig,
+      ) as mock_run:
+        cap._get_ble_controller()
+        self.assertEqual(cap.ble_adapt, 'hci0')
+        self.assertEqual(cap.ble_adapt_id, 0)
+        self.assertEqual(BlueToothCapability.BLE_ADAPTS_LIST, ['hci0'])
+
+        cap.disable_capability(None)
+        self.assertEqual(BlueToothCapability.BLE_ADAPTS_LIST, [])
+        cmds = [call.args[1] for call in mock_run.call_args_list]
+        self.assertIn('killall btvirt', cmds)
+        self.assertIn('killall bluetoothd', cmds)
+
+      # Also verify defensive cleanup if a legacy bytes entry is already present.
+      BlueToothCapability.BLE_ADAPTS_LIST.append(b'hci2')
+      cap.ble_adapt = 'hci2'
+      with patch(
+          'cirque.capabilities.bluetoothcapability.utils.host_run',
+          return_value=SimpleNamespace(returncode=0, stdout=b'', stderr=b''),
+      ):
+        cap.disable_capability(None)
+      self.assertEqual(BlueToothCapability.BLE_ADAPTS_LIST, [])
+    finally:
+      BlueToothCapability.BLE_ADAPTS_LIST.clear()
 
 
 if __name__ == '__main__':

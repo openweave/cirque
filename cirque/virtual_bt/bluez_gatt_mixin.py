@@ -20,6 +20,7 @@ handlers for userspace BlueZ emulation.
 import logging
 import os
 import queue
+import socket
 import struct
 import threading
 import time
@@ -37,6 +38,52 @@ logger = logging.getLogger('VirtualBtBluezDbus')
 
 class BluezGattPeripheralMixin:
   """Mixin providing GATT peripheral SEQPACKET bridge and Device1 handlers."""
+
+  def _state_lock(self) -> threading.RLock:
+    """Returns self._lock, lazily creating an RLock for bare mixin hosts."""
+    return self.__dict__.setdefault('_lock', threading.RLock())
+
+  @staticmethod
+  def _bridge_lock(bridge) -> threading.RLock:
+    """Returns bridge._lock, lazily creating an RLock for test doubles."""
+    return bridge.__dict__.setdefault('_lock', threading.RLock())
+
+  def _on_glib_mainloop_thread(self) -> bool:
+    """Returns True when executing on the active GLib MainLoop thread."""
+    thread = getattr(self, '_thread', None)
+    return bool(
+        getattr(self, '_running', False)
+        and thread is not None
+        and threading.current_thread() is thread
+    )
+
+  def _snapshot_adapter_bridges(self) -> list:
+    """Snapshots (controller_id, bridge) pairs under docker_manager._lock."""
+    mgr_lock = getattr(self.docker_manager, '_lock', None)
+    if mgr_lock is not None:
+      with mgr_lock:
+        return list(self.docker_manager.adapter_bridges.items())
+    return list(self.docker_manager.adapter_bridges.items())
+
+  @staticmethod
+  def _shutdown_and_close_fd(fd: int) -> None:
+    """Shuts down socket FDs cleanly to unblock readers, then closes fd."""
+    sock = None
+    try:
+      sock = socket.socket(fileno=fd)
+      try:
+        sock.shutdown(socket.SHUT_RDWR)
+      except OSError as exc:
+        logger.debug('Shutdown peripheral socket FD %d notice: %s', fd, exc)
+    except OSError as exc:
+      logger.debug('FD %d is not a socket (skipping shutdown): %s', fd, exc)
+    finally:
+      if sock is not None:
+        sock.detach()
+    try:
+      os.close(fd)
+    except OSError as exc:
+      logger.debug('Failed closing peripheral FD %d: %s', fd, exc)
 
   def _build_managed_objects_dict(self) -> dict:
     """Builds the GetManagedObjects dictionary for all virtual adapters."""
@@ -208,17 +255,19 @@ class BluezGattPeripheralMixin:
       except Exception as exc:  # pylint: disable=broad-exception-caught
         logger.debug('InterfacesAdded emit failed: %s', exc)
 
-  @staticmethod
-  def _enable_peripheral_c2_cccd(p_bridge) -> None:
+  @classmethod
+  def _enable_peripheral_c2_cccd(cls, p_bridge) -> None:
     """Writes 0x0002 (indications) to the discovered C2 CCCD over ATT."""
-    if not p_bridge.connected_handles:
-      return
-    handle = next(iter(p_bridge.connected_handles.keys()))
-    disc = p_bridge.discovered_gatt.get(handle)
-    if disc and disc.indicate_cccd_handle:
-      cccd_write_pdu = struct.pack(
-          '<BHH', 0x12, disc.indicate_cccd_handle, 0x0002
+    with cls._bridge_lock(p_bridge):
+      handle = next(iter(p_bridge.connected_handles.keys()), None)
+      disc = (
+          p_bridge.discovered_gatt.get(handle)
+          if handle is not None
+          else None
       )
+      cccd_handle = disc.indicate_cccd_handle if disc else None
+    if handle is not None and cccd_handle:
+      cccd_write_pdu = struct.pack('<BHH', 0x12, cccd_handle, 0x0002)
       try:
         p_bridge.send_att_request(handle, cccd_write_pdu, timeout=3.0)
       except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -231,8 +280,10 @@ class BluezGattPeripheralMixin:
     del peer_addr  # Unused; kept for the worker call signature.
     time.sleep(0.05)
     self._enable_peripheral_c2_cccd(bridge)
-    for p_cid in list(self.docker_manager.adapter_bridges):
-      if p_cid in self._get_c1_written_set():
+    for p_cid, _ in self._snapshot_adapter_bridges():
+      with self._state_lock():
+        has_c1 = p_cid in self._get_c1_written_set()
+      if has_c1:
         self._acquire_peripheral_c2_notify(p_cid, bridge.bd_addr)
 
   def _get_c1_written_set(self) -> set:
@@ -245,15 +296,16 @@ class BluezGattPeripheralMixin:
 
   def _resolve_peripheral_peer_addr(self, controller_id: str) -> str:
     """Resolves the Central peer BD_ADDR connected to controller_id."""
-    bridge = self.docker_manager.adapter_bridges.get(controller_id)
+    bridges = self._snapshot_adapter_bridges()
+    bridge = dict(bridges).get(controller_id)
     peer_addr = 'AA:BB:CC:DD:EE:01'
-    if bridge and bridge.connected_handles:
-      peer_addr = next(iter(bridge.connected_handles.values()))
-    else:
-      for other_cid, other_b in self.docker_manager.adapter_bridges.items():
-        if other_cid != controller_id:
-          peer_addr = other_b.bd_addr
-          break
+    if bridge is not None:
+      with self._bridge_lock(bridge):
+        if bridge.connected_handles:
+          return next(iter(bridge.connected_handles.values()))
+    for other_cid, other_b in bridges:
+      if other_cid != controller_id:
+        return other_b.bd_addr
     return peer_addr
 
   def _on_peripheral_c1_write(self, controller_id: str, data: bytes) -> None:
@@ -314,22 +366,36 @@ class BluezGattPeripheralMixin:
   ) -> None:
     """Forwards one C1 ATT Write payload into the peripheral socketpair."""
     peer_addr = self._resolve_peripheral_peer_addr(controller_id)
-    if controller_id not in self._peripheral_c1_fds:
+    with self._state_lock():
+      has_c1 = controller_id in self._peripheral_c1_fds
+    if not has_c1:
       self._acquire_peripheral_gatt_sockets(controller_id, peer_addr)
     deadline = time.time() + 1.5
     while time.time() < deadline:
-      fd = self._peripheral_c1_fds.get(controller_id)
+      with self._state_lock():
+        fd = self._peripheral_c1_fds.get(controller_id)
       if fd is not None:
         try:
           os.write(fd, data)
         except OSError as exc:
           logger.debug('write to c1_fd failed: %s', exc)
-        self._get_c1_written_set().add(controller_id)
-        bridge = self.docker_manager.adapter_bridges.get(controller_id)
-        cccd_ready = bool(
-            bridge is None
-            or any(v != 0 for v in bridge.att_server.cccd_states.values())
-        )
+        with self._state_lock():
+          self._get_c1_written_set().add(controller_id)
+        bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
+        if bridge is None:
+          cccd_ready = True
+        else:
+          with self._bridge_lock(bridge):
+            conn_states = getattr(bridge.att_server, '_conn_states', None)
+            if conn_states is not None:
+              cccd_ready = any(
+                  any(v != 0 for v in st.cccd_states.values())
+                  for st in conn_states.values()
+              )
+            else:
+              cccd_ready = any(
+                  v != 0 for v in bridge.att_server.cccd_states.values()
+              )
         if cccd_ready:
 
           def _deferred_c2_notify():
@@ -345,7 +411,9 @@ class BluezGattPeripheralMixin:
   ) -> None:
     """Triggers AcquireNotify after Central enables C2 CCCD indications."""
     del attr_handle
-    if cccd_val == 0 or controller_id not in self._get_c1_written_set():
+    with self._state_lock():
+      has_c1 = controller_id in self._get_c1_written_set()
+    if cccd_val == 0 or not has_c1:
       return
     peer_addr = self._resolve_peripheral_peer_addr(controller_id)
 
@@ -357,10 +425,13 @@ class BluezGattPeripheralMixin:
 
   def _on_central_c2_indication(self, controller_id: str, data: bytes) -> None:
     """Emits PropertiesChanged('Value') on char01 when C2 indication arrives."""
-    bridge = self.docker_manager.adapter_bridges.get(controller_id)
-    if not self._running or bridge is None or not bridge.connected_handles:
+    bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
+    if not self._running or bridge is None:
       return
-    peer_addr = next(iter(bridge.connected_handles.values()))
+    with self._bridge_lock(bridge):
+      peer_addr = next(iter(bridge.connected_handles.values()), None)
+    if not peer_addr:
+      return
     c2_path = (
         f'/org/bluez/{controller_id}/dev_{peer_addr.replace(":", "_")}'
         '/service00/char01'
@@ -386,7 +457,8 @@ class BluezGattPeripheralMixin:
 
   def _on_peripheral_c2_confirm(self, controller_id: str) -> None:
     """Delivers real 1-byte ATT indication confirmation to peripheral c2_fd."""
-    fd = self._peripheral_c2_fds.get(controller_id)
+    with self._state_lock():
+      fd = self._peripheral_c2_fds.get(controller_id)
     if fd is not None:
       try:
         os.write(fd, b'\x01')
@@ -404,9 +476,12 @@ class BluezGattPeripheralMixin:
     BTP v4 frames into `c1_fd` delivers them directly into Matter's
     `BLEManagerImpl` event loop with sub-millisecond latency.
     """
-    app_entry = self._registered_apps.get(periph_cid)
-    app_conn = self._registered_app_conns.get(periph_cid, self._conn)
-    if not self._running or not app_entry or app_conn is None:
+    with self._state_lock():
+      if not self._running:
+        return
+      app_entry = self._registered_apps.get(periph_cid)
+      app_conn = self._registered_app_conns.get(periph_cid, self._conn)
+    if not app_entry or app_conn is None:
       return
     sender, app_path = app_entry
     periph_dev_path = self._export_device_gatt_tree(periph_cid, central_bd_addr)
@@ -440,7 +515,9 @@ class BluezGattPeripheralMixin:
                 ),
             ),
         )
-      if periph_cid not in self._peripheral_c1_fds:
+      with self._state_lock():
+        need_c1 = periph_cid not in self._peripheral_c1_fds
+      if need_c1:
         c1_fd = acquire_gatt_characteristic_fd(
             app_conn,
             sender,
@@ -449,7 +526,14 @@ class BluezGattPeripheralMixin:
             periph_dev_path,
         )
         if c1_fd is not None:
-          self._peripheral_c1_fds[periph_cid] = c1_fd
+          stale_fd = None
+          with self._state_lock():
+            if periph_cid in self._peripheral_c1_fds or not self._running:
+              stale_fd = c1_fd
+            else:
+              self._peripheral_c1_fds[periph_cid] = c1_fd
+          if stale_fd is not None:
+            self._shutdown_and_close_fd(stale_fd)
     except Exception as exc:  # pylint: disable=broad-exception-caught
       logger.debug('AcquireWrite skipped: %s', exc)
 
@@ -457,14 +541,12 @@ class BluezGattPeripheralMixin:
       self, periph_cid: str, central_bd_addr: str
   ) -> None:
     """Acquires C2 notify SEQPACKET FD from peripheral app upon StartNotify."""
-    app_entry = self._registered_apps.get(periph_cid)
-    app_conn = self._registered_app_conns.get(periph_cid, self._conn)
-    if (
-        not self._running
-        or periph_cid in self._peripheral_c2_fds
-        or not app_entry
-        or app_conn is None
-    ):
+    with self._state_lock():
+      if not self._running or periph_cid in self._peripheral_c2_fds:
+        return
+      app_entry = self._registered_apps.get(periph_cid)
+      app_conn = self._registered_app_conns.get(periph_cid, self._conn)
+    if not app_entry or app_conn is None:
       return
     sender, app_path = app_entry
     periph_dev_path = (
@@ -478,7 +560,15 @@ class BluezGattPeripheralMixin:
         periph_dev_path,
     )
     if c2_fd is not None:
-      self._peripheral_c2_fds[periph_cid] = c2_fd
+      stale_fd = None
+      with self._state_lock():
+        if periph_cid in self._peripheral_c2_fds or not self._running:
+          stale_fd = c2_fd
+        else:
+          self._peripheral_c2_fds[periph_cid] = c2_fd
+      if stale_fd is not None:
+        self._shutdown_and_close_fd(stale_fd)
+        return
       threading.Thread(
           target=self._pump_peripheral_c2_fd,
           args=(periph_cid, c2_fd),
@@ -487,20 +577,21 @@ class BluezGattPeripheralMixin:
 
   def _pump_peripheral_c2_fd(self, periph_cid: str, c2_fd: int) -> None:
     """Reads indications from peripheral C2 fd and sends over H4 TCP ACL."""
-    bridge = self.docker_manager.adapter_bridges.get(periph_cid)
+    bridge = dict(self._snapshot_adapter_bridges()).get(periph_cid)
     while self._running and bridge is not None:
       try:
         data = os.read(c2_fd, 512)
         if not data:
           break
-        if bridge.connected_handles:
-          handle = next(iter(bridge.connected_handles.keys()))
-          if (
-              bridge.h4_client
-              and bridge.h4_client._connections
-              and handle not in bridge.h4_client._connections
-          ):
-            handle = next(iter(bridge.h4_client._connections.keys()))
+        with self._bridge_lock(bridge):
+          handle = next(iter(bridge.connected_handles.keys()), None)
+        if handle is not None:
+          h4 = bridge.h4_client
+          if h4 is not None:
+            with h4._cv:  # pylint: disable=protected-access
+              # pylint: disable=protected-access
+              if h4._connections and handle not in h4._connections:
+                handle = next(iter(h4._connections.keys()))
           bridge.send_indication(handle, data)
       except (BlockingIOError, InterruptedError):
         time.sleep(0.005)
@@ -539,18 +630,19 @@ class BluezGattPeripheralMixin:
     peer_addr = dev_part.replace('dev_', '').replace('_', ':')
     try:
       bridge.connect_to_peripheral(peer_addr)
-      for p_cid, p_bridge in list(self.docker_manager.adapter_bridges.items()):
+      for p_cid, p_bridge in self._snapshot_adapter_bridges():
         if p_bridge.bd_addr.upper() != peer_addr.upper():
           continue
-        p_bridge.discovered_peripherals[bridge.bd_addr] = {
-            'bd_addr': bridge.bd_addr,
-            'rssi': -45,
-            'discriminator': 0,
-        }
         p_handle = self._resolve_peripheral_conn_handle(
             p_bridge, bridge.bd_addr
         )
-        p_bridge.connected_handles[p_handle] = bridge.bd_addr
+        with self._bridge_lock(p_bridge):
+          p_bridge.discovered_peripherals[bridge.bd_addr] = {
+              'bd_addr': bridge.bd_addr,
+              'rssi': -45,
+              'discriminator': 0,
+          }
+          p_bridge.connected_handles[p_handle] = bridge.bd_addr
         self._acquire_peripheral_gatt_sockets(p_cid, bridge.bd_addr)
       self._export_device_gatt_tree(cid, peer_addr)
       objs = self._build_managed_objects_dict()
@@ -579,14 +671,15 @@ class BluezGattPeripheralMixin:
   def _close_peripheral_fds(self, p_cid: str) -> None:
     """Closes and removes any open C1/C2 FDs for p_cid."""
     self._stop_c1_writer(p_cid)
-    self._get_c1_written_set().discard(p_cid)
-    for fd_map in (self._peripheral_c1_fds, self._peripheral_c2_fds):
-      fd = fd_map.pop(p_cid, None)
-      if fd is not None:
-        try:
-          os.close(fd)
-        except OSError as exc:
-          logger.debug("Failed closing peripheral FD %d: %s", fd, exc)
+    fds_to_close = []
+    with self._state_lock():
+      self._get_c1_written_set().discard(p_cid)
+      for fd_map in (self._peripheral_c1_fds, self._peripheral_c2_fds):
+        fd = fd_map.pop(p_cid, None)
+        if fd is not None:
+          fds_to_close.append(fd)
+    for fd in fds_to_close:
+      self._shutdown_and_close_fd(fd)
 
   @staticmethod
   def _disconnect_bridge_handles(
@@ -651,7 +744,7 @@ class BluezGattPeripheralMixin:
         '(sa{sv}as)',
         ('org.bluez.Device1', {'Connected': GLib.Variant('b', False)}, []),
     )
-    for p_cid, p_bridge in list(self.docker_manager.adapter_bridges.items()):
+    for p_cid, p_bridge in self._snapshot_adapter_bridges():
       if p_bridge.bd_addr.upper() != peer_addr.upper():
         continue
       if not self._disconnect_bridge_handles(p_bridge, bridge.bd_addr):
@@ -686,10 +779,22 @@ class BluezGattPeripheralMixin:
 
     if method_name == 'WriteValue' and bridge is not None:
       val_bytes = bytes(parameters.unpack()[0])
-      if bridge.connected_handles:
-        handle = next(iter(bridge.connected_handles.keys()))
-        bridge.write_request(handle, val_bytes)
-      invocation.return_value(None)
+
+      def _write_worker():
+        try:
+          with self._bridge_lock(bridge):
+            handle = next(iter(bridge.connected_handles.keys()), None)
+          if handle is not None:
+            bridge.write_request(handle, val_bytes)
+          invocation.return_value(None)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.warning('WriteValue failed for %s: %s', bridge.bd_addr, exc)
+          invocation.return_dbus_error('org.bluez.Error.Failed', str(exc))
+
+      if self._on_glib_mainloop_thread():
+        threading.Thread(target=_write_worker, daemon=True).start()
+      else:
+        _write_worker()
       return
     if method_name == 'ReadValue':
       invocation.return_value(GLib.Variant('(ay)', ([],)))
@@ -697,8 +802,9 @@ class BluezGattPeripheralMixin:
     if method_name == 'StartNotify' and bridge is not None:
       logger.info('StartNotify called for %s', bridge.bd_addr)
       invocation.return_value(None)
-      if bridge.connected_handles:
-        peer_addr = next(iter(bridge.connected_handles.values()))
+      with self._bridge_lock(bridge):
+        peer_addr = next(iter(bridge.connected_handles.values()), None)
+      if peer_addr is not None:
         threading.Thread(
             target=self._notify_peripheral_c2_subscribers,
             args=(bridge, peer_addr),

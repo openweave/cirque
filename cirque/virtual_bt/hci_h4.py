@@ -697,7 +697,10 @@ def build_static_hci_reply(
       HciOpcode.LE_READ_MAX_DATA_LEN: struct.pack('<HHHH', 251, 2120, 251, 2120),
       HciOpcode.LE_READ_NUM_SUPPORTED_ADV_SETS: struct.pack('<B', 1),
       HciOpcode.LE_READ_TRANSMIT_POWER: struct.pack('<bb', -20, 10),
-      HciOpcode.LE_READ_BUFFER_SIZE_V2: struct.pack('<HBBHB', 251, 16, 0, 0, 0),
+      # Vol 4 Part E 7.8.2: LE_ACL_Data_Packet_Length (2B),
+      # Total_Num_LE_ACL_Data_Packets (1B), ISO_Data_Packet_Length (2B),
+      # Total_Num_ISO_Data_Packets (1B) -> 6 octets.
+      HciOpcode.LE_READ_BUFFER_SIZE_V2: struct.pack('<HBHB', 251, 16, 0, 0),
       HciOpcode.LE_RAND: os.urandom(8),
       # Vol 4 Part E 7.4.8: Num_Supported_Standard_Codecs = 0,
       # Num_Supported_Vendor_Specific_Codecs = 0 (LE-only, no SCO/ISO codecs).

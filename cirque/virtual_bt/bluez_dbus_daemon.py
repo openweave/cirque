@@ -287,6 +287,7 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     with self._lock:
       conn = self._conns.pop(controller_id, None)
       if conn is not None:
+        self._exported_paths_by_conn.pop(id(conn), None)
         try:
           conn.close_sync(None)
         except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -380,6 +381,52 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
       return
     handle_bluez_adapter_method(bridge, method_name, parameters, invocation)
 
+  @staticmethod
+  def _resolve_controller_id(object_path: str) -> str:
+    """Extracts the controller ID from a /org/bluez/<cid>[/...] D-Bus path."""
+    parts = object_path.split('/')
+    if len(parts) > 3 and parts[1:3] == ['org', 'bluez'] and parts[3]:
+      return parts[3]
+    return 'hci0'
+
+  def _register_application_impl(
+      self,
+      cid: str,
+      bridge: Optional[VirtualBluezAdapterBridge],
+      connection: object,
+      sender: str,
+      app_path: str,
+      invocation: object,
+  ) -> None:
+    """Builds the dynamic ATT DB for RegisterApplication and replies on D-Bus."""
+    try:
+      self._close_peripheral_fds(cid)
+      if bridge is not None:
+        objs = query_app_managed_objects(connection, sender, app_path)
+        # pylint: disable=g-import-not-at-top
+        from cirque.virtual_bt.att_db import (
+            build_att_database_from_gatt_objects,
+        )
+        bridge.set_att_database(
+            build_att_database_from_gatt_objects(objs)
+        )
+        logger.info(
+            'Built dynamic ATT database for %s from registered app %s'
+            ' (%d objects)',
+            cid,
+            app_path,
+            len(objs),
+        )
+      with self._lock:
+        self._registered_apps[cid] = (sender, app_path)
+        self._registered_app_conns[cid] = connection
+      invocation.return_value(None)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.warning(
+          'Failed building dynamic ATT database for %s: %s', cid, exc
+      )
+      invocation.return_dbus_error('org.bluez.Error.Failed', str(exc))
+
   def _handle_gatt_manager_method(
       self,
       cid: str,
@@ -392,33 +439,18 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
   ) -> None:
     """Handles org.bluez.GattManager1 D-Bus method calls."""
     if method_name == 'RegisterApplication':
-      self._close_peripheral_fds(cid)
       app_path = parameters.unpack()[0]
-      if bridge is not None:
-        try:
-          objs = query_app_managed_objects(connection, sender, app_path)
-          # pylint: disable=g-import-not-at-top
-          from cirque.virtual_bt.att_db import (
-              build_att_database_from_gatt_objects,
-          )
-          bridge.set_att_database(
-              build_att_database_from_gatt_objects(objs)
-          )
-          logger.info(
-              'Built dynamic ATT database for %s from registered app %s'
-              ' (%d objects)',
-              cid,
-              app_path,
-              len(objs),
-          )
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-          logger.warning(
-              'Failed building dynamic ATT database for %s: %s', cid, exc
-          )
-          invocation.return_dbus_error('org.bluez.Error.Failed', str(exc))
-          return
-      self._registered_apps[cid] = (sender, app_path)
-      self._registered_app_conns[cid] = connection
+      if self._on_glib_mainloop_thread():
+        threading.Thread(
+            target=self._register_application_impl,
+            args=(cid, bridge, connection, sender, app_path, invocation),
+            daemon=True,
+        ).start()
+      else:
+        self._register_application_impl(
+            cid, bridge, connection, sender, app_path, invocation
+        )
+      return
     invocation.return_value(None)
 
   def _handle_adv_manager_method(
@@ -436,14 +468,21 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     del user_data
     if method_name == 'RegisterAdvertisement' and bridge is not None:
       adv_path = parameters.unpack()[0]
-      self._registered_advs[cid] = (sender, adv_path)
+      with self._lock:
+        self._registered_advs[cid] = (sender, adv_path)
 
       def _register_adv_worker():
-        disc = query_advertisement_discriminator(
-            connection, sender, adv_path, bridge.profile
-        )
-        bridge.start_profile_advertising(discriminator=disc)
-        invocation.return_value(None)
+        try:
+          disc = query_advertisement_discriminator(
+              connection, sender, adv_path, bridge.profile
+          )
+          bridge.start_profile_advertising(discriminator=disc)
+          invocation.return_value(None)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.warning(
+              'RegisterAdvertisement failed for %s: %s', cid, exc
+          )
+          invocation.return_dbus_error('org.bluez.Error.Failed', str(exc))
 
       threading.Thread(target=_register_adv_worker, daemon=True).start()
       return
@@ -474,11 +513,7 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
         objs = self._build_managed_objects_dict()
         invocation.return_value(GLib.Variant('(a{oa{sa{sv}}})', (objs,)))
         return
-      cid = (
-          object_path.split('/')[3]
-          if object_path.startswith('/org/bluez/hci')
-          else 'hci0'
-      )
+      cid = self._resolve_controller_id(object_path)
       bridge = self.docker_manager.adapter_bridges.get(cid)
       if interface_name == 'org.bluez.Adapter1':
         self._handle_adapter_method(bridge, method_name, parameters, invocation)
@@ -553,22 +588,30 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
   def reset_connections(self) -> None:
     """Closes all acquired peripheral FDs and clears connection tracking."""
     with self._lock:
-      for cid in list(self._peripheral_c1_fds.keys()) + list(
-          self._peripheral_c2_fds.keys()
-      ):
-        self._close_peripheral_fds(cid)
+      cids = list(
+          set(self._peripheral_c1_fds.keys())
+          | set(self._peripheral_c2_fds.keys())
+      )
       self._discovered_dev_paths.clear()
       self._forget_announced_devices()
-      if self.docker_manager is not None:
-        with self.docker_manager._lock:
-          for bridge in self.docker_manager.adapter_bridges.values():
-            bridge.reset()
+    for cid in cids:
+      self._close_peripheral_fds(cid)
+    bridges = []
+    if self.docker_manager is not None:
+      with self.docker_manager._lock:  # pylint: disable=protected-access
+        bridges = list(self.docker_manager.adapter_bridges.values())
+    for bridge in bridges:
+      bridge.reset()
 
   def stop(self) -> None:
     self._running = False
-    for cid in list(self._peripheral_c1_fds.keys()) + list(
-        self._peripheral_c2_fds.keys()
-    ):
+    with self._lock:
+      cids = list(
+          set(self._peripheral_c1_fds.keys())
+          | set(self._peripheral_c2_fds.keys())
+      )
+      self._exported_paths_by_conn.clear()
+    for cid in cids:
       self._close_peripheral_fds(cid)
     self._stop_all_c1_writers()
     self._forget_announced_devices()

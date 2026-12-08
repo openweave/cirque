@@ -14,6 +14,7 @@
 import atexit
 import os
 from os.path import abspath, dirname
+import threading
 import time
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.common.cirquelog import CirqueLog
@@ -54,6 +55,7 @@ class BlueToothCapability(BaseCapability):
   """
 
   BLE_ADAPTS_LIST = _BLE_ADAPTS_LIST
+  _SHARED_LOCK = threading.RLock()
   _SHARED_VIRTUAL_SERVER = None
   _SHARED_DOCKER_MANAGER = None
   _SHARED_BLUEZ_DBUS = None
@@ -62,47 +64,50 @@ class BlueToothCapability(BaseCapability):
   @classmethod
   def get_or_start_virtual_server(
       cls,
-      host='0.0.0.0',
+      host=None,
       control_port=0,
       hci_port=0,
       phy_port=0,
       pcap_dir=None,
   ):
     """Starts or returns singleton VirtualBluetoothServer and D-Bus bridge."""
+    if host is None:
+      host = os.environ.get('CIRQUE_VIRTUAL_BT_HOST', '127.0.0.1')
     resolved_pcap_dir = (
         pcap_dir
         or os.environ.get('CIRQUE_PCAP_DIR')
         or os.environ.get('DEVICE_LOG_DIR')
     )
-    if cls._SHARED_VIRTUAL_SERVER is None:
-      cls._SHARED_VIRTUAL_SERVER = VirtualBluetoothServer(
-          host=host,
-          control_port=control_port,
-          hci_port=hci_port,
-          phy_port=phy_port,
-          pcap_dir=resolved_pcap_dir,
-      )
-      cls._SHARED_VIRTUAL_SERVER.start()
-      manager_host = '127.0.0.1' if host in ('0.0.0.0', '') else host
-      cls._SHARED_DOCKER_MANAGER = DockerVirtualBtManager(
-          host=manager_host,
-          control_port=cls._SHARED_VIRTUAL_SERVER.control_port,
-          hci_port=cls._SHARED_VIRTUAL_SERVER.hci_port,
-          phy_port=cls._SHARED_VIRTUAL_SERVER.phy_port,
-      )
-      cls._SHARED_BLUEZ_DBUS = BluezDbusVirtualService(
-          cls._SHARED_DOCKER_MANAGER
-      )
-      cls._SHARED_BLUEZ_DBUS.start()
-      if not cls._ATEXIT_REGISTERED:
-        # The shared service owns a dbus-daemon child process. Stop it when
-        # the interpreter exits so callers that never call
-        # stop_virtual_server() (e.g. unit tests) do not orphan it.
-        atexit.register(cls._stop_virtual_server_at_exit)
-        cls._ATEXIT_REGISTERED = True
-    elif resolved_pcap_dir:
-      cls._SHARED_VIRTUAL_SERVER.enable_pcap(resolved_pcap_dir)
-    return cls._SHARED_VIRTUAL_SERVER
+    with cls._SHARED_LOCK:
+      if cls._SHARED_VIRTUAL_SERVER is None:
+        cls._SHARED_VIRTUAL_SERVER = VirtualBluetoothServer(
+            host=host,
+            control_port=control_port,
+            hci_port=hci_port,
+            phy_port=phy_port,
+            pcap_dir=resolved_pcap_dir,
+        )
+        cls._SHARED_VIRTUAL_SERVER.start()
+        manager_host = '127.0.0.1' if host in ('0.0.0.0', '') else host
+        cls._SHARED_DOCKER_MANAGER = DockerVirtualBtManager(
+            host=manager_host,
+            control_port=cls._SHARED_VIRTUAL_SERVER.control_port,
+            hci_port=cls._SHARED_VIRTUAL_SERVER.hci_port,
+            phy_port=cls._SHARED_VIRTUAL_SERVER.phy_port,
+        )
+        cls._SHARED_BLUEZ_DBUS = BluezDbusVirtualService(
+            cls._SHARED_DOCKER_MANAGER
+        )
+        cls._SHARED_BLUEZ_DBUS.start()
+        if not cls._ATEXIT_REGISTERED:
+          # The shared service owns a dbus-daemon child process. Stop it when
+          # the interpreter exits so callers that never call
+          # stop_virtual_server() (e.g. unit tests) do not orphan it.
+          atexit.register(cls._stop_virtual_server_at_exit)
+          cls._ATEXIT_REGISTERED = True
+      elif resolved_pcap_dir:
+        cls._SHARED_VIRTUAL_SERVER.enable_pcap(resolved_pcap_dir)
+      return cls._SHARED_VIRTUAL_SERVER
 
   @classmethod
   def _stop_virtual_server_at_exit(cls):
@@ -116,15 +121,19 @@ class BlueToothCapability(BaseCapability):
   @classmethod
   def stop_virtual_server(cls):
     """Stops singleton VirtualBluetoothServer, Docker HCI, and BlueZ D-Bus."""
-    if cls._SHARED_BLUEZ_DBUS is not None:
-      cls._SHARED_BLUEZ_DBUS.stop()
+    with cls._SHARED_LOCK:
+      bluez_dbus = cls._SHARED_BLUEZ_DBUS
       cls._SHARED_BLUEZ_DBUS = None
-    if cls._SHARED_DOCKER_MANAGER is not None:
-      cls._SHARED_DOCKER_MANAGER.stop_all()
+      docker_mgr = cls._SHARED_DOCKER_MANAGER
       cls._SHARED_DOCKER_MANAGER = None
-    if cls._SHARED_VIRTUAL_SERVER is not None:
-      cls._SHARED_VIRTUAL_SERVER.stop()
+      server = cls._SHARED_VIRTUAL_SERVER
       cls._SHARED_VIRTUAL_SERVER = None
+    if bluez_dbus is not None:
+      bluez_dbus.stop()
+    if docker_mgr is not None:
+      docker_mgr.stop_all()
+    if server is not None:
+      server.stop()
 
   def __init__(
       self,
@@ -145,7 +154,9 @@ class BlueToothCapability(BaseCapability):
       use_virtual_bt_tcp = legacy_env not in ('1', 'true', 'yes')
     self.use_virtual_bt_tcp = bool(use_virtual_bt_tcp)
     self.logger = CirqueLog.get_cirque_logger(self.__class__.__name__)
-    self.virtual_bt_host = os.environ.get('CIRQUE_VIRTUAL_BT_HOST', '0.0.0.0')
+    self.virtual_bt_host = os.environ.get(
+        'CIRQUE_VIRTUAL_BT_HOST', '127.0.0.1'
+    )
     self.control_port = control_port
     self.hci_port = hci_port
     self.dedicated_hci_port = 0
@@ -266,6 +277,7 @@ class BlueToothCapability(BaseCapability):
       })
       if BlueToothCapability._SHARED_DOCKER_MANAGER is not None:
         rt_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.runtime_dir
+        bin_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.bin_dir
         c_dbus_dir = (
             BlueToothCapability._SHARED_DOCKER_MANAGER.get_container_dbus_dir(
                 self.ble_adapt
@@ -281,6 +293,7 @@ class BlueToothCapability(BaseCapability):
             f'{c_dbus_dir}:/run/dbus',
             f'{org_bluez_conf}:/etc/dbus-1/system.d/org.bluez.conf:ro',
             f'{rt_dir}:/dev/virtual_bt',
+            f'{bin_dir}:/dev/virtual_bt/bin:ro',
             f'{hciconfig_bin}:/usr/local/bin/hciconfig:ro',
             f'{hciconfig_bin}:/usr/bin/hciconfig:ro',
         ])
@@ -347,6 +360,13 @@ class BlueToothCapability(BaseCapability):
     self.logger.info('BLE_ADAPTS_LIST: %s', BlueToothCapability.BLE_ADAPTS_LIST)
     if self.ble_adapt in BlueToothCapability.BLE_ADAPTS_LIST:
       BlueToothCapability.BLE_ADAPTS_LIST.remove(self.ble_adapt)
+    elif (
+        isinstance(self.ble_adapt, str)
+        and self.ble_adapt.encode('utf-8') in BlueToothCapability.BLE_ADAPTS_LIST
+    ):
+      BlueToothCapability.BLE_ADAPTS_LIST.remove(
+          self.ble_adapt.encode('utf-8')
+      )
     if self.use_virtual_bt_tcp:
       if BlueToothCapability._SHARED_BLUEZ_DBUS is not None:
         BlueToothCapability._SHARED_BLUEZ_DBUS.detach_container_bus(
@@ -382,11 +402,15 @@ class BlueToothCapability(BaseCapability):
     self.logger.info('result from getting ble adapters: %s', ret.stdout)
     ble_adapts = ret.stdout.strip(b':\n').split(b':\n')
     self.logger.info(ble_adapts)
-    for adapt in ble_adapts:
-      if adapt in BlueToothCapability.BLE_ADAPTS_LIST:
+    for raw_adapt in ble_adapts:
+      adapt = raw_adapt.decode('utf-8')
+      if (
+          not adapt
+          or adapt in BlueToothCapability.BLE_ADAPTS_LIST
+          or raw_adapt in BlueToothCapability.BLE_ADAPTS_LIST
+      ):
         continue
       BlueToothCapability.BLE_ADAPTS_LIST.append(adapt)
-      adapt = adapt.decode('utf-8')
       self.logger.info('assigned ble_adapt: %s', adapt)
       self.ble_adapt = adapt
       if adapt.startswith('hci') and adapt[3:].isdigit():
