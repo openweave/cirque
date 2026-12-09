@@ -25,17 +25,24 @@ over execute_device_cmd. The `requests` package is only needed for the
 REST path.
 """
 
-import base64
+import contextlib
 import gzip
+import io
 import os
 import re
 import shlex
 import time
 from typing import Any, List, Set
+import zlib
 try:
   import requests
 except ImportError:  # requests is optional
   requests = None
+
+from cirque.common.docker_transport import (
+    DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES,
+    decode_bounded_base64,
+)
 
 __all__ = [
     'CMD_HOST_STATE',
@@ -50,6 +57,38 @@ CMD_LOGCAT_BOUNDED = 'timeout 15 adb logcat -d -v threadtime -t 20000'
 CMD_HOST_STATE = (
     "sh -c 'cat /proc/loadavg; free -m; nproc; ls -l /dev/kvm'"
 )
+
+
+def _read_bounded_http_response(
+    resp: Any, rec_name: str, max_bytes: int
+) -> bytes:
+  """Reads an HTTP response body up to `max_bytes`, closing `resp`."""
+  try:
+    if resp.status_code != 200:
+      return b''
+    iter_content = getattr(resp, 'iter_content', None)
+    if callable(iter_content):
+      buf = bytearray()
+      for chunk in iter_content(chunk_size=65536):
+        if not chunk:
+          continue
+        if len(buf) + len(chunk) > max_bytes:
+          raise ValueError(
+              f'Screen recording {rec_name} exceeds size limit '
+              f'({max_bytes} bytes)'
+          )
+        buf.extend(chunk)
+      return bytes(buf)
+    if resp.content and len(resp.content) > max_bytes:
+      raise ValueError(
+          f'Screen recording {rec_name} exceeds size limit ({max_bytes} bytes)'
+      )
+    return resp.content or b''
+  finally:
+    close_fn = getattr(resp, 'close', None)
+    if callable(close_fn):
+      with contextlib.suppress(Exception):
+        close_fn()
 
 
 def _fetch_file_content(
@@ -215,6 +254,8 @@ def _save_android_screen_recordings(
     if not _is_safe_filename(rec_name):
       continue
     content = b''
+    rest_oversized = False
+    max_bytes = DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES
     # REST endpoint binary fetch
     if requests is not None and hasattr(
       test_instance, '_build_request_url') and hasattr(
@@ -224,9 +265,16 @@ def _save_android_screen_recordings(
         get_url = test_instance._build_request_url(
             'get_screen_recording', [test_instance.home_id, dev_id, rec_name]
         )
-        resp = requests.get(get_url, timeout=30)
-        if resp.status_code == 200 and resp.content:
-          content = resp.content
+        resp = requests.get(get_url, timeout=30, stream=True)
+        content = _read_bounded_http_response(resp, rec_name, max_bytes)
+      except ValueError as size_err:
+        rest_oversized = True
+        if hasattr(test_instance, 'logger') and test_instance.logger:
+          test_instance.logger.warning(
+              'Skipping oversized screen recording %s: %s',
+              rec_name,
+              size_err,
+          )
       except Exception as get_err:  # pylint: disable=broad-except
         if hasattr(test_instance, 'logger') and test_instance.logger:
           test_instance.logger.debug(
@@ -236,7 +284,7 @@ def _save_android_screen_recordings(
           )
 
     # Fallback: base64 shell extraction
-    if not content:
+    if not content and not rest_oversized:
       try:
         video_path = shlex.quote(f'/tmp/cirque_videos/{rec_name}')
         inner_cmd = (
@@ -255,7 +303,7 @@ def _save_android_screen_recordings(
           b64_str = b64_str.decode('utf-8', errors='replace')
         cleaned_b64 = str(b64_str).strip()
         if cleaned_b64:
-          content = base64.b64decode(cleaned_b64)
+          content = decode_bounded_base64(cleaned_b64, max_bytes=max_bytes)
       except Exception as b64_err:  # pylint: disable=broad-except
         if hasattr(test_instance, 'logger') and test_instance.logger:
           test_instance.logger.warning(
@@ -395,10 +443,17 @@ def _save_android_coverage_files(
         cleaned_b64 = ''.join(str(fb_b64_str).split())
       if not cleaned_b64:
         continue
-      raw_payload = base64.b64decode(cleaned_b64)
+      max_bytes = DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES
+      raw_payload = decode_bounded_base64(cleaned_b64, max_bytes=max_bytes)
       try:
-        content = gzip.decompress(raw_payload)
-      except Exception:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_payload)) as gz:
+          content = gz.read(max_bytes + 1)
+        if len(content) > max_bytes:
+          raise ValueError(
+              f'Decompressed coverage file {remote_path} exceeds size limit '
+              f'({max_bytes} bytes)'
+          )
+      except (OSError, EOFError, zlib.error):
         content = raw_payload
       if content:
         prof_name = f"{short_id}-{os.path.basename(remote_path)}"

@@ -207,48 +207,48 @@ class DockerNode:
       return normalized
     return copy.deepcopy(vols)
 
-  def run(self, **kwargs):
-
-    def merge_capability_arg(arg0, arg1):
-      for key, item in arg1.items():
-        if key == 'environment':
-          env_dict = self._normalize_environment(item)
-          if key not in arg0:
-            arg0[key] = env_dict
-          else:
-            existing_env = self._normalize_environment(arg0[key])
-            if isinstance(existing_env, dict) and isinstance(env_dict, dict):
-              existing_env.update(env_dict)
-              arg0[key] = existing_env
-            else:
-              arg0[key] = env_dict
-          continue
+  def _merge_docker_run_args(self, arg0, arg1):
+    """Merges Docker container run kwargs from `arg1` into `arg0`."""
+    for key, item in arg1.items():
+      if key == 'environment':
+        env_dict = self._normalize_environment(item)
         if key not in arg0:
-          arg0[key] = copy.deepcopy(item)
-          continue
-        self.logger.debug('%s: %s %s', key, arg0[key], item)
-        if key == 'cap_add' and isinstance(arg0[key], list) and isinstance(
-            item, (list, tuple)
-        ):
-          for cap in item:
-            if cap not in arg0[key]:
-              arg0[key].append(cap)
-        elif key == 'volumes' and (
-            isinstance(arg0[key], dict) != isinstance(item, dict)
-        ):
-          merged_vols = self._normalize_volumes_dict(arg0[key])
-          merged_vols.update(self._normalize_volumes_dict(item))
-          arg0[key] = merged_vols
-        elif isinstance(arg0[key], list) and isinstance(item, (list, tuple)):
-          arg0[key].extend(copy.deepcopy(list(item)))
-        elif isinstance(arg0[key], dict) and isinstance(item, dict):
-          arg0[key].update(copy.deepcopy(item))
-        elif key == 'privileged':
-          arg0[key] = bool(arg0[key]) or bool(item)
+          arg0[key] = env_dict
         else:
-          arg0[key] = copy.deepcopy(item)
-      return arg0
+          existing_env = self._normalize_environment(arg0[key])
+          if isinstance(existing_env, dict) and isinstance(env_dict, dict):
+            existing_env.update(env_dict)
+            arg0[key] = existing_env
+          else:
+            arg0[key] = env_dict
+        continue
+      if key not in arg0:
+        arg0[key] = copy.deepcopy(item)
+        continue
+      self.logger.debug('%s: %s %s', key, arg0[key], item)
+      if key == 'cap_add' and isinstance(arg0[key], list) and isinstance(
+          item, (list, tuple)
+      ):
+        for cap in item:
+          if cap not in arg0[key]:
+            arg0[key].append(cap)
+      elif key == 'volumes' and (
+          isinstance(arg0[key], dict) != isinstance(item, dict)
+      ):
+        merged_vols = self._normalize_volumes_dict(arg0[key])
+        merged_vols.update(self._normalize_volumes_dict(item))
+        arg0[key] = merged_vols
+      elif isinstance(arg0[key], list) and isinstance(item, (list, tuple)):
+        arg0[key].extend(copy.deepcopy(list(item)))
+      elif isinstance(arg0[key], dict) and isinstance(item, dict):
+        arg0[key].update(copy.deepcopy(item))
+      elif key == 'privileged':
+        arg0[key] = bool(arg0[key]) or bool(item)
+      else:
+        arg0[key] = copy.deepcopy(item)
+    return arg0
 
+  def run(self, **kwargs):
     capability_run_args = [
         capability.get_docker_run_args(self) for capability in self.capabilities
     ]
@@ -256,9 +256,9 @@ class DockerNode:
     if self.labels:
       initial_args['labels'] = dict(self.labels)
     merged_args = reduce(
-        merge_capability_arg, capability_run_args, initial_args
+        self._merge_docker_run_args, capability_run_args, initial_args
     )
-    merged_args = merge_capability_arg(merged_args, kwargs)
+    merged_args = self._merge_docker_run_args(merged_args, kwargs)
     self._capabilities_released = False
     self.container = self._client.containers.run(
         self.image_name, detach=True, **merged_args

@@ -20,7 +20,6 @@ performed by cirque's userspace supplicant on behalf of the tap station;
 the guest sees cirque's medium as plain Ethernet frames.
 """
 
-import base64
 from functools import reduce
 import io
 import ipaddress
@@ -36,6 +35,11 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import xml.etree.ElementTree as ET
 
+from cirque.common.docker_transport import (
+    DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES,
+    decode_bounded_base64,
+    read_container_archive_file,
+)
 from cirque.nodes.dockernode import DockerNode
 
 BOOT_POLL_INTERVAL_SEC = 2.0
@@ -199,22 +203,6 @@ def _validate_extra_key(key: str) -> str:
   if not isinstance(key, str) or not _EXTRA_KEY_RE.fullmatch(key):
     raise ValueError(f'Invalid intent extra key: {key!r}')
   return key
-
-
-def _env_to_dict(env_val: Any) -> Dict[str, str]:
-  """Normalizes Docker environment specs (dict or list of KEY=VAL) to dict."""
-  if isinstance(env_val, dict):
-    return {str(k): str(v) for k, v in env_val.items()}
-  result: Dict[str, str] = {}
-  if isinstance(env_val, list):
-    for entry in env_val:
-      entry_str = str(entry)
-      if '=' in entry_str:
-        k, v = entry_str.split('=', 1)
-        result[k] = v
-      elif entry_str:
-        result[entry_str] = ''
-  return result
 
 
 class UiAutomatorHelper:
@@ -480,30 +468,6 @@ class AndroidDockerNode(DockerNode):
 
   def run(self, **kwargs):
     """Runs the Docker container with Android devices, volumes, and env."""
-
-    def merge_capapblity_arg(arg0, arg1):
-      for key, item in arg1.items():
-        if key == 'environment':
-          merged_env = _env_to_dict(arg0.get('environment'))
-          merged_env.update(_env_to_dict(item))
-          arg0['environment'] = merged_env
-          continue
-        if key not in arg0:
-          if isinstance(item, list):
-            arg0[key] = list(item)
-          elif isinstance(item, dict):
-            arg0[key] = dict(item)
-          else:
-            arg0[key] = item
-          continue
-        if isinstance(item, list) and isinstance(arg0[key], list):
-          arg0[key] += item
-        elif isinstance(item, dict) and isinstance(arg0[key], dict):
-          arg0[key].update(item)
-        elif key == 'privileged':
-          arg0[key] |= bool(item)
-      return arg0
-
     capability_run_args = [
         capability.get_docker_run_args(self) for capability in self.capabilities
     ]
@@ -519,23 +483,20 @@ class AndroidDockerNode(DockerNode):
       if os.path.isdir(bt_android_dir):
         volumes.append(f'{bt_android_dir}:/opt/virtual_bt_android:ro')
 
-    merged_initial_env = _env_to_dict(self.environment)
-    if 'environment' in kwargs:
-      merged_initial_env.update(_env_to_dict(kwargs['environment']))
-    initial_args = {
+    initial_args: Dict[str, Any] = {
         'privileged': True,
         'cap_add': ['SYS_TIME', 'NET_ADMIN'],
-        'environment': merged_initial_env,
+        'environment': self._normalize_environment(self.environment or {}),
         'volumes': volumes,
     }
     if getattr(self, 'labels', None):
       initial_args['labels'] = dict(self.labels)
     if self.devices:
       initial_args['devices'] = list(self.devices)
-    capability_run_args = reduce(
-        merge_capapblity_arg, capability_run_args, initial_args
+    merged_args = reduce(
+        self._merge_docker_run_args, capability_run_args, initial_args
     )
-    kwargs.update(capability_run_args)
+    merged_args = self._merge_docker_run_args(merged_args, kwargs)
 
     image_to_use = self.image_name
     if self.runtime_mode == 'kvm_emulator' and self.use_real_emulator:
@@ -552,10 +513,10 @@ class AndroidDockerNode(DockerNode):
 
     self._capabilities_released = False
     self.container = self._client.containers.run(
-        image_to_use, detach=True, **kwargs
+        image_to_use, detach=True, **merged_args
     )
     self.logger.info(
-        'starting container with image %s args=%s', image_to_use, kwargs
+        'starting container with image %s args=%s', image_to_use, merged_args
     )
     try:
       for capability in self.capabilities:
@@ -2441,8 +2402,12 @@ class AndroidDockerNode(DockerNode):
 
     return list(recorded_by_name.values())
 
-  def get_screen_recording_bytes(self, name: str) -> bytes:
-    """Returns raw bytes of the recorded MP4 file."""
+  def get_screen_recording_bytes(
+      self,
+      name: str,
+      max_bytes: int = DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES,
+  ) -> bytes:
+    """Returns raw bytes of the recorded MP4 file, capped at `max_bytes`."""
     clean_name = os.path.basename(name).strip()
     clean_name = re.sub(r'[^A-Za-z0-9._-]', '_', clean_name)
     if not clean_name.endswith('.mp4'):
@@ -2453,13 +2418,16 @@ class AndroidDockerNode(DockerNode):
       return b''
 
     try:
-      archive_stream, _ = self.container.get_archive(container_path)
-      tar_bytes = b''.join(archive_stream)
-      with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
-        for member in tar.getmembers():
-          f = tar.extractfile(member)
-          if f is not None:
-            return f.read()
+      return read_container_archive_file(
+          self.container, container_path, max_bytes=max_bytes
+      )
+    except ValueError as exc:
+      self.logger.warning(
+          'Skipping %s: container archive exceeds limit (%s)',
+          container_path,
+          exc,
+      )
+      return b''
     except Exception as exc:  # pylint: disable=broad-exception-caught
       self.logger.debug(
           'Failed to extract %s via container tar archive: %s',
@@ -2468,13 +2436,17 @@ class AndroidDockerNode(DockerNode):
       )
 
     try:
-      res = self.container.exec_run(['base64', '-w', '0', container_path])
+      res = self.container.exec_run(
+          [
+              'sh',
+              '-c',
+              f'head -c {max_bytes + 1} "$1" | base64 -w 0',
+              '_',
+              container_path,
+          ]
+      )
       out_raw = res.output if res.output is not None else b''
-      if isinstance(out_raw, bytes):
-        out_str = out_raw.decode('utf-8', errors='replace').strip()
-      else:
-        out_str = str(out_raw).strip()
-      return base64.b64decode(out_str)
+      return decode_bounded_base64(out_raw, max_bytes=max_bytes)
     except Exception as exc:  # pylint: disable=broad-exception-caught
       self.logger.debug(
           'Failed to extract %s via container base64 exec: %s',

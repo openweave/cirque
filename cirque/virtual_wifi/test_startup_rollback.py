@@ -16,6 +16,7 @@
 import errno
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import unittest
@@ -161,6 +162,35 @@ class WpaCtrlIfaceServerStartRollbackTest(unittest.TestCase):
     ctrl.start()
     self.addCleanup(ctrl.stop)
     self.assertTrue(ctrl._thread.is_alive())
+
+  def test_attach_start_failure_closes_and_unlinks_socket_and_sets_sticky(self):
+    wpa_dir = tempfile.mkdtemp(prefix='cirque_wpa_attach_fail_')
+    self.addCleanup(shutil.rmtree, wpa_dir, ignore_errors=True)
+    ctrl = WpaCtrlIfaceServer(lambda station, cmd: '')
+    bound_sockets = []
+    real_bind = wpa_ctrl_socket.bind_unix_dgram_listener
+
+    def _capture_bind(sock_path, chmod_mode=0o666):
+      sock = real_bind(sock_path, chmod_mode=chmod_mode)
+      bound_sockets.append(sock)
+      return sock
+
+    with (
+        mock.patch.object(
+            wpa_ctrl_socket, 'bind_unix_dgram_listener', _capture_bind
+        ),
+        mock.patch.object(
+            ctrl, 'start', side_effect=RuntimeError('start failed')
+        ),
+    ):
+      with self.assertRaises(RuntimeError):
+        ctrl.attach('sta0', wpa_dir, ifname='wlan0')
+
+    self.assertEqual(stat.S_IMODE(os.stat(wpa_dir).st_mode), 0o1777)
+    self.assertEqual(len(bound_sockets), 1)
+    self.assertEqual(bound_sockets[0].fileno(), -1)
+    self.assertFalse(os.path.lexists(os.path.join(wpa_dir, 'wlan0')))
+    self.assertNotIn('sta0', ctrl._endpoints)
 
 
 class InfraServiceStartRollbackTest(unittest.TestCase):

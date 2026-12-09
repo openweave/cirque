@@ -22,7 +22,10 @@ import stat
 import threading
 from typing import Callable, Dict, Optional
 
-from cirque.common.docker_transport import bind_unix_dgram_listener
+from cirque.common.docker_transport import (
+    CONTAINER_RUNTIME_DIR_MODE,
+    bind_unix_dgram_listener,
+)
 
 logger = logging.getLogger('VirtualWiFiWpaCtrl')
 
@@ -132,16 +135,20 @@ class WpaCtrlIfaceServer:
         logger.debug('ctrl_iface wakeup write ignored: %s', exc)
 
   @staticmethod
-  def _cleanup_endpoint(ep: _CtrlEndpoint) -> None:
+  def _close_and_unlink_socket(sock: socket.socket, sock_path: str) -> None:
     try:
-      ep.sock.close()
+      sock.close()
     except OSError as exc:
       logger.debug('ctrl_iface socket close ignored: %s', exc)
     try:
-      if os.path.lexists(ep.sock_path):
-        os.unlink(ep.sock_path)
+      if os.path.lexists(sock_path):
+        os.unlink(sock_path)
     except OSError as exc:
       logger.debug('ctrl_iface socket unlink ignored: %s', exc)
+
+  @classmethod
+  def _cleanup_endpoint(cls, ep: _CtrlEndpoint) -> None:
+    cls._close_and_unlink_socket(ep.sock, ep.sock_path)
 
   def attach(
       self,
@@ -152,20 +159,24 @@ class WpaCtrlIfaceServer:
     """Binds <host_wpa_dir>/<ifname> and starts servicing ctrl_iface cmds."""
     self.detach(station_id)
     os.makedirs(host_wpa_dir, exist_ok=True)
-    os.chmod(host_wpa_dir, 0o777)
+    os.chmod(host_wpa_dir, CONTAINER_RUNTIME_DIR_MODE)
     sock_path = os.path.join(host_wpa_dir, ifname)
     sock = bind_unix_dgram_listener(sock_path, chmod_mode=0o666)
-    with self._lock:
-      if not self._running:
-        self.start()
-      self._endpoints[station_id] = _CtrlEndpoint(
-          station_id=station_id,
-          host_wpa_dir=host_wpa_dir,
-          ifname=ifname,
-          sock_path=sock_path,
-          sock=sock,
-      )
-      self._wakeup()
+    try:
+      with self._lock:
+        if not self._running:
+          self.start()
+        self._endpoints[station_id] = _CtrlEndpoint(
+            station_id=station_id,
+            host_wpa_dir=host_wpa_dir,
+            ifname=ifname,
+            sock_path=sock_path,
+            sock=sock,
+        )
+        self._wakeup()
+    except BaseException:
+      self._close_and_unlink_socket(sock, sock_path)
+      raise
     return sock_path
 
   def detach(self, station_id: str) -> None:
