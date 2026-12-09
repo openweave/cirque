@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 import re
 import subprocess
@@ -47,24 +48,32 @@ class SocatPipePair:
         ],
         stderr=subprocess.PIPE,
     )
-    self.pipe0 = SocatPipePair._find_socat_pts(self.socat.stderr)
-    self.pipe1 = SocatPipePair._find_socat_pts(self.socat.stderr)
+    try:
+      self.pipe0 = SocatPipePair._find_socat_pts(self.socat.stderr)
+      self.pipe1 = SocatPipePair._find_socat_pts(self.socat.stderr)
+      stderr = self.socat.stderr
 
-    def drain():
-      for _ in self.socat.stderr:
-        pass
+      def drain():
+        for _ in stderr:
+          pass
 
-    threading.Thread(target=drain, daemon=True).start()
+      threading.Thread(target=drain, daemon=True).start()
+    except BaseException:
+      self.close()
+      raise
 
   def close(self):
-    if self.socat is not None:
-      self.socat.terminate()
+    socat, self.socat = self.socat, None
+    if socat is not None:
       try:
-        self.socat.wait(timeout=2.0)
-      except subprocess.TimeoutExpired:
-        self.socat.kill()
-        self.socat.wait(timeout=2.0)
-    self.socat = None
+        socat.terminate()
+        try:
+          socat.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+          socat.kill()
+          socat.wait(timeout=2.0)
+      except (OSError, subprocess.TimeoutExpired) as exc:
+        logging.getLogger(__name__).debug('socat cleanup failed: %s', exc)
 
   def __del__(self):
     self.close()

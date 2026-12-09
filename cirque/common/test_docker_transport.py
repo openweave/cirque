@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Callable
 import unittest
+from unittest import mock
 
 from cirque.common import docker_transport
 
@@ -404,6 +405,25 @@ class TestUnixToTcpProxy(unittest.TestCase):
     client2 = self._connect(proxy)
     client2.sendall(b'second\n')
     self.assertEqual(_recv_until_eof(client2), b'reply:second\n')
+
+  def test_thread_start_failure_closes_listener_and_allows_restart(self):
+    """Verifies a failed accept-thread start releases the bound listener."""
+    server = self._start_tcp_server(_reply_once)
+    proxy = self._new_proxy(server.port)
+    with mock.patch.object(
+        threading.Thread, 'start', side_effect=RuntimeError('no threads')
+    ):
+      with self.assertRaises(RuntimeError):
+        proxy.start()
+    self.assertIsNone(proxy._listener)  # pylint: disable=protected-access
+    self.assertIsNone(proxy._accept_thread)  # pylint: disable=protected-access
+    self.assertFalse(os.path.exists(proxy.sock_path))
+
+    proxy.start()
+    self.addCleanup(proxy.stop)
+    client = self._connect(proxy)
+    client.sendall(b'retry\n')
+    self.assertEqual(_recv_until_eof(client), b'reply:retry\n')
 
   def test_bidirectional_stream_relays_messages_both_ways(self):
     """Verifies a persistent stream relays several messages each way."""

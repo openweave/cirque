@@ -20,6 +20,7 @@ class LanAccessCapability(BaseCapability):
 
   def __init__(self, home_lan):
     self.__home_lan = home_lan
+    self.__node_address = None
 
   @property
   def name(self):
@@ -30,11 +31,17 @@ class LanAccessCapability(BaseCapability):
     subnet = self.__home_lan.subnet
     manipulate_iptable_src_dst_rule(self.__home_lan.logger, node_address,
                                     subnet, 'ACCEPT')
+    self.__node_address = node_address
     manipulate_iptable_src_dst_rule(self.__home_lan.logger, subnet,
                                     node_address, 'ACCEPT')
 
   def disable_capability(self, docker_node):
-    node_address = docker_node.description['ipv4_addr']
+    # Only remove the rules added by enable_capability; the node may never
+    # have been started (no container) when a failed start is rolled back.
+    node_address = self.__node_address
+    if node_address is None:
+      return
+    self.__node_address = None
     subnet = self.__home_lan.subnet
     manipulate_iptable_src_dst_rule(
         self.__home_lan.logger, node_address, subnet, 'ACCEPT', add=False)

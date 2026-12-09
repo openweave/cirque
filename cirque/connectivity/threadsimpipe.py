@@ -718,48 +718,53 @@ class ThreadSimPipe:
 
   def open(self):
     master_fd, slave_fd = pty.openpty()
-    _configure_raw_tty(master_fd)
-    _configure_raw_tty(slave_fd)
-    self._user_slave_fd = slave_fd
-    self.pipe_path_for_user = os.ttyname(slave_fd)
+    # Own both ends before anything can raise so close() releases them.
     self.radio_fd = master_fd
-    env = os.environ.copy()
-    port_offset = str(self.petition_id * self.__THREAD_GROUP_SIZE)
-    env['PORT_OFFSET'] = port_offset
-    self._acquire_sniffer(int(port_offset))
-    self._work_dir = tempfile.TemporaryDirectory(prefix='cirque_ot_')
-    work_dir_path = self._work_dir.name
-    command = [self.radio_command, '{}'.format(self.node_id)]
-    self.logger.info(
-        '-> Start virtual OpenThread Radio: command=%s, PORT_OFFSET=%s',
-        command,
-        port_offset,
-    )
-    if self._is_rcp:
-      proxy_sock, rcp_sock = socket.socketpair(
-          socket.AF_UNIX, socket.SOCK_STREAM
+    self._user_slave_fd = slave_fd
+    try:
+      _configure_raw_tty(master_fd)
+      _configure_raw_tty(slave_fd)
+      self.pipe_path_for_user = os.ttyname(slave_fd)
+      env = os.environ.copy()
+      port_offset = str(self.petition_id * self.__THREAD_GROUP_SIZE)
+      env['PORT_OFFSET'] = port_offset
+      self._acquire_sniffer(int(port_offset))
+      self._work_dir = tempfile.TemporaryDirectory(prefix='cirque_ot_')
+      work_dir_path = self._work_dir.name
+      command = [self.radio_command, '{}'.format(self.node_id)]
+      self.logger.info(
+          '-> Start virtual OpenThread Radio: command=%s, PORT_OFFSET=%s',
+          command,
+          port_offset,
       )
-      self._proxy_sock = proxy_sock
-      try:
+      if self._is_rcp:
+        proxy_sock, rcp_sock = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_STREAM
+        )
+        self._proxy_sock = proxy_sock
+        try:
+          self.radio_process = TaskRunner.post_task(lambda: subprocess.Popen(
+              command,
+              env=env,
+              cwd=work_dir_path,
+              stdout=rcp_sock.fileno(),
+              stdin=rcp_sock.fileno(),
+              stderr=subprocess.DEVNULL)).wait()
+        finally:
+          rcp_sock.close()
+        self._spinel_proxy = SpinelHdlcRfProxy(node_id=self.node_id)
+        self._spinel_proxy.start(self.radio_fd, self._proxy_sock.fileno())
+      else:
         self.radio_process = TaskRunner.post_task(lambda: subprocess.Popen(
             command,
             env=env,
             cwd=work_dir_path,
-            stdout=rcp_sock.fileno(),
-            stdin=rcp_sock.fileno(),
+            stdout=self.radio_fd,
+            stdin=self.radio_fd,
             stderr=subprocess.DEVNULL)).wait()
-      finally:
-        rcp_sock.close()
-      self._spinel_proxy = SpinelHdlcRfProxy(node_id=self.node_id)
-      self._spinel_proxy.start(self.radio_fd, self._proxy_sock.fileno())
-    else:
-      self.radio_process = TaskRunner.post_task(lambda: subprocess.Popen(
-          command,
-          env=env,
-          cwd=work_dir_path,
-          stdout=self.radio_fd,
-          stdin=self.radio_fd,
-          stderr=subprocess.DEVNULL)).wait()
+    except BaseException:
+      self.close()
+      raise
 
   def _acquire_sniffer(self, port_offset):
     """Starts (or shares) the 802.15.4 sniffer of this pipe's petition."""
@@ -811,13 +816,17 @@ class ThreadSimPipe:
         _ = exc
       self._proxy_sock = None
     if self.radio_process is not None:
-      self.radio_process.terminate()
+      process, self.radio_process = self.radio_process, None
       try:
-        self.radio_process.wait(timeout=2.0)
-      except subprocess.TimeoutExpired:
-        self.radio_process.kill()
-        self.radio_process.wait(timeout=2.0)
-      self.radio_process = None
+        process.terminate()
+        try:
+          process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+          process.kill()
+          process.wait(timeout=2.0)
+      except (OSError, subprocess.TimeoutExpired) as exc:
+        self.logger.debug('Radio process cleanup failed: %s', exc)
+    self.pipe_path_for_user = None
     if self._user_slave_fd is not None:
       try:
         os.close(self._user_slave_fd)

@@ -233,21 +233,38 @@ class VirtualBluetoothServer:
     """Starts the Control, HCI (H4), and Link Layer (PHY) TCP servers."""
     if self._running:
       return (self.control_port, self.hci_port, self.phy_port)
+    requested_ports = (self.control_port, self.hci_port, self.phy_port)
     self._running = True
-    self._control_sock = self._bind_listener(self.control_port)
-    self.control_port = self._control_sock.getsockname()[1]
-    self._hci_sock = self._bind_listener(self.hci_port)
-    self.hci_port = self._hci_sock.getsockname()[1]
-    self._phy_sock = self._bind_listener(self.phy_port)
-    self.phy_port = self._phy_sock.getsockname()[1]
-    for sock, handler in (
-        (self._control_sock, self._handle_control_client),
-        (self._hci_sock, self._handle_hci_client),
-        (self._phy_sock, self._handle_phy_client),
-    ):
-      threading.Thread(
-          target=self._accept_loop, args=(sock, handler), daemon=True
-      ).start()
+    try:
+      self._control_sock = self._bind_listener(self.control_port)
+      self.control_port = self._control_sock.getsockname()[1]
+      self._hci_sock = self._bind_listener(self.hci_port)
+      self.hci_port = self._hci_sock.getsockname()[1]
+      self._phy_sock = self._bind_listener(self.phy_port)
+      self.phy_port = self._phy_sock.getsockname()[1]
+      for sock, handler in (
+          (self._control_sock, self._handle_control_client),
+          (self._hci_sock, self._handle_hci_client),
+          (self._phy_sock, self._handle_phy_client),
+      ):
+        threading.Thread(
+            target=self._accept_loop, args=(sock, handler), daemon=True
+        ).start()
+    except BaseException:
+      # Release only the listeners bound here (closing them also ends any
+      # accept thread already started); controllers and PCAP writers that
+      # predate start() are left alone so start() can be retried.
+      self._running = False
+      for attr in ('_control_sock', '_hci_sock', '_phy_sock'):
+        sock = getattr(self, attr)
+        setattr(self, attr, None)
+        if sock is not None:
+          try:
+            sock.close()
+          except OSError as exc:
+            logger.debug('start rollback close %s: %s', attr, exc)
+      self.control_port, self.hci_port, self.phy_port = requested_ports
+      raise
     return (self.control_port, self.hci_port, self.phy_port)
 
   def stop(self) -> None:
@@ -334,31 +351,69 @@ class VirtualBluetoothServer:
           sco_max_pkt=sco_max_pkt,
           manufacturer_id=manufacturer_id,
       )
-      if self.pcap_dir:
-        from cirque.capabilities.pcapcapability import (
-            DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
-            PcapWriter,
-            sanitize_pcap_component,
-        )
-        safe_cid = sanitize_pcap_component(cid, default='hci')
-        ctrl.set_pcap_writer(
-            PcapWriter(
-                os.path.join(self.pcap_dir, f'bt_hci_{safe_cid}.pcap'),
-                dlt=DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
-            )
-        )
-      if dedicated_port:
-        ded_sock = self._bind_listener(0)
-        ctrl.dedicated_hci_port = ded_sock.getsockname()[1]
-        self._dedicated_listeners[cid] = ded_sock
-        threading.Thread(
-            target=self._accept_loop,
-            args=(ded_sock, lambda c, a, t=ctrl: self._serve_h4_stream(c, t)),
-            daemon=True,
-        ).start()
+      ded_sock = None
+      try:
+        if self.pcap_dir:
+          from cirque.capabilities.pcapcapability import (
+              DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
+              PcapWriter,
+              sanitize_pcap_component,
+          )
+          safe_cid = sanitize_pcap_component(cid, default='hci')
+          ctrl.set_pcap_writer(
+              PcapWriter(
+                  os.path.join(self.pcap_dir, f'bt_hci_{safe_cid}.pcap'),
+                  dlt=DLT_BLUETOOTH_HCI_H4_WITH_PHDR,
+              )
+          )
+        if dedicated_port:
+          ded_sock = self._bind_listener(0)
+          ctrl.dedicated_hci_port = ded_sock.getsockname()[1]
+          self._dedicated_listeners[cid] = ded_sock
+          threading.Thread(
+              target=self._accept_loop,
+              args=(
+                  ded_sock,
+                  lambda c, a, t=ctrl: self._serve_h4_stream(c, t),
+              ),
+              daemon=True,
+          ).start()
+      except BaseException:
+        self._rollback_new_controller(cid, addr, ctrl, ded_sock)
+        raise
       self._controllers[cid] = ctrl
       self._bdaddr_index[addr] = ctrl
       return ctrl
+
+  def _rollback_new_controller(
+      self,
+      cid: str,
+      addr: str,
+      ctrl: VirtualBluetoothController,
+      ded_sock: Optional[socket.socket],
+  ) -> None:
+    """Releases a controller whose create_controller() call failed.
+
+    Must be called with self._lock held. ctrl was never published, so only
+    its own listener, PCAP writer and PHY endpoint are released; a live
+    controller that already uses addr gets its PHY endpoint back.
+    """
+    if ded_sock is not None:
+      if self._dedicated_listeners.get(cid) is ded_sock:
+        del self._dedicated_listeners[cid]
+      try:
+        ded_sock.close()
+      except OSError as exc:
+        logger.debug('create_controller rollback close: %s', exc)
+    try:
+      ctrl.close()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.debug('create_controller rollback ctrl.close: %s', exc)
+    existing = self._bdaddr_index.get(addr)
+    if existing is not None:
+      self.phy_hub.register_local_endpoint(
+          existing.state.bd_addr, existing.on_phy_frame
+      )
 
   def destroy_controller(self, identifier: str) -> bool:
     """Destroys a virtual controller by ID or BD_ADDR."""
@@ -442,13 +497,23 @@ class VirtualBluetoothServer:
     except OSError:
       sock.close()
       raise
-    with self._lock:
-      self._remote_phy_socks.append(sock)
-    threading.Thread(
-        target=self._handle_phy_client,
-        args=(sock, (host, port)),
-        daemon=True,
-    ).start()
+    try:
+      with self._lock:
+        self._remote_phy_socks.append(sock)
+      threading.Thread(
+          target=self._handle_phy_client,
+          args=(sock, (host, port)),
+          daemon=True,
+      ).start()
+    except BaseException:
+      with self._lock:
+        if sock in self._remote_phy_socks:
+          self._remote_phy_socks.remove(sock)
+      try:
+        sock.close()
+      except OSError as exc:
+        logger.debug('connect_remote_phy rollback close: %s', exc)
+      raise
     return True
 
   def _drain_control_buffer(self, conn: socket.socket, buf: bytes) -> bytes:

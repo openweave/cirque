@@ -409,8 +409,9 @@ class VirtualPtyHciBridge:
       self._thread.start()
       return self.symlink_path
     except BaseException:
-      self._running = False
-      self._cleanup_resources()
+      # stop() is safe on a half-started bridge and releases every FD,
+      # the socket, and the symlink created above.
+      self.stop()
       raise
 
   def _write_all_master(self, master_fd: int, data: bytes) -> bool:
@@ -592,13 +593,13 @@ class DockerVirtualBtManager:
           bidirectional=True,
           name='virtual-bt-shared-hci-proxy',
       )
-    os.makedirs(self.dbus_dir, exist_ok=True)
-    os.makedirs(self.containers_dir, exist_ok=True)
-    self._generate_org_bluez_dbus_conf()
-    self._control_proxy.start()
-    if self._shared_hci_proxy is not None:
-      self._shared_hci_proxy.start()
     try:
+      os.makedirs(self.dbus_dir, exist_ok=True)
+      os.makedirs(self.containers_dir, exist_ok=True)
+      self._generate_org_bluez_dbus_conf()
+      self._control_proxy.start()
+      if self._shared_hci_proxy is not None:
+        self._shared_hci_proxy.start()
       self._generate_hciconfig_shim()
       self._generate_tcp_relay_script()
     except BaseException:
@@ -718,57 +719,78 @@ class DockerVirtualBtManager:
   def register_controller(
       self, controller_id: str, bd_addr: str, dedicated_hci_port: int
   ) -> Tuple[str, VirtualBluezAdapterBridge]:
-    """Starts PTY device + VirtualBluezAdapterBridge for a controller."""
+    """Starts PTY device + VirtualBluezAdapterBridge for a controller.
+
+    Either every component is started and registered, or, if any step
+    raises, every component started by this call is stopped again and the
+    exception is re-raised. Components are only published in the manager's
+    maps once all of them are running, so a failed call never replaces or
+    tears down a controller already registered under the same ID.
+    """
     with self._lock:
       self._generate_hciconfig_shim()
-      pty_bridge = VirtualPtyHciBridge(
-          controller_id=controller_id,
-          host=self.host,
-          hci_tcp_port=dedicated_hci_port,
-          runtime_dir=self.runtime_dir,
-      )
-      pty_path = pty_bridge.start()
-      self.pty_bridges[controller_id] = pty_bridge
-
-      adapter_bridge = VirtualBluezAdapterBridge(
-          controller_id=controller_id,
-          bd_addr=bd_addr,
-          host=self.host,
-          dedicated_hci_port=dedicated_hci_port,
-          profile=self.gatt_profile,
-      )
-      adapter_bridge.start()
-      self.adapter_bridges[controller_id] = adapter_bridge
-
-      container_dir = self._container_socket_dir(controller_id)
-      hci_sock_path = os.path.join(container_dir, 'hci_bridge.sock')
-      hci_proxy = UnixToTcpProxy(
-          hci_sock_path,
-          self.host_gateway,
-          dedicated_hci_port,
-          bidirectional=True,
-          name=f'virtual-bt-hci-proxy-{controller_id}',
-      )
-      hci_proxy.start()
-      self.hci_proxies[controller_id] = hci_proxy
-
-      ctrl_sock_path = os.path.join(container_dir, 'control.sock')
-      ctrl_proxy = UnixToTcpProxy(
-          ctrl_sock_path,
-          self.host_gateway,
-          self.control_port,
-          backlog=16,
-          connect_timeout_s=3.0,
-          io_timeout_s=3.0,
-          name=f'virtual-bt-ctrl-proxy-{controller_id}',
-          allowed_rpc_cmds=frozenset({'list_controllers'}),
-      )
+      had_tmp_sock_dir = controller_id in self._tmp_sock_dirs
+      pty_bridge = adapter_bridge = hci_proxy = ctrl_proxy = None
       try:
+        pty_bridge = VirtualPtyHciBridge(
+            controller_id=controller_id,
+            host=self.host,
+            hci_tcp_port=dedicated_hci_port,
+            runtime_dir=self.runtime_dir,
+        )
+        pty_path = pty_bridge.start()
+
+        adapter_bridge = VirtualBluezAdapterBridge(
+            controller_id=controller_id,
+            bd_addr=bd_addr,
+            host=self.host,
+            dedicated_hci_port=dedicated_hci_port,
+            profile=self.gatt_profile,
+        )
+        adapter_bridge.start()
+
+        container_dir = self._container_socket_dir(controller_id)
+        hci_sock_path = os.path.join(container_dir, 'hci_bridge.sock')
+        hci_proxy = UnixToTcpProxy(
+            hci_sock_path,
+            self.host_gateway,
+            dedicated_hci_port,
+            bidirectional=True,
+            name=f'virtual-bt-hci-proxy-{controller_id}',
+        )
+        hci_proxy.start()
+
+        ctrl_sock_path = os.path.join(container_dir, 'control.sock')
+        ctrl_proxy = UnixToTcpProxy(
+            ctrl_sock_path,
+            self.host_gateway,
+            self.control_port,
+            backlog=16,
+            connect_timeout_s=3.0,
+            io_timeout_s=3.0,
+            name=f'virtual-bt-ctrl-proxy-{controller_id}',
+            allowed_rpc_cmds=frozenset({'list_controllers'}),
+        )
         ctrl_proxy.start()
       except BaseException:
-        hci_proxy.stop()
-        self.hci_proxies.pop(controller_id, None)
+        # stop() is a no-op on a component whose start() failed or never ran.
+        for component in (ctrl_proxy, hci_proxy, adapter_bridge, pty_bridge):
+          if component is None:
+            continue
+          try:
+            component.stop()
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.debug('register_controller rollback stop: %s', exc)
+        if not had_tmp_sock_dir:
+          tmp_sock_dir = self._tmp_sock_dirs.pop(controller_id, None)
+          if tmp_sock_dir is not None:
+            if tmp_sock_dir in self._extra_sock_dirs:
+              self._extra_sock_dirs.remove(tmp_sock_dir)
+            shutil.rmtree(tmp_sock_dir, ignore_errors=True)
         raise
+      self.pty_bridges[controller_id] = pty_bridge
+      self.adapter_bridges[controller_id] = adapter_bridge
+      self.hci_proxies[controller_id] = hci_proxy
       self.control_proxies[controller_id] = ctrl_proxy
 
       symlink_hci = os.path.join(self.runtime_dir, 'hci_bridge.sock')

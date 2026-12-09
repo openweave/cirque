@@ -77,21 +77,42 @@ class WiFiCapability(BaseCapability):
     )
     with cls._SHARED_LOCK:
       if cls._SHARED_VIRTUAL_SERVER is None:
-        cls._SHARED_VIRTUAL_SERVER = VirtualWiFiServer(
-            host=host,
-            control_port=control_port,
-            mgmt_port=mgmt_port,
-            data_port=data_port,
-            pcap_dir=resolved_pcap_dir,
-        )
-        cls._SHARED_VIRTUAL_SERVER.start()
-        cls._SHARED_DOCKER_MANAGER = DockerVirtualWiFiManager(
-            server=cls._SHARED_VIRTUAL_SERVER,
-        )
-        cls._SHARED_WPA_DBUS = WpaSupplicantDbusService(
-            cls._SHARED_DOCKER_MANAGER
-        )
-        cls._SHARED_WPA_DBUS.start()
+        server = docker_mgr = wpa_dbus = None
+        try:
+          server = VirtualWiFiServer(
+              host=host,
+              control_port=control_port,
+              mgmt_port=mgmt_port,
+              data_port=data_port,
+              pcap_dir=resolved_pcap_dir,
+          )
+          server.start()
+          docker_mgr = DockerVirtualWiFiManager(server=server)
+          wpa_dbus = WpaSupplicantDbusService(docker_mgr)
+          wpa_dbus.start()
+        except BaseException:
+          # Publish the singleton only once fully started, and stop whatever
+          # this call started so later calls never reuse a half-started one.
+          log = CirqueLog.get_cirque_logger("wifi")
+          if wpa_dbus is not None:
+            try:
+              wpa_dbus.stop()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+              log.debug("Rollback wpa_dbus.stop failed: %s", exc)
+          if docker_mgr is not None:
+            try:
+              docker_mgr.stop_all()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+              log.debug("Rollback docker_mgr.stop_all failed: %s", exc)
+          if server is not None:
+            try:
+              server.stop()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+              log.debug("Rollback server.stop failed: %s", exc)
+          raise
+        cls._SHARED_VIRTUAL_SERVER = server
+        cls._SHARED_DOCKER_MANAGER = docker_mgr
+        cls._SHARED_WPA_DBUS = wpa_dbus
       elif resolved_pcap_dir:
         cls._SHARED_VIRTUAL_SERVER.enable_pcap(resolved_pcap_dir)
       return cls._SHARED_VIRTUAL_SERVER
@@ -216,6 +237,7 @@ class WiFiCapability(BaseCapability):
 
   def _setup_virtual_wifi_station(self):
     with WiFiCapability._SHARED_LOCK:
+      server_was_running = WiFiCapability._SHARED_VIRTUAL_SERVER is not None
       server = self.get_or_start_virtual_server(
           host=self.virtual_wifi_host,
           control_port=self.control_port,
@@ -235,17 +257,42 @@ class WiFiCapability(BaseCapability):
       mgr = WiFiCapability._SHARED_DOCKER_MANAGER
 
     if mgr is not None:
-      mac, v4, v6 = mgr.register_station(
-          station_id=self.station_id,
-          idx=idx,
-          is_ap=self.is_ap,
-      )
+      try:
+        mac, v4, v6 = mgr.register_station(
+            station_id=self.station_id,
+            idx=idx,
+            is_ap=self.is_ap,
+        )
+      except BaseException:
+        self._rollback_virtual_wifi_station(mgr, server_was_running)
+        raise
       if not self.mac_addr:
         self.mac_addr = mac
       if not self.ipv4_addr:
         self.ipv4_addr = v4
       if not self.ipv6_addr:
         self.ipv6_addr = v6
+
+  def _rollback_virtual_wifi_station(self, mgr, server_was_running):
+    """Releases the station slot (and server) taken by a failed setup."""
+    try:
+      mgr.unregister_station(self.station_id)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      self.logger.debug(
+          "unregister_station(%s) failed: %s", self.station_id, exc
+      )
+    with WiFiCapability._SHARED_LOCK:
+      if self.station_id in WiFiCapability.WIFI_STATIONS_LIST:
+        WiFiCapability.WIFI_STATIONS_LIST.remove(self.station_id)
+      stop_server = (
+          not server_was_running and not WiFiCapability.WIFI_STATIONS_LIST
+      )
+    self.station_id = ""
+    if stop_server:
+      try:
+        WiFiCapability.stop_virtual_server()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.debug("stop_virtual_server failed: %s", exc)
 
   def bind_ap_state(self, ap_state) -> None:
     """Binds this AP capability's station state to a VirtualWiFiApState."""
@@ -473,6 +520,8 @@ class WiFiCapability(BaseCapability):
           should_stop = not WiFiCapability.WIFI_STATIONS_LIST
         if should_stop:
           WiFiCapability.stop_virtual_server()
+      return
+    if getattr(docker_node, "container", None) is None:
       return
     try:
       docker_node.container.exec_run("killall wpa_supplicant")

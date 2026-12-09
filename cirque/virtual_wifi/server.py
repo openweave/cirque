@@ -537,26 +537,33 @@ class VirtualWiFiServer:
     with self._lock:
       if self._running:
         return
-      self._control_sock = self._bind_tcp(self.control_port)
-      self.control_port = self._control_sock.getsockname()[1]
-      self._mgmt_sock = self._bind_tcp(self.mgmt_port)
-      self.mgmt_port = self._mgmt_sock.getsockname()[1]
-      self._data_sock = self._bind_tcp(self.data_port)
-      self.data_port = self._data_sock.getsockname()[1]
-      self._running = True
-      for thread_name, sock, handler in (
-          ('vwifi-ctrl', self._control_sock, self._handle_json_client),
-          ('vwifi-mgmt', self._mgmt_sock, self._handle_json_client),
-          ('vwifi-data', self._data_sock, self._handle_data_client),
-      ):
-        worker = threading.Thread(
-            target=self._accept_loop,
-            args=(sock, handler),
-            name=thread_name,
-            daemon=True,
-        )
-        worker.start()
-        self._threads.append(worker)
+      orig_ports = (self.control_port, self.mgmt_port, self.data_port)
+      started: List[threading.Thread] = []
+      try:
+        self._control_sock = self._bind_tcp(self.control_port)
+        self.control_port = self._control_sock.getsockname()[1]
+        self._mgmt_sock = self._bind_tcp(self.mgmt_port)
+        self.mgmt_port = self._mgmt_sock.getsockname()[1]
+        self._data_sock = self._bind_tcp(self.data_port)
+        self.data_port = self._data_sock.getsockname()[1]
+        self._running = True
+        for thread_name, sock, handler in (
+            ('vwifi-ctrl', self._control_sock, self._handle_json_client),
+            ('vwifi-mgmt', self._mgmt_sock, self._handle_json_client),
+            ('vwifi-data', self._data_sock, self._handle_data_client),
+        ):
+          worker = threading.Thread(
+              target=self._accept_loop,
+              args=(sock, handler),
+              name=thread_name,
+              daemon=True,
+          )
+          worker.start()
+          started.append(worker)
+          self._threads.append(worker)
+      except BaseException:
+        self._rollback_start(orig_ports, started)
+        raise
       logger.info(
           'VirtualWiFiServer listening on %s (ctrl=%d, mgmt=%d, data=%d)',
           self.host,
@@ -564,6 +571,28 @@ class VirtualWiFiServer:
           self.mgmt_port,
           self.data_port,
       )
+
+  def _rollback_start(
+      self,
+      orig_ports: Tuple[int, int, int],
+      started: List[threading.Thread],
+  ) -> None:
+    """Releases listeners and accept threads created by a failed start()."""
+    self._running = False
+    for attr in ('_control_sock', '_mgmt_sock', '_data_sock'):
+      sock = getattr(self, attr)
+      setattr(self, attr, None)
+      if sock is None:
+        continue
+      try:
+        # close() alone does not wake a thread blocked in accept().
+        sock.shutdown(socket.SHUT_RDWR)
+      except OSError as exc:
+        logger.debug('Listener shutdown ignored: %s', exc)
+      sock.close()
+    for worker in started:
+      self._threads.remove(worker)
+    self.control_port, self.mgmt_port, self.data_port = orig_ports
 
   def _get_socket_send_lock(self, sock: socket.socket) -> threading.Lock:
     """Returns or creates the per-socket write lock to serialize sendall."""

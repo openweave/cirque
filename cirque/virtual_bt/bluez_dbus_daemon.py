@@ -74,6 +74,9 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
 
   def _ensure_dedicated_dbus_daemon(self) -> bool:
     """Starts a permissive dbus-daemon in /tmp/cirque_virtual_bt/dbus."""
+    # Reap a daemon left by an earlier start() that did not finish, so it is
+    # not orphaned when self._dbus_proc is reassigned below.
+    self._stop_dbus_proc()
     os.makedirs(self.dbus_dir, exist_ok=True)
     if os.path.exists(self.socket_path):
       try:
@@ -91,21 +94,75 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    deadline = time.time() + 3.0
-    while time.time() < deadline:
-      if os.path.exists(self.socket_path):
-        try:
-          os.chmod(self.socket_path, 0o666)
-        except OSError as exc:
-          logger.debug('Could not chmod socket %s: %s', self.socket_path, exc)
-        return True
-      time.sleep(0.02)
+    try:
+      deadline = time.time() + 3.0
+      while time.time() < deadline:
+        if os.path.exists(self.socket_path):
+          try:
+            os.chmod(self.socket_path, 0o666)
+          except OSError as exc:
+            logger.debug(
+                'Could not chmod socket %s: %s', self.socket_path, exc
+            )
+          return True
+        time.sleep(0.02)
+    except BaseException:
+      self._stop_dbus_proc()
+      raise
+    # The daemon never created its socket; do not leave it running.
+    self._stop_dbus_proc()
     return False
 
+  def _stop_dbus_proc(self) -> None:
+    """Terminates (or kills) and reaps the dedicated dbus-daemon, if any."""
+    proc, self._dbus_proc = self._dbus_proc, None
+    if proc is None:
+      return
+    try:
+      proc.terminate()
+      proc.wait(timeout=2.0)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.debug('Terminating D-Bus process failed: %s', exc)
+      try:
+        proc.kill()
+        proc.wait(timeout=2.0)
+      except Exception as kill_exc:  # pylint: disable=broad-exception-caught
+        logger.debug('Killing D-Bus process failed: %s', kill_exc)
+
+  def _reset_registration(self) -> None:
+    """Drops the org.bluez connection and loop of a start() that failed."""
+    self._running = False
+    loop, self._loop = self._loop, None
+    if loop is not None:
+      try:
+        loop.quit()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.debug('Quitting GLib main loop failed: %s', exc)
+    self._thread = None
+    with self._lock:
+      conn, self._conn = self._conn, None
+      if conn is not None and self._conns.get('default') is conn:
+        del self._conns['default']
+        self._exported_paths_by_conn.pop(id(conn), None)
+
   def start(self) -> bool:
-    """Starts the dedicated D-Bus daemon and registers org.bluez."""
+    """Starts the dedicated D-Bus daemon and registers org.bluez.
+
+    Returns False when org.bluez cannot be registered. A dedicated
+    dbus-daemon that did come up is kept in that case, since containers
+    mount its socket; stop() reaps it. If start() raises, everything it
+    acquired, including the dbus-daemon, is released.
+    """
     if self._running:
       return True
+    try:
+      return self._start_bluez_service()
+    except BaseException:
+      self._reset_registration()
+      self._stop_dbus_proc()
+      raise
+
+  def _start_bluez_service(self) -> bool:
     has_dedicated = self._ensure_dedicated_dbus_daemon()
     if not has_dedicated and not os.path.exists(
         '/var/run/dbus/system_bus_socket'
@@ -141,6 +198,7 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
       return True
     except Exception as exc:  # pylint: disable=broad-exception-caught
       logger.warning('Could not register org.bluez on D-Bus: %s', exc)
+      self._reset_registration()
       return False
 
   def _all_connections(self) -> list:
@@ -621,14 +679,4 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
       except Exception as exc:  # pylint: disable=broad-exception-caught
         logger.debug('Quitting GLib main loop failed: %s', exc)
       self._loop = None
-    if self._dbus_proc is not None:
-      try:
-        self._dbus_proc.terminate()
-        self._dbus_proc.wait(timeout=2.0)
-      except Exception as exc:  # pylint: disable=broad-exception-caught
-        logger.debug('Terminating D-Bus process failed: %s', exc)
-        try:
-          self._dbus_proc.kill()
-        except Exception as kill_exc:  # pylint: disable=broad-exception-caught
-          logger.debug('Killing D-Bus process failed: %s', kill_exc)
-      self._dbus_proc = None
+    self._stop_dbus_proc()
