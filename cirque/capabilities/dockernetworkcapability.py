@@ -12,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import io
 import os
-import tarfile
 
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.capabilities.pcapcapability import (
@@ -22,6 +20,7 @@ from cirque.capabilities.pcapcapability import (
     sanitize_pcap_component,
 )
 from cirque.common.cirquelog import CirqueLog
+from cirque.common.docker_transport import read_container_archive_file
 
 
 class DockerNetworkCapability(BaseCapability):
@@ -73,28 +72,17 @@ class DockerNetworkCapability(BaseCapability):
           'sh -c "kill -2 $(pidof tcpdump) 2>/dev/null || '
           'pkill -2 tcpdump 2>/dev/null || true; sleep 0.1"'
       )
-      bits, _ = container.get_archive(self._pcap_container_path)
-      raw_tar = b''.join(bits)
-      with tarfile.open(fileobj=io.BytesIO(raw_tar), mode='r:*') as tf:
-        for member in tf.getmembers():
-          if not member.isfile():
-            continue
-          extracted = tf.extractfile(member)
-          if extracted is None:
-            continue
-          data = extracted.read()
-          if len(data) < 24:
-            continue
-          os.makedirs(pcap_dir, exist_ok=True)
-          node_type = getattr(docker_node, 'type', None) or 'node'
-          safe_type = sanitize_pcap_component(node_type, default='node')
-          raw_id = (getattr(docker_node, 'id', None) or '00000000')[:8]
-          safe_id = sanitize_pcap_component(raw_id, default='00000000')
-          out_path = os.path.join(
-              pcap_dir, f'eth_{safe_type}_{safe_id}.pcap'
-          )
-          with open(out_path, 'wb') as out_f:
-            out_f.write(data)
+      data = read_container_archive_file(container, self._pcap_container_path)
+      if len(data) < 24:
+        return
+      os.makedirs(pcap_dir, exist_ok=True)
+      node_type = getattr(docker_node, 'type', None) or 'node'
+      safe_type = sanitize_pcap_component(node_type, default='node')
+      raw_id = (getattr(docker_node, 'id', None) or '00000000')[:8]
+      safe_id = sanitize_pcap_component(raw_id, default='00000000')
+      out_path = os.path.join(pcap_dir, f'eth_{safe_type}_{safe_id}.pcap')
+      with open(out_path, 'wb') as out_f:
+        out_f.write(data)
     except Exception as exc:  # pylint: disable=broad-exception-caught
       self.logger.debug('Failed to export eth0 pcap: %s', exc)
 

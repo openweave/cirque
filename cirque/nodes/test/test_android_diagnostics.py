@@ -15,6 +15,7 @@
 """
 
 import base64
+import gzip
 import os
 import shlex
 import shutil
@@ -694,6 +695,89 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     self.assertTrue(os.path.exists(saved))
     with open(saved, 'rb') as fp:
       self.assertEqual(fp.read(), payload)
+
+  @patch('requests.get')
+  def test_screen_recording_enforces_size_cap_rest_and_base64(
+      self, mock_requests_get
+  ):
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{'id': '1122334455667788', 'type': 'android_emulator'}],
+        home_id='home1',
+    )
+
+    class _OversizedStreamResponse:
+      status_code = 200
+      content = b''
+
+      def __init__(self):
+        self.closed = False
+
+      def iter_content(self, chunk_size=65536):
+        del chunk_size
+        yield b'A' * 32
+        yield b'B' * 32
+
+      def close(self):
+        self.closed = True
+
+    stream_resp = _OversizedStreamResponse()
+
+    def _fake_get(url, **kwargs):
+      del kwargs
+      if 'list_screen_recordings' in url:
+        return FakeHttpResponse(200, b'["big.mp4"]', ['big.mp4'])
+      if 'get_screen_recording' in url:
+        return stream_resp
+      return FakeHttpResponse(200, b'{}', {})
+
+    mock_requests_get.side_effect = _fake_get
+    with patch(
+        'cirque.nodes.android_diagnostics.DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES',
+        16,
+    ):
+      _save_android_screen_recordings(
+          fake_inst, '1122334455667788', 'prefix', self.test_dir
+      )
+    self.assertTrue(stream_resp.closed)
+    self.assertEqual(os.listdir(self.test_dir), [])
+    # Must not fall back to base64 after REST rejected oversized recording.
+    self.assertFalse(
+        any('base64' in cmd for _, cmd, _ in fake_inst.executed_cmds)
+    )
+
+  def test_coverage_files_reject_oversized_gzip_bomb(self):
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{'id': '3dc12c79fe62149d', 'type': 'android_emulator'}]
+    )
+    remote_path = '/tmp/profraw_tmp/bomb.profraw'
+    pull_ls_cmd = (
+        "sh -c 'rm -rf /tmp/profraw_tmp && mkdir -p /tmp/profraw_tmp && "
+        'adb pull /data/user/0/com.google.chip.chiptool/files/ '
+        '/tmp/profraw_tmp/ >/dev/null 2>&1; '
+        'find /tmp/profraw_tmp -type f -name "*.profraw" 2>/dev/null || true\''
+    )
+    fake_inst.scripted_json[pull_ls_cmd] = f'{remote_path}\n'
+    # Highly compressible payload: tiny compressed bytes, large decompressed.
+    gz_payload = gzip.compress(b'Z' * 4096)
+    q_remote = shlex.quote(remote_path)
+    gzip_cmd = 'sh -c ' + shlex.quote(
+        f'gzip -c {q_remote} 2>/dev/null | base64 -w 0 2>/dev/null'
+    )
+    fake_inst.scripted_json[gzip_cmd] = base64.b64encode(gz_payload).decode(
+        'ascii'
+    )
+
+    cap_attr = (
+        'cirque.nodes.android_diagnostics.DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES'
+    )
+    with (
+        patch('cirque.nodes.android_diagnostics.time.sleep'),
+        patch(cap_attr, 256),
+    ):
+      _save_android_coverage_files(
+          fake_inst, '3dc12c79fe62149d', '3dc12c79', self.test_dir
+      )
+    self.assertEqual(os.listdir(os.path.join(self.test_dir, 'profraw')), [])
 
 
 if __name__ == '__main__':

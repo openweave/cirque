@@ -13,22 +13,31 @@
 # limitations under the License.
 """Shared Docker container transport, D-Bus, and Unix sockets."""
 
+import base64
 import contextlib
 import errno
+import io
 import json
 import logging
 import os
 import selectors
 import socket
 import struct
+import tarfile
 import threading
 import time
-from typing import Collection, Optional
+from typing import Collection, Optional, Union
 
 logger = logging.getLogger(__name__)
 
 # Containers run under arbitrary UIDs, so proxy sockets must be world-writable.
 _UNIX_SOCKET_MODE = 0o666
+# World-writable with sticky bit so non-root containers can create sockets
+# without allowing non-owners to unlink or replace existing entries.
+CONTAINER_RUNTIME_DIR_MODE = 0o1777
+# Default size cap (64 MiB) for files extracted from container archives/exec.
+DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024
+_TAR_HEADER_OVERHEAD_BYTES = 65536
 # Single-RPC newline-framed read caps (256 KiB accommodates >500-AP scan JSON).
 _RPC_REQUEST_MAX_BYTES = 262144
 _RPC_RESPONSE_MAX_BYTES = 262144
@@ -77,7 +86,7 @@ def prepare_container_dbus_dir(dbus_dir: str) -> str:
   """
   os.makedirs(dbus_dir, exist_ok=True)
   try:
-    os.chmod(dbus_dir, 0o777)
+    os.chmod(dbus_dir, CONTAINER_RUNTIME_DIR_MODE)
   except OSError:
     pass
   for stale_name in ('pid', 'system_bus_socket'):
@@ -101,7 +110,7 @@ def prepare_container_wpa_dir(wpa_dir: str) -> str:
   """
   os.makedirs(wpa_dir, exist_ok=True)
   try:
-    os.chmod(wpa_dir, 0o777)
+    os.chmod(wpa_dir, CONTAINER_RUNTIME_DIR_MODE)
   except OSError as exc:
     logger.debug('chmod(%s) ignored: %s', wpa_dir, exc)
   try:
@@ -242,8 +251,10 @@ def _bind_unix_socket(
     except OSError:
       pass
   srv = socket.socket(socket.AF_UNIX, sock_type)
+  bound = False
   try:
     srv.bind(sock_path)
+    bound = True
     if chmod_mode is not None:
       try:
         os.chmod(sock_path, chmod_mode)
@@ -251,6 +262,9 @@ def _bind_unix_socket(
         pass
   except BaseException:
     srv.close()
+    if bound:
+      with contextlib.suppress(OSError):
+        os.unlink(sock_path)
     raise
   return srv
 
@@ -275,6 +289,8 @@ def bind_unix_listener(
     srv.listen(backlog)
   except BaseException:
     srv.close()
+    with contextlib.suppress(OSError):
+      os.unlink(sock_path)
     raise
   return srv
 
@@ -293,8 +309,115 @@ def bind_unix_dgram_listener(
     A bound non-blocking AF_UNIX SOCK_DGRAM socket instance.
   """
   srv = _bind_unix_socket(sock_path, socket.SOCK_DGRAM, chmod_mode=chmod_mode)
-  srv.setblocking(False)
+  try:
+    srv.setblocking(False)
+  except BaseException:
+    srv.close()
+    with contextlib.suppress(OSError):
+      os.unlink(sock_path)
+    raise
   return srv
+
+
+def read_container_archive_file(
+    container: object,
+    container_path: str,
+    max_bytes: int = DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES,
+) -> bytes:
+  """Reads a single regular file from a container via get_archive with a cap.
+
+  Args:
+    container: Docker container instance providing `get_archive(path)`.
+    container_path: Path inside the container to extract.
+    max_bytes: Maximum allowed extracted file size in bytes.
+
+  Returns:
+    Extracted file bytes, or b'' if no regular file member is present.
+
+  Raises:
+    ValueError: If `max_bytes <= 0` or the archive/file exceeds `max_bytes`.
+  """
+  if max_bytes <= 0:
+    raise ValueError(f'max_bytes must be positive, got {max_bytes}')
+  max_tar_bytes = max_bytes + _TAR_HEADER_OVERHEAD_BYTES
+  archive_stream, _ = container.get_archive(container_path)
+  raw_tar = bytearray()
+  try:
+    for chunk in archive_stream:
+      if not chunk:
+        continue
+      if len(raw_tar) + len(chunk) > max_tar_bytes:
+        raise ValueError(
+            f'Container archive {container_path} exceeds size limit '
+            f'({max_bytes} bytes)'
+        )
+      raw_tar.extend(chunk)
+  finally:
+    close_fn = getattr(archive_stream, 'close', None)
+    if callable(close_fn):
+      with contextlib.suppress(Exception):
+        close_fn()
+
+  with tarfile.open(fileobj=io.BytesIO(raw_tar), mode='r:*') as tf:
+    for member in tf.getmembers():
+      if not member.isfile():
+        continue
+      if member.size > max_bytes:
+        raise ValueError(
+            f'Container file {container_path} ({member.size} bytes) '
+            f'exceeds size limit ({max_bytes} bytes)'
+        )
+      extracted = tf.extractfile(member)
+      if extracted is None:
+        continue
+      data = extracted.read(max_bytes + 1)
+      if len(data) > max_bytes:
+        raise ValueError(
+            f'Container file {container_path} exceeds size limit '
+            f'({max_bytes} bytes)'
+        )
+      return data
+  return b''
+
+
+def decode_bounded_base64(
+    encoded: Union[str, bytes],
+    max_bytes: int = DEFAULT_CONTAINER_ARCHIVE_MAX_BYTES,
+) -> bytes:
+  """Decodes a base64 payload only if its decoded size stays within `max_bytes`.
+
+  Args:
+    encoded: Base64-encoded string or bytes (whitespace is stripped).
+    max_bytes: Maximum allowed decoded payload size in bytes.
+
+  Returns:
+    Decoded bytes.
+
+  Raises:
+    ValueError: If `max_bytes <= 0` or the payload exceeds `max_bytes`.
+  """
+  if max_bytes <= 0:
+    raise ValueError(f'max_bytes must be positive, got {max_bytes}')
+  if isinstance(encoded, bytes):
+    text = encoded.decode('utf-8', errors='replace')
+  else:
+    text = str(encoded)
+  cleaned = ''.join(text.split())
+  if not cleaned:
+    return b''
+  max_b64_len = ((max_bytes + 2) // 3) * 4
+  if len(cleaned) > max_b64_len:
+    raise ValueError(
+        f'Base64 payload ({len(cleaned)} chars) exceeds size limit '
+        f'({max_bytes} bytes)'
+    )
+  decoded = base64.b64decode(cleaned)
+  if len(decoded) > max_bytes:
+    raise ValueError(
+        f'Decoded payload ({len(decoded)} bytes) exceeds size limit '
+        f'({max_bytes} bytes)'
+    )
+  return decoded
 
 
 class UnixToTcpProxy:

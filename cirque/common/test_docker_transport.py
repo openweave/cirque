@@ -13,11 +13,14 @@
 # limitations under the License.
 """Unit tests for cirque.common.docker_transport."""
 
+import base64
 import contextlib
+import io
 import os
 import shutil
 import socket
 import stat
+import tarfile
 import tempfile
 import threading
 import time
@@ -129,7 +132,7 @@ class TestDockerTransport(unittest.TestCase):
         docker_transport.prepare_container_dbus_dir(dbus_dir), dbus_dir
     )
     self.assertTrue(os.path.isdir(dbus_dir))
-    self.assertEqual(stat.S_IMODE(os.stat(dbus_dir).st_mode), 0o777)
+    self.assertEqual(stat.S_IMODE(os.stat(dbus_dir).st_mode), 0o1777)
 
     pid_file = os.path.join(dbus_dir, 'pid')
     with open(pid_file, 'w', encoding='utf-8') as f:
@@ -292,6 +295,154 @@ class TestDockerTransport(unittest.TestCase):
 
     # Verify None container handles cleanly without error
     docker_transport.prepare_container_dbus_socket(None, sock_path)
+
+  def test_prepare_container_wpa_dir_sets_sticky_bit_and_clears_stale(self):
+    """Verifies wpa_dir uses sticky 0o1777 mode and unlinks stale entries."""
+    wpa_dir = os.path.join(self.temp_dir, 'wpa')
+    self.assertEqual(
+        docker_transport.prepare_container_wpa_dir(wpa_dir), wpa_dir
+    )
+    self.assertEqual(stat.S_IMODE(os.stat(wpa_dir).st_mode), 0o1777)
+    stale = os.path.join(wpa_dir, 'wlan0')
+    with open(stale, 'w', encoding='utf-8') as f:
+      f.write('stale')
+    docker_transport.prepare_container_wpa_dir(wpa_dir)
+    self.assertFalse(os.path.lexists(stale))
+
+  def test_bind_unix_listener_unlinks_socket_on_listen_failure(self):
+    """Verifies listen() failure closes the socket and unlinks sock_path."""
+    sock_path = os.path.join(self.temp_dir, 'listen_fail.sock')
+    real_socket = socket.socket
+
+    class _FailingListenSocket:
+
+      def __init__(self, *args, **kwargs):
+        self._sock = real_socket(*args, **kwargs)
+        self.closed = False
+
+      def bind(self, addr):
+        return self._sock.bind(addr)
+
+      def listen(self, backlog):
+        del backlog
+        raise OSError('listen failed')
+
+      def close(self):
+        self.closed = True
+        self._sock.close()
+
+    created = []
+
+    def _make_sock(*args, **kwargs):
+      s = _FailingListenSocket(*args, **kwargs)
+      created.append(s)
+      return s
+
+    with mock.patch.object(docker_transport.socket, 'socket', _make_sock):
+      with self.assertRaises(OSError):
+        docker_transport.bind_unix_listener(sock_path)
+    self.assertEqual(len(created), 1)
+    self.assertTrue(created[0].closed)
+    self.assertFalse(os.path.lexists(sock_path))
+
+  def test_bind_unix_dgram_listener_unlinks_socket_on_setblocking_failure(self):
+    """Verifies setblocking() failure closes the socket and unlinks path."""
+    sock_path = os.path.join(self.temp_dir, 'dgram_fail.sock')
+    real_socket = socket.socket
+
+    class _FailingSetblockingSocket:
+
+      def __init__(self, *args, **kwargs):
+        self._sock = real_socket(*args, **kwargs)
+        self.closed = False
+
+      def bind(self, addr):
+        return self._sock.bind(addr)
+
+      def setblocking(self, flag):
+        del flag
+        raise OSError('setblocking failed')
+
+      def close(self):
+        self.closed = True
+        self._sock.close()
+
+    created = []
+
+    def _make_sock(*args, **kwargs):
+      s = _FailingSetblockingSocket(*args, **kwargs)
+      created.append(s)
+      return s
+
+    with mock.patch.object(docker_transport.socket, 'socket', _make_sock):
+      with self.assertRaises(OSError):
+        docker_transport.bind_unix_dgram_listener(sock_path)
+    self.assertEqual(len(created), 1)
+    self.assertTrue(created[0].closed)
+    self.assertFalse(os.path.lexists(sock_path))
+
+  def test_read_container_archive_file_extracts_and_enforces_cap(self):
+    """Verifies bounded tar archive extraction and oversized rejection."""
+
+    def _make_tar_bytes(payload: bytes) -> bytes:
+      buf = io.BytesIO()
+      with tarfile.open(fileobj=buf, mode='w') as tf:
+        info = tarfile.TarInfo(name='capture.bin')
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+      return buf.getvalue()
+
+    class _FakeContainer:
+
+      def __init__(self, chunks):
+        self._chunks = chunks
+
+      def get_archive(self, path):
+        del path
+        return self._chunks, {}
+
+    small = b'hello-world'
+    container = _FakeContainer([_make_tar_bytes(small)])
+    self.assertEqual(
+        docker_transport.read_container_archive_file(
+            container, '/tmp/capture.bin', max_bytes=32
+        ),
+        small,
+    )
+
+    # Oversized tar member rejected cleanly.
+    big = b'x' * 64
+    container_big = _FakeContainer([_make_tar_bytes(big)])
+    with self.assertRaises(ValueError):
+      docker_transport.read_container_archive_file(
+          container_big, '/tmp/capture.bin', max_bytes=32
+      )
+
+    # Oversized raw archive stream aborts early without reading all chunks.
+    consumed = []
+
+    def _huge_stream():
+      for i in range(100):
+        consumed.append(i)
+        yield b'a' * 32768
+
+    stream = _huge_stream()
+    container_stream = _FakeContainer(stream)
+    with self.assertRaises(ValueError):
+      docker_transport.read_container_archive_file(
+          container_stream, '/tmp/huge.bin', max_bytes=1024
+      )
+    self.assertLess(len(consumed), 10)
+
+  def test_decode_bounded_base64_enforces_cap(self):
+    """Verifies bounded base64 decoding rejects oversized payloads."""
+    raw = b'0123456789'
+    encoded = base64.b64encode(raw).decode('ascii')
+    self.assertEqual(
+        docker_transport.decode_bounded_base64(encoded, max_bytes=10), raw
+    )
+    with self.assertRaises(ValueError):
+      docker_transport.decode_bounded_base64(encoded, max_bytes=5)
 
   def test_prepare_container_dbus_socket_ignores_exec_failures(self):
     """Verifies a container that cannot run commands does not raise."""

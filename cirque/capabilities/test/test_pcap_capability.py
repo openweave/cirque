@@ -13,16 +13,21 @@
 # limitations under the License.
 """Unit tests for PcapWriter and PcapCapability."""
 
+import io
 import os
 import shutil
 import socket
 import struct
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+from cirque.capabilities.dockernetworkcapability import DockerNetworkCapability
 
 from cirque.capabilities.pcapcapability import (
     BLE_ADV_ACCESS_ADDRESS,
@@ -833,6 +838,58 @@ class TestThreadRadioSniffer(unittest.TestCase):
     self.assertTrue(
         os.path.isfile(os.path.join(self.temp_dir, 'thread_7.pcap'))
     )
+
+  def test_docker_network_capability_rejects_oversized_eth0_pcap(self):
+    from cirque.common.docker_transport import read_container_archive_file
+
+    buf = io.BytesIO()
+    payload = b'\xd4\xc3\xb2\xa1' + b'\x00' * 128
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+      info = tarfile.TarInfo(name='cirque_eth0.pcap')
+      info.size = len(payload)
+      tf.addfile(info, io.BytesIO(payload))
+    tar_bytes = buf.getvalue()
+
+    class _FakeContainer:
+
+      def exec_run(self, cmd, **kwargs):
+        del cmd, kwargs
+        return (0, b'')
+
+      def get_archive(self, path):
+        del path
+        return [tar_bytes], {}
+
+    cap = DockerNetworkCapability('net0', 'wifi')
+    cap._pcap_started = True
+    node = SimpleNamespace(
+        container=_FakeContainer(), type='generic', id='12345678abcd'
+    )
+    out_path = os.path.join(self.temp_dir, 'eth_generic_12345678.pcap')
+    with (
+        patch.object(
+            PcapCapability, 'get_active_pcap_dir', return_value=self.temp_dir
+        ),
+        patch(
+            'cirque.capabilities.dockernetworkcapability.'
+            'read_container_archive_file',
+            side_effect=lambda c, p: read_container_archive_file(
+                c, p, max_bytes=32
+            ),
+        ),
+    ):
+      cap.disable_capability(node)
+    self.assertFalse(os.path.exists(out_path))
+
+    # Within cap, the pcap file is extracted and written cleanly.
+    cap._pcap_started = True
+    with patch.object(
+        PcapCapability, 'get_active_pcap_dir', return_value=self.temp_dir
+    ):
+      cap.disable_capability(node)
+    self.assertTrue(os.path.isfile(out_path))
+    with open(out_path, 'rb') as fp:
+      self.assertEqual(fp.read(), payload)
 
 
 if __name__ == '__main__':

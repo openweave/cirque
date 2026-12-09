@@ -13,10 +13,13 @@
 # limitations under the License.
 """Unit tests for DockerNode, WiFiAPNode, WeaveCapability, and ThreadCapability."""
 
+import base64
+import io
 import os
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -26,6 +29,7 @@ from unittest.mock import MagicMock, patch
 
 from cirque.capabilities.threadcapability import ThreadCapability
 from cirque.capabilities.weavecapability import WeaveCapability
+from cirque.nodes.androiddockernode import AndroidDockerNode
 from cirque.nodes.dockernode import DockerNode
 from cirque.nodes.wifiapnode import WiFiAPNode
 
@@ -420,6 +424,127 @@ class TestWeaveAndThreadCapabilities(unittest.TestCase):
       self.assertEqual(mock_container.exec_run.call_count, 2)
       mock_pipe.close.assert_called_once()
       self.assertIsNone(cap.thread_endpoint)
+
+
+class TestAndroidDockerNodeHardening(unittest.TestCase):
+  """Regression tests for AndroidDockerNode.run merging and bounded reads."""
+
+  def _make_android_node(self, capabilities=None, labels=None, devices=None):
+    mock_client = MagicMock()
+    mock_container = MagicMock()
+    mock_container.exec_run.return_value = SimpleNamespace(
+        exit_code=0, output=b''
+    )
+    mock_client.containers.run.return_value = mock_container
+    node = AndroidDockerNode(
+        mock_client,
+        node_type='android_emulator',
+        capabilities=capabilities or [],
+        base_image='android_test_image',
+        labels=labels,
+        preferred_mode='container_chiptool',
+        use_real_emulator=False,
+    )
+    node.devices = list(devices or ['/dev/kvm:/dev/kvm'])
+    node.environment = {'BASE_ENV': '1', 'SHARED': 'from_node'}
+    return node, mock_client, mock_container
+
+  def test_run_merges_caller_kwargs_and_mixed_volumes_without_clobbering(self):
+    cap = SimpleNamespace(
+        name='MockCap',
+        get_docker_run_args=lambda n: {
+            'volumes': {'/cap/host': {'bind': '/cap/cntr', 'mode': 'ro'}},
+            'devices': ['/dev/net/tun:/dev/net/tun'],
+            'cap_add': ['NET_RAW'],
+            'labels': {'cap_label': 'cap'},
+            'environment': ['CAP_ENV=yes', 'SHARED=from_cap'],
+        },
+        enable_capability=MagicMock(),
+        disable_capability=MagicMock(),
+    )
+    node, mock_client, _ = self._make_android_node(
+        capabilities=[cap],
+        labels={'node_label': 'node'},
+    )
+    caller_kwargs = {
+        'volumes': ['/caller/host:/caller/cntr:rw'],
+        'devices': ['/dev/fuse:/dev/fuse'],
+        'cap_add': ['SYS_PTRACE', 'NET_ADMIN'],
+        'labels': {'caller_label': 'caller'},
+        'environment': {'SHARED': 'from_caller', 'CALLER_ENV': '1'},
+    }
+    with patch.object(node, '_install_ephemeral_udp_reuseport_guard'):
+      node.run(**caller_kwargs)
+
+    run_kwargs = mock_client.containers.run.call_args[1]
+    self.assertEqual(
+        run_kwargs['volumes'],
+        {
+            '/cap/host': {'bind': '/cap/cntr', 'mode': 'ro'},
+            '/caller/host': {'bind': '/caller/cntr', 'mode': 'rw'},
+        },
+    )
+    self.assertEqual(
+        run_kwargs['devices'],
+        [
+            '/dev/kvm:/dev/kvm',
+            '/dev/net/tun:/dev/net/tun',
+            '/dev/fuse:/dev/fuse',
+        ],
+    )
+    self.assertEqual(
+        run_kwargs['cap_add'],
+        ['SYS_TIME', 'NET_ADMIN', 'NET_RAW', 'SYS_PTRACE'],
+    )
+    self.assertEqual(
+        run_kwargs['labels'],
+        {'node_label': 'node', 'cap_label': 'cap', 'caller_label': 'caller'},
+    )
+    self.assertEqual(
+        run_kwargs['environment'],
+        {
+            'BASE_ENV': '1',
+            'CAP_ENV': 'yes',
+            'SHARED': 'from_caller',
+            'CALLER_ENV': '1',
+        },
+    )
+    # Caller kwargs dict must not be mutated in place.
+    self.assertEqual(caller_kwargs['cap_add'], ['SYS_PTRACE', 'NET_ADMIN'])
+
+  def test_get_screen_recording_bytes_enforces_size_cap(self):
+    node, _, mock_container = self._make_android_node()
+    node.container = mock_container
+
+    def _tar_for(payload: bytes) -> bytes:
+      buf = io.BytesIO()
+      with tarfile.open(fileobj=buf, mode='w') as tf:
+        info = tarfile.TarInfo(name='clip.mp4')
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+      return buf.getvalue()
+
+    # Oversized archive returns b'' without invoking base64 fallback.
+    mock_container.get_archive.return_value = ([_tar_for(b'A' * 64)], {})
+    self.assertEqual(
+        node.get_screen_recording_bytes('clip.mp4', max_bytes=16), b''
+    )
+    mock_container.exec_run.assert_not_called()
+
+    # Non-size archive failure falls back to bounded base64 exec.
+    mock_container.get_archive.side_effect = RuntimeError('archive unavailable')
+    mock_container.exec_run.return_value = SimpleNamespace(
+        exit_code=0, output=base64.b64encode(b'B' * 32)
+    )
+    self.assertEqual(
+        node.get_screen_recording_bytes('clip.mp4', max_bytes=16), b''
+    )
+    mock_container.exec_run.return_value = SimpleNamespace(
+        exit_code=0, output=base64.b64encode(b'OK_MP4')
+    )
+    self.assertEqual(
+        node.get_screen_recording_bytes('clip.mp4', max_bytes=16), b'OK_MP4'
+    )
 
 
 if __name__ == '__main__':
