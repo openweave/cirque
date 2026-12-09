@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from cirque.common import container_runtime
 from cirque.connectivity.homelan import HomeLan
 from cirque.home.home import CirqueHome
 
@@ -28,6 +29,8 @@ class TestHomeApOrdering(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
+    container_runtime.clear_runtime_cache()
+    self.addCleanup(container_runtime.clear_runtime_cache)
     self._homes = []
 
   def tearDown(self):
@@ -91,32 +94,39 @@ class TestHomeApOrdering(unittest.TestCase):
     )
 
   def test_homelan_ipv6_inspects_and_cleans_up_on_close(self):
-    inspect_json = (
-        b'[{"IPAM": {"Config": ['
-        b'{"Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1"}, '
-        b'{"Subnet": "2001:470:9a1a::/48", "Gateway": "2001:470:9a1a::1"}'
-        b']}}]'
-    )
+    mock_client = mock.MagicMock()
+    mock_client.api.base_url = 'http+docker://localhost'
+    mock_client.version.return_value = {'Components': [{'Name': 'Engine'}]}
+    mock_client.info.return_value = {'SecurityOptions': []}
+    mock_net = mock.MagicMock()
+    mock_net.attrs = {
+        'IPAM': {
+            'Config': [
+                {'Subnet': '172.18.0.0/16', 'Gateway': '172.18.0.1'},
+                {'Subnet': '2001:470:9a1a::/48', 'Gateway': '2001:470:9a1a::1'},
+            ]
+        }
+    }
+    mock_client.networks.create.return_value = mock_net
     commands = []
 
     def fake_host_run(logger, cmd):
       del logger
       commands.append(cmd)
-      if isinstance(cmd, list) and cmd[:3] == ['docker', 'network', 'inspect']:
-        return SimpleNamespace(returncode=0, stdout=inspect_json, stderr=b'')
       return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
 
     with mock.patch(
         'cirque.connectivity.homelan.host_run', side_effect=fake_host_run
     ):
-      lan = HomeLan('TestHome_ipv6', internal=False, ipv6=True)
+      lan = HomeLan(
+          'TestHome_ipv6', internal=False, ipv6=True, docker_client=mock_client
+      )
       self.assertEqual(lan.subnet, '2001:470:9a1a::/48')
       self.assertEqual(lan.gateway, '2001:470:9a1a::1')
 
-      rm_cmd = ['docker', 'network', 'rm', 'TestHome_ipv6']
       lan.close()
       self.assertIsNone(lan.subnet)
-      self.assertIn(rm_cmd, commands)
+      mock_net.remove.assert_called_once()
       self.assertIn(
           [
               'ip6tables', '-t', 'nat', '-D', 'POSTROUTING',
@@ -131,9 +141,8 @@ class TestHomeApOrdering(unittest.TestCase):
       )
 
       # Second close() (e.g. from __del__) is a no-op.
-      rm_count_before = commands.count(rm_cmd)
       lan.close()
-      self.assertEqual(commands.count(rm_cmd), rm_count_before)
+      mock_net.remove.assert_called_once()
 
   def test_docker_network_case_insensitive_with_lan_access(self):
     """Verifies internal/Internal/ipv6/ipvlan normalize consistently."""
@@ -156,7 +165,9 @@ class TestHomeApOrdering(unittest.TestCase):
           home._make_lan_access_capability('LanAccess', cfg)
 
         m_lan.assert_called_once_with(
-            f'{home.home_id}_internal', internal=True
+            f'{home.home_id}_internal',
+            internal=True,
+            docker_client=home.docker_client,
         )
         self.assertIs(home.internal_lan, fake_lan)
         self.assertIsNone(home.external_lan)

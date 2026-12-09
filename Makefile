@@ -15,6 +15,7 @@
 # Binaries used by this makefile
 
 DPKG               ?= $(shell which dpkg 2> /dev/null)
+export CONTAINER_CLI ?= $(if $(filter podman,$(CIRQUE_CONTAINER_RUNTIME)),podman,docker)
 MAKE               ?= make
 PYCODE_LINT          ?= yapf
 PYCODE_LINT_ARGS     ?= --style='{column_limit: 79}' --recursive

@@ -18,7 +18,14 @@ import threading
 import time
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.common.cirquelog import CirqueLog
-from cirque.common.docker_transport import prepare_container_dbus_socket
+from cirque.common.container_runtime import (
+    is_rootless_runtime,
+    require_rootful_feature,
+)
+from cirque.common.docker_transport import (
+    ensure_dbus_system_local_conf,
+    prepare_container_dbus_socket,
+)
 import cirque.common.utils as utils
 from cirque.virtual_bt.bluez_dbus_daemon import BluezDbusVirtualService
 from cirque.virtual_bt.docker_hci_bridge import DockerVirtualBtManager
@@ -167,6 +174,13 @@ class BlueToothCapability(BaseCapability):
     self.pty_device_path = ''
 
     btvirt_bin = os.path.join(BLUEZ_DIR, 'emulator/btvirt')
+    if not self.use_virtual_bt_tcp:
+      require_rootful_feature(
+          'Legacy Bluetooth (btvirt/hci_vhci)',
+          alternative=(
+              'Use default virtual BT TCP mode (use_virtual_bt_tcp=True).'
+          ),
+      )
     if self.use_virtual_bt_tcp or not os.path.exists(btvirt_bin):
       if not self.use_virtual_bt_tcp:
         self.logger.warning(
@@ -281,9 +295,11 @@ class BlueToothCapability(BaseCapability):
         c_dbus_dir = mgr.get_container_dbus_dir(self.ble_adapt)
         org_bluez_conf = mgr.org_bluez_conf_path
         hciconfig_bin = mgr.hciconfig_path
+        system_local_conf = ensure_dbus_system_local_conf(mgr.runtime_dir)
         volumes.extend([
             f'{c_dbus_dir}:/run/dbus',
             f'{org_bluez_conf}:/etc/dbus-1/system.d/org.bluez.conf:ro',
+            f'{system_local_conf}:/etc/dbus-1/system-local.conf:ro',
             f'{bin_dir}:/dev/virtual_bt/bin:ro',
             f'{hciconfig_bin}:/usr/local/bin/hciconfig:ro',
             f'{hciconfig_bin}:/usr/bin/hciconfig:ro',
@@ -302,9 +318,16 @@ class BlueToothCapability(BaseCapability):
             )
           else:
             volumes.extend(mgr.get_container_mounts(self.ble_adapt))
-      else:
+      elif not is_rootless_runtime(getattr(docker_node, '_client', None)):
         volumes.append('/var/run/dbus:/var/run/dbus')
     else:
+      require_rootful_feature(
+          'Legacy Bluetooth (btvirt/hci_vhci)',
+          client=getattr(docker_node, '_client', None),
+          alternative=(
+              'Use default virtual BT TCP mode (use_virtual_bt_tcp=True).'
+          ),
+      )
       volumes.append('/var/run/dbus:/var/run/dbus')
     run_args = {
         'environment': env,
@@ -327,9 +350,17 @@ class BlueToothCapability(BaseCapability):
     )
 
   def enable_capability(self, docker_node):
+    if not self.use_virtual_bt_tcp:
+      require_rootful_feature(
+          'Legacy Bluetooth (btvirt/hci_vhci)',
+          client=getattr(docker_node, '_client', None),
+          alternative=(
+              'Use default virtual BT TCP mode (use_virtual_bt_tcp=True).'
+          ),
+      )
+      return
     if not (
-        self.use_virtual_bt_tcp
-        and BlueToothCapability._SHARED_BLUEZ_DBUS is not None
+        BlueToothCapability._SHARED_BLUEZ_DBUS is not None
         and BlueToothCapability._SHARED_DOCKER_MANAGER is not None
     ):
       return

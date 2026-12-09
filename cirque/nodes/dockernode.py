@@ -18,11 +18,13 @@ from functools import reduce
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 from cirque.common.cirquelog import CirqueLog
+from cirque.common.container_runtime import use_privileged_containers
 from cirque.common.utils import sleep_time
 import docker
 
@@ -127,6 +129,13 @@ class DockerNode:
     self.logger = CirqueLog.get_cirque_logger(self.__class__.__name__)
     self.logger.info(
         'Capabilites: %s', [c.name for c in self.capabilities]
+    )
+
+  @classmethod
+  def _ephemeral_udp_guard_so_path(cls):
+    runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
+    return os.path.join(
+        runtime_dir, f'cirque_no_ephemeral_reuseport_{os.getuid()}.so'
     )
 
   @classmethod
@@ -252,7 +261,9 @@ class DockerNode:
     capability_run_args = [
         capability.get_docker_run_args(self) for capability in self.capabilities
     ]
-    initial_args = {'cap_add': ['SYS_TIME']}
+    initial_args = {}
+    if use_privileged_containers():
+      initial_args['privileged'] = True
     if self.labels:
       initial_args['labels'] = dict(self.labels)
     merged_args = reduce(
@@ -301,25 +312,25 @@ class DockerNode:
           )
           self.container.exec_run(term_cmd)
           check_cmd = (
-              'sh -c "pgrep -f \'[/]out/\' >/dev/null 2>&1 || '
+              'sh -c "i=0; while [ $i -lt 50 ]; do '
+              'if ! (pgrep -f \'[/]out/\' >/dev/null 2>&1 || '
               'pidof chip-all-clusters-app chip-lighting-app chip-tv-app '
               'chip-lock-app chip-tool StandaloneICDApplication '
               'chip-im-responder chip-im-initiator chip-echo-responder '
-              'chip-echo-requester >/dev/null 2>&1"'
+              'chip-echo-requester >/dev/null 2>&1); then exit 1; fi; '
+              'i=$((i + 1)); sleep 0.1; done; exit 0"'
           )
-          still_running = False
-          for _ in range(50):
-            res = self.container.exec_run(check_cmd)
-            if res.exit_code != 0:
-              still_running = False
-              break
-            still_running = True
-            time.sleep(0.1)
-          if still_running:
+          res = self.container.exec_run(check_cmd)
+          if res.exit_code == 0:
             stop_timeout = 2
         except Exception as exc:  # pylint: disable=broad-exception-caught
           self.logger.debug('Graceful stop check failed: %s', exc)
-      self.container.stop(timeout=stop_timeout)
+      try:
+        self.container.stop(timeout=stop_timeout)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning(
+            'Container stop failed (continuing cleanup): %s', exc
+        )
       try:
         self.container.remove(force=True)
       except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -327,8 +338,14 @@ class DockerNode:
     self.container = None
 
   def __del__(self):
+    if sys.meta_path is None:
+      return
     if hasattr(self, 'container') and self.container:
-      self.stop()
+      try:
+        self.stop()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if hasattr(self, 'logger') and self.logger:
+          self.logger.debug('DockerNode __del__ teardown failed: %s', exc)
 
   @property
   def id(self):

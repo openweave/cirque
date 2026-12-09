@@ -186,7 +186,7 @@ class TestDockerNode(unittest.TestCase):
     self.assertTrue(run_kwargs['stdin_open'])
     self.assertTrue(run_kwargs['privileged'])
     self.assertEqual(
-        run_kwargs['cap_add'], ['SYS_TIME', 'NET_RAW', 'NET_ADMIN']
+        run_kwargs['cap_add'], ['NET_RAW', 'NET_ADMIN', 'SYS_TIME']
     )
     self.assertEqual(
         run_kwargs['volumes'],
@@ -332,7 +332,13 @@ class TestWiFiAPNodeHardening(unittest.TestCase):
     self.assertIn(f'wpa_passphrase={nasty_psk}', lines)
 
   def test_run_preserves_both_sys_time_and_net_admin_cap_add(self):
-    ap, mock_container, _ = self._make_legacy_ap()
+    extra_cap = SimpleNamespace(
+        name='ExtraCap',
+        get_docker_run_args=lambda n: {'cap_add': ['SYS_TIME']},
+        enable_capability=MagicMock(),
+        disable_capability=MagicMock(),
+    )
+    ap, mock_container, _ = self._make_legacy_ap(caps=[extra_cap])
     ap.container = None
     ap._client.containers.run.return_value = mock_container
     with (

@@ -497,11 +497,19 @@ class AndroidDockerNode(DockerNode):
             arg0[key] = item
           continue
         if isinstance(item, list) and isinstance(arg0[key], list):
-          arg0[key] += item
+          merged_list = list(arg0[key])
+          for entry in item:
+            if entry not in merged_list:
+              merged_list.append(entry)
+          arg0[key] = merged_list
         elif isinstance(item, dict) and isinstance(arg0[key], dict):
-          arg0[key].update(item)
+          merged_dict = dict(arg0[key])
+          merged_dict.update(item)
+          arg0[key] = merged_dict
         elif key == 'privileged':
-          arg0[key] |= bool(item)
+          arg0[key] = bool(arg0[key] or item)
+        else:
+          arg0[key] = item
       return arg0
 
     capability_run_args = [
@@ -519,23 +527,30 @@ class AndroidDockerNode(DockerNode):
       if os.path.isdir(bt_android_dir):
         volumes.append(f'{bt_android_dir}:/opt/virtual_bt_android:ro')
 
+    from cirque.common.container_runtime import use_privileged_containers  # pylint: disable=g-import-not-at-top
+
     merged_initial_env = _env_to_dict(self.environment)
     if 'environment' in kwargs:
       merged_initial_env.update(_env_to_dict(kwargs['environment']))
     initial_args = {
-        'privileged': True,
-        'cap_add': ['SYS_TIME', 'NET_ADMIN'],
+        'cap_add': ['NET_ADMIN', 'NET_RAW'],
+        'sysctls': {
+            'net.ipv4.ip_forward': 1,
+            'net.ipv6.conf.all.disable_ipv6': 0,
+        },
         'environment': merged_initial_env,
         'volumes': volumes,
     }
+    if use_privileged_containers():
+      initial_args['privileged'] = True
     if getattr(self, 'labels', None):
       initial_args['labels'] = dict(self.labels)
     if self.devices:
       initial_args['devices'] = list(self.devices)
-    capability_run_args = reduce(
-        merge_capapblity_arg, capability_run_args, initial_args
+    merged_args = reduce(
+        merge_capapblity_arg, [kwargs] + capability_run_args, initial_args
     )
-    kwargs.update(capability_run_args)
+    kwargs = merged_args
 
     image_to_use = self.image_name
     if self.runtime_mode == 'kvm_emulator' and self.use_real_emulator:
@@ -1090,28 +1105,16 @@ class AndroidDockerNode(DockerNode):
     if target_apk is None:
       apk_basename = os.path.basename(apk) or 'CHIPTool.apk'
       target_apk = f'/tmp/{apk_basename}'
-      container_id = getattr(self.container, 'id', None)
-      cp_success = False
-      if container_id:
-        cp_res = subprocess.run(
-            ['docker', 'cp', apk, f'{container_id}:{target_apk}'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if cp_res.returncode == 0:
-          cp_success = True
-      if not cp_success:
-        with open(apk, 'rb') as f:
-          data = f.read()
+      with open(apk, 'rb') as f:
+        data = f.read()
 
-        tar_stream = io.BytesIO()
-        with tarfile.open(fileobj=tar_stream, mode='w') as tar:
-          tarinfo = tarfile.TarInfo(name=apk_basename)
-          tarinfo.size = len(data)
-          tar.addfile(tarinfo, io.BytesIO(data))
-        tar_stream.seek(0)
-        self.container.put_archive('/tmp', tar_stream)
+      tar_stream = io.BytesIO()
+      with tarfile.open(fileobj=tar_stream, mode='w') as tar:
+        tarinfo = tarfile.TarInfo(name=apk_basename)
+        tarinfo.size = len(data)
+        tar.addfile(tarinfo, io.BytesIO(data))
+      tar_stream.seek(0)
+      self.container.put_archive('/tmp', tar_stream)
 
     success = False
     for attempt in range(3):

@@ -42,7 +42,7 @@ ifconfig eth0 0.0.0.0 promisc
 ifconfig tap0 0.0.0.0 promisc
 ip addr add "$ip_addr/24" dev br0
 route add default gw "$base_ipaddr.1" br0
-sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 
 if ip link show tap0 >/dev/null 2>&1 && ip link show wlan0 >/dev/null 2>&1; then
   ip link set wlan0 master br0 2>/dev/null || true

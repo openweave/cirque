@@ -30,20 +30,27 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${CONTAINER_CLI:-}" ]]; then
+  if [[ "${CIRQUE_CONTAINER_RUNTIME:-auto}" == "podman" ]]; then
+    CONTAINER_CLI="podman"
+  else
+    CONTAINER_CLI="docker"
+  fi
+fi
 CTRL_CONTAINER="${1:-}"
 DEV_CONTAINER="${2:-}"
 SSID="${CIRQUE_WIFI_SSID:-CIRQUE_HOME_AP}"
 PSK="${CIRQUE_WIFI_PSK:-cirque_home_psk}"
 
 discover_containers() {
-  for cid in $(docker ps --format "{{.Names}}"); do
+  for cid in $("${CONTAINER_CLI}" ps --format "{{.Names}}"); do
     local img
-    img="$(docker inspect --format '{{.Config.Image}}' "${cid}" 2>/dev/null || true)"
+    img="$("${CONTAINER_CLI}" inspect --format '{{.Config.Image}}' "${cid}" 2>/dev/null || true)"
     if [[ "${img}" != *"device-base"* && "${img}" != *"virtual-rf"* && "${img}" != *"generic_node"* ]]; then
       continue
     fi
     local adapt
-    adapt="$(docker exec "${cid}" sh -c 'echo "${BLE_ADAPT:-}"' 2>/dev/null || true)"
+    adapt="$("${CONTAINER_CLI}" exec "${cid}" sh -c 'echo "${BLE_ADAPT:-}"' 2>/dev/null || true)"
     if [[ "${adapt}" == "hci0" && -z "${CTRL_CONTAINER}" ]]; then
       CTRL_CONTAINER="${cid}"
     elif [[ "${adapt}" == "hci1" && -z "${DEV_CONTAINER}" ]]; then
@@ -65,7 +72,7 @@ fi
 
 # Ensure bluetoothctl CLI helper is installed inside both containers.
 for target in "${CTRL_CONTAINER}" "${DEV_CONTAINER}"; do
-  docker exec -i "${target}" sh -c \
+  "${CONTAINER_CLI}" exec -i "${target}" sh -c \
     "cat > /usr/local/bin/bluetoothctl && chmod 0755 /usr/local/bin/bluetoothctl && ln -sf /usr/local/bin/bluetoothctl /usr/bin/bluetoothctl" \
     < "${SCRIPT_DIR}/bluetoothctl_dbus_cli.py"
 done
@@ -73,7 +80,7 @@ done
 echo "============================================================================"
 echo "  [1/3] IoTEndDevice (${DEV_CONTAINER}): GATT Service & BLE Advertising"
 echo "============================================================================"
-docker exec "${DEV_CONTAINER}" sh -c '
+"${CONTAINER_CLI}" exec "${DEV_CONTAINER}" sh -c '
   set -x
   hciconfig -a
   bluetoothctl list
@@ -93,7 +100,7 @@ echo ""
 echo "============================================================================"
 echo "  [2/3] MobileController (${CTRL_CONTAINER}): BLE Scan, Connect & GATT Write"
 echo "============================================================================"
-docker exec "${CTRL_CONTAINER}" sh -c '
+"${CONTAINER_CLI}" exec "${CTRL_CONTAINER}" sh -c '
   set -x
   hciconfig $BLE_ADAPT
   bluetoothctl power on
@@ -122,7 +129,7 @@ echo "  [3/3] Virtual Wi-Fi (${DEV_CONTAINER} & ${CTRL_CONTAINER}): WPA2 & Ping"
 echo "============================================================================"
 for node_container in "${DEV_CONTAINER}" "${CTRL_CONTAINER}"; do
   echo "--- Configuring Wi-Fi on ${node_container} ---"
-  docker exec "${node_container}" sh -c "
+  "${CONTAINER_CLI}" exec "${node_container}" sh -c "
     set -x
     iwlist wlan0 scan
     net_out=\$(gdbus call --system --dest fi.w1.wpa_supplicant1 \
@@ -167,12 +174,12 @@ for node_container in "${DEV_CONTAINER}" "${CTRL_CONTAINER}"; do
   "
 done
 
-dev_ip=$(docker exec "${DEV_CONTAINER}" sh -c "ip -4 -o addr show dev wlan0 | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null || true)
+dev_ip=$("${CONTAINER_CLI}" exec "${DEV_CONTAINER}" sh -c "ip -4 -o addr show dev wlan0 | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null || true)
 if [ -z "${dev_ip}" ]; then
   dev_ip="10.0.1.12"
 fi
 echo "--- Testing L2/L3 Ping over wlan0 (${CTRL_CONTAINER} -> ${dev_ip}) ---"
-docker exec "${CTRL_CONTAINER}" sh -c "
+"${CONTAINER_CLI}" exec "${CTRL_CONTAINER}" sh -c "
   set -x
   ping -I wlan0 -c 4 ${dev_ip}
 "

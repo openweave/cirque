@@ -29,6 +29,10 @@ from cirque.capabilities.weavecapability import WeaveCapability
 from cirque.capabilities.wificapability import WiFiCapability
 from cirque.capabilities.xvnccapability import XvncCapability
 from cirque.common.cirquelog import CirqueLog
+from cirque.common.container_runtime import (
+    create_container_client,
+    detect_runtime,
+)
 from cirque.connectivity.homelan import HomeLan
 from cirque.connectivity.threadsimpipe import ThreadSimPipe
 import cirque.nodes as nodes
@@ -45,8 +49,11 @@ class CirqueHome:
 
   _ACTIVE_HOMES = _ACTIVE_HOMES_SET
 
-  def __init__(self, home_id=None):
-    self.docker_client = docker.from_env()
+  def __init__(self, home_id=None, runtime=None, docker_client=None):
+    self.docker_client = docker_client or create_container_client(
+        runtime=runtime
+    )
+    self.runtime_info = detect_runtime(self.docker_client)
     if home_id is None:
       self.home_id = str(uuid.uuid4())
     else:
@@ -117,19 +124,33 @@ class CirqueHome:
     net_type = (device_config.get('docker_network') or '').lower()
     if net_type == 'internal':
       if not self.internal_lan:
-        self.internal_lan = HomeLan(f'{self.home_id}_internal', internal=True)
+        self.internal_lan = HomeLan(
+            f'{self.home_id}_internal',
+            internal=True,
+            docker_client=self.docker_client,
+        )
       capabilities.append(self._make_internal_network_capability())
     elif net_type == 'ipv6':
       if not self.ipv6_lan:
-        self.ipv6_lan = HomeLan(f'{self.home_id}_ipv6', ipv6=True)
+        self.ipv6_lan = HomeLan(
+            f'{self.home_id}_ipv6',
+            ipv6=True,
+            docker_client=self.docker_client,
+        )
       capabilities.append(self._make_ipv6_network_capability())
     elif net_type == 'ipvlan':
       if not self.ipvlan_lan:
-        self.ipvlan_lan = HomeLan(f'{self.home_id}_ipvlan')
+        self.ipvlan_lan = HomeLan(
+            f'{self.home_id}_ipvlan',
+            docker_client=self.docker_client,
+        )
       capabilities.append(self._make_ipvlan_network_capability())
     else:
       if not self.external_lan:
-        self.external_lan = HomeLan(f'{self.home_id}_external')
+        self.external_lan = HomeLan(
+            f'{self.home_id}_external',
+            docker_client=self.docker_client,
+        )
       capabilities.append(self._make_external_network_capability())
 
   def add_device(self, device_config):
@@ -300,11 +321,18 @@ class CirqueHome:
   def _make_lan_access_capability(self, capability, device_config):
     if (device_config.get('docker_network') or '').lower() == 'internal':
       if not self.internal_lan:
-        self.internal_lan = HomeLan(f'{self.home_id}_internal', internal=True)
+        self.internal_lan = HomeLan(
+            f'{self.home_id}_internal',
+            internal=True,
+            docker_client=self.docker_client,
+        )
       home_lan = self.internal_lan
     else:
       if not self.external_lan:
-        self.external_lan = HomeLan(f'{self.home_id}_external')
+        self.external_lan = HomeLan(
+            f'{self.home_id}_external',
+            docker_client=self.docker_client,
+        )
       home_lan = self.external_lan
     return LanAccessCapability(home_lan)
 

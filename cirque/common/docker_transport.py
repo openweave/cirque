@@ -24,6 +24,7 @@ import struct
 import threading
 import time
 from typing import Collection, Optional
+import weakref
 
 logger = logging.getLogger(__name__)
 
@@ -63,19 +64,82 @@ def _recv_line_or_eof(sock: socket.socket, max_bytes: int) -> bytes:
   return bytes(buf)
 
 
-def prepare_container_dbus_dir(dbus_dir: str) -> str:
+def build_dbus_system_local_conf_xml() -> str:
+  """Returns /etc/dbus-1/system-local.conf XML permitting ANONYMOUS auth.
+
+  Under rootless Podman, a host process connecting to a container's bind-mounted
+  `/run/dbus/system_bus_socket` has its `SO_PEERCRED.uid` mapped to container
+  UID 0 while host `Gio.DBusConnection` proposes `AUTH EXTERNAL <host_uid>`.
+  Allowing `ANONYMOUS` on a per-container socket inside a `0700` host-owned
+  parent directory preserves user isolation while letting host virtual RF
+  daemons authenticate cleanly across the user namespace boundary.
+  """
+  doctype = (
+      '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus '
+      'Configuration 1.0//EN"\n '
+      '"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">'
+  )
+  return f"""{doctype}
+<busconfig>
+  <auth>EXTERNAL</auth>
+  <auth>ANONYMOUS</auth>
+  <allow_anonymous/>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_type="method_call"/>
+    <allow send_type="signal"/>
+    <allow send_type="method_return"/>
+    <allow send_type="error"/>
+    <allow receive_type="method_call"/>
+    <allow receive_type="signal"/>
+    <allow receive_type="method_return"/>
+    <allow receive_type="error"/>
+  </policy>
+</busconfig>
+"""
+
+
+def ensure_dbus_system_local_conf(runtime_dir: str) -> str:
+  """Writes and returns a reusable `system-local.conf` under `runtime_dir`."""
+  os.makedirs(runtime_dir, exist_ok=True)
+  conf_path = os.path.join(runtime_dir, 'dbus_system_local.conf')
+  with open(conf_path, 'w', encoding='utf-8') as conf_file:
+    conf_file.write(build_dbus_system_local_conf_xml())
+  try:
+    os.chmod(conf_path, 0o644)
+  except OSError as exc:
+    logger.warning('Failed to chmod %s to 0644: %s', conf_path, exc)
+  return conf_path
+
+
+def prepare_container_dbus_dir(
+    dbus_dir: str,
+    restrict_parent: bool = True,
+) -> str:
   """Creates a container's /run/dbus host directory and clears stale files.
 
   Removes the `pid` file and `system_bus_socket` left behind by a previous
-  container so that a new dbus-daemon can start in the same directory.
+  container so that a new dbus-daemon can start in the same directory. When
+  `restrict_parent` is True, tightens the parent container directory to mode
+  `0o700` so only the invoking user can traverse to the socket when D-Bus
+  `ANONYMOUS` authentication is enabled.
 
   Args:
     dbus_dir: Host directory that is bind-mounted as /run/dbus.
+    restrict_parent: Whether to chmod the parent directory to 0o700.
 
   Returns:
     The prepared `dbus_dir` path.
   """
   os.makedirs(dbus_dir, exist_ok=True)
+  if restrict_parent:
+    parent_dir = os.path.dirname(os.path.normpath(dbus_dir))
+    if parent_dir and parent_dir != os.path.normpath(dbus_dir):
+      try:
+        os.chmod(parent_dir, 0o700)
+      except OSError as exc:
+        logger.warning('Failed to chmod %s to 0700: %s', parent_dir, exc)
   try:
     os.chmod(dbus_dir, 0o777)
   except OSError:
@@ -158,6 +222,28 @@ def bind_tcp_listener(
   return sock
 
 
+_PREPARED_DBUS_LOCK = threading.Lock()
+_PREPARED_DBUS_CONTAINERS: weakref.WeakKeyDictionary = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _container_dbus_cache_subkey(container: object, sock_path: str) -> tuple:
+  container_id = getattr(container, 'id', None)
+  if not isinstance(container_id, str):
+    container_id = ''
+  attrs = getattr(container, 'attrs', None)
+  state_info = attrs.get('State') if isinstance(attrs, dict) else None
+  started_at = (
+      state_info.get('StartedAt', '')
+      if isinstance(state_info, dict)
+      else ''
+  )
+  if not isinstance(started_at, str):
+    started_at = ''
+  return (sock_path, container_id, started_at)
+
+
 def prepare_container_dbus_socket(
     container: object,
     sock_path: str,
@@ -174,21 +260,46 @@ def prepare_container_dbus_socket(
   """
   if container is None:
     return
+  subkey = _container_dbus_cache_subkey(container, sock_path)
+  with _PREPARED_DBUS_LOCK:
+    try:
+      per_sock = _PREPARED_DBUS_CONTAINERS.setdefault(container, {})
+      state = per_sock.setdefault(subkey, {'dbus': False, 'wpa': False})
+    except TypeError:
+      state = {'dbus': False, 'wpa': False}
+    need_dbus = not state['dbus']
+    need_wpa = bool(stop_wpa and not state['wpa'])
+
+  if not need_dbus and not need_wpa:
+    return
+
   uid, gid = os.getuid(), os.getgid()
   try:
+    if need_dbus:
+      wait_for_socket_file(sock_path, timeout_s=timeout_s)
     exec_run = getattr(container, 'exec_run', None)
-    if callable(exec_run):
-      exec_run(
-          f'sh -c "id -u {uid} >/dev/null 2>&1 || '
-          f'echo hostuser:x:{uid}:{gid}:host:/tmp:/bin/sh >> /etc/passwd"'
+    if not callable(exec_run):
+      return
+    cmds = []
+    if need_dbus:
+      cmds.append(
+          f'{{ id -u {uid} >/dev/null 2>&1 || '
+          f'echo hostuser:x:{uid}:{gid}:host:/tmp:/bin/sh >> /etc/passwd; }}'
       )
-      if stop_wpa:
-        exec_run(
-            ['sh', '-c', 'killall -9 wpa_supplicant >/dev/null 2>&1 || true']
-        )
-    wait_for_socket_file(sock_path, timeout_s=timeout_s)
-    if callable(exec_run):
-      exec_run('chmod 0777 /run/dbus/system_bus_socket')
+    if need_wpa:
+      cmds.append('killall -9 wpa_supplicant >/dev/null 2>&1 || true')
+    if need_dbus:
+      cmds.append('chmod 0777 /run/dbus/system_bus_socket')
+    res = exec_run(['sh', '-c', ' && '.join(cmds)])
+    exit_code = getattr(res, 'exit_code', None)
+    if exit_code is None and isinstance(res, tuple) and res:
+      exit_code = res[0]
+    if exit_code == 0:
+      with _PREPARED_DBUS_LOCK:
+        if need_dbus:
+          state['dbus'] = True
+        if need_wpa:
+          state['wpa'] = True
   except Exception as exc:  # pylint: disable=broad-exception-caught
     logger.debug(
         'Container D-Bus socket setup best-effort step failed: %s', exc
