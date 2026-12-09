@@ -1183,8 +1183,8 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
       )
       self.assertNotEqual(priv_dir, '/tmp/cirque_virtual_wifi')
 
-      # 2. WiFiCapability.get_docker_run_args mounts bin/ read-only at
-      #    /dev/virtual_wifi/bin:ro while preserving /dev/virtual_wifi.
+      # 2. WiFiCapability.get_docker_run_args mounts bin/ read-only and
+      #    per-container sockets without exposing shared runtime_dir.
       with (
           patch.object(WiFiCapability, '_SHARED_VIRTUAL_SERVER', vwifi_server),
           patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', mgr),
@@ -1195,8 +1195,14 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
             SimpleNamespace(type='CHIPEndDevice', capabilities=[])
         )
         vols = run_args['volumes']
-        self.assertIn(f'{mgr.runtime_dir}:/dev/virtual_wifi', vols)
+        self.assertNotIn(f'{mgr.runtime_dir}:/dev/virtual_wifi', vols)
         self.assertIn(f'{mgr.bin_dir}:/dev/virtual_wifi/bin:ro', vols)
+        self.assertTrue(
+            any(v.endswith(':/dev/virtual_wifi/data.sock') for v in vols)
+        )
+        self.assertTrue(
+            any(v.endswith(':/dev/virtual_wifi/control.sock') for v in vols)
+        )
 
         # 3. disable_capability cleans up D-Bus attachment & station registration.
         mock_dbus = MagicMock()
@@ -1251,6 +1257,127 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
     self.assertIn('iw phy phy7 set netns 1', netns_cmds)
     self.assertIn('ip link set wlan0 name wlan7', netns_cmds)
     self.assertIn('ip netns del node_phy', host_cmds)
+
+  def test_g1_container_wifi_socket_isolation_and_spoof_rejection(self):
+    """Per-container Wi-Fi sockets block station_id spoofing and admin RPCs."""
+    import json
+    from types import SimpleNamespace
+    from cirque.capabilities.wificapability import WiFiCapability
+
+    server = VirtualWiFiServer(pcap_dir=None)
+    server.start()
+    self.addCleanup(server.stop)
+    ap = server.register_ap('TestNet', 'SuperSecretPSK')
+    mgr = DockerVirtualWiFiManager(server=server)
+    self.addCleanup(mgr.stop_all)
+
+    # Set up two stations: sta_authed (completed) and sta_unauthed (unauthed).
+    with (
+        patch.object(WiFiCapability, '_SHARED_VIRTUAL_SERVER', server),
+        patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', mgr),
+        patch.object(WiFiCapability, '_SHARED_WPA_DBUS', None),
+    ):
+      WiFiCapability.WIFI_STATIONS_LIST.clear()
+      try:
+        cap_authed = WiFiCapability(use_virtual_wifi_tcp=True)
+        cap_unauthed = WiFiCapability(use_virtual_wifi_tcp=True)
+        args_unauthed = cap_unauthed.get_docker_run_args(
+            SimpleNamespace(type='CHIPEndDevice', capabilities=[])
+        )
+        vols = args_unauthed['volumes']
+
+        # 1. Shared runtime_dir must NOT be mounted into the container.
+        self.assertNotIn(f'{mgr.runtime_dir}:/dev/virtual_wifi', vols)
+        self.assertIn(f'{mgr.bin_dir}:/dev/virtual_wifi/bin:ro', vols)
+
+        # Resolve per-container data.sock and control.sock from volumes.
+        vol_map = {}
+        for v in vols:
+          parts = v.split(':')
+          vol_map[parts[1]] = parts[0]
+        c_data_sock = vol_map.get('/dev/virtual_wifi/data.sock')
+        c_ctrl_sock = vol_map.get('/dev/virtual_wifi/control.sock')
+        self.assertIsNotNone(c_data_sock, f'Missing per-container data.sock: {vols}')
+        self.assertIsNotNone(c_ctrl_sock, f'Missing per-container control.sock: {vols}')
+        self.assertNotEqual(c_data_sock, mgr.data_sock_path)
+        self.assertNotEqual(c_ctrl_sock, mgr.control_sock_path)
+
+        # 2. Container control.sock permits list_aps but rejects privileged RPCs.
+        def _unix_rpc(sock_path, req_dict):
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3.0)
+            s.connect(sock_path)
+            s.sendall((json.dumps(req_dict) + '\n').encode('utf-8'))
+            line = s.makefile('r', encoding='utf-8').readline()
+            return json.loads(line) if line else {}
+
+        list_resp = _unix_rpc(c_ctrl_sock, {'cmd': 'list_aps'})
+        self.assertTrue(list_resp.get('ok'))
+        self.assertEqual(len(list_resp.get('aps', [])), 1)
+
+        for priv_req in (
+            {'cmd': 'register_ap', 'ssid': 'EvilAP', 'psk': 'evil12345'},
+            {'cmd': 'disconnect_station', 'station_id': cap_authed.station_id},
+            {'cmd': 'reset_counters'},
+        ):
+          resp = _unix_rpc(c_ctrl_sock, priv_req)
+          self.assertFalse(resp.get('ok'), f'Privileged RPC allowed: {priv_req} -> {resp}')
+        self.assertEqual(len(server.list_aps()), 1)
+
+        # 3. Spoofing an authenticated peer's station_id on container data.sock
+        #    must NOT bypass WPA2 port lock or relay frames.
+        st_authed = server.get_station(cap_authed.station_id)
+        st_authed.state = 'completed'
+        st_authed.associated_ap_id = ap.ap_id
+
+        # Attach a victim listener on host data_port as a second completed peer.
+        victim_id = 'victim_peer'
+        server.register_station(
+            victim_id, mac_addr='02:00:00:00:02:99', ap_id=ap.ap_id
+        )
+        server.get_station(victim_id).state = 'completed'
+        victim_sock = socket.create_connection((server.host, server.data_port), timeout=3.0)
+        self.addCleanup(victim_sock.close)
+        vb = victim_id.encode('utf-8')
+        victim_sock.sendall(struct.pack('!H', len(vb)) + vb)
+        time.sleep(0.05)
+
+        # Unauthenticated container connects to its own data.sock and spoofs cap_authed.station_id.
+        eth_frame = (
+            b'\xff\xff\xff\xff\xff\xff'
+            b'\x02\x00\x00\x00\x02\x11'
+            b'\x08\x00'
+            + b'SPOOFED_PAYLOAD'
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+          s.settimeout(2.0)
+          s.connect(c_data_sock)
+          spoof_id = cap_authed.station_id.encode('utf-8')
+          s.sendall(struct.pack('!H', len(spoof_id)) + spoof_id)
+          try:
+            s.sendall(struct.pack('!H', len(eth_frame)) + eth_frame)
+          except OSError:
+            pass
+          time.sleep(0.1)
+
+        victim_sock.settimeout(0.2)
+        with self.assertRaises((socket.timeout, TimeoutError)):
+          data = victim_sock.recv(4096)
+          if data:
+            self.fail(f'Spoofed station_id bypassed WPA2 gate and relayed {len(data)} bytes')
+
+        # 4. Long runtime_dir / station_id falls back cleanly under 107-byte AF_UNIX limit
+        #    and cleans up temp socket dir on unregister_station().
+        long_sid = 'wifi_' + ('x' * 110)
+        long_mounts = mgr.get_container_mounts(long_sid)
+        self.assertEqual(len(long_mounts), 2)
+        for m in long_mounts:
+          host_sock = m.split(':')[0]
+          self.assertLess(len(host_sock.encode('utf-8')), 107)
+          self.assertTrue(os.path.exists(host_sock))
+        mgr.unregister_station(long_sid)
+      finally:
+        WiFiCapability.WIFI_STATIONS_LIST.clear()
 
 
 if __name__ == '__main__':

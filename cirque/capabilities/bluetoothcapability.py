@@ -276,35 +276,32 @@ class BlueToothCapability(BaseCapability):
           'VIRTUAL_BT_HCI_DEV': f'/dev/virtual_bt/{self.ble_adapt}',
       })
       if BlueToothCapability._SHARED_DOCKER_MANAGER is not None:
-        rt_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.runtime_dir
-        bin_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.bin_dir
-        c_dbus_dir = (
-            BlueToothCapability._SHARED_DOCKER_MANAGER.get_container_dbus_dir(
-                self.ble_adapt
-            )
-        )
-        org_bluez_conf = (
-            BlueToothCapability._SHARED_DOCKER_MANAGER.org_bluez_conf_path
-        )
-        hciconfig_bin = (
-            BlueToothCapability._SHARED_DOCKER_MANAGER.hciconfig_path
-        )
+        mgr = BlueToothCapability._SHARED_DOCKER_MANAGER
+        bin_dir = mgr.bin_dir
+        c_dbus_dir = mgr.get_container_dbus_dir(self.ble_adapt)
+        org_bluez_conf = mgr.org_bluez_conf_path
+        hciconfig_bin = mgr.hciconfig_path
         volumes.extend([
             f'{c_dbus_dir}:/run/dbus',
             f'{org_bluez_conf}:/etc/dbus-1/system.d/org.bluez.conf:ro',
-            f'{rt_dir}:/dev/virtual_bt',
             f'{bin_dir}:/dev/virtual_bt/bin:ro',
             f'{hciconfig_bin}:/usr/local/bin/hciconfig:ro',
             f'{hciconfig_bin}:/usr/bin/hciconfig:ro',
         ])
-        if hasattr(
-            BlueToothCapability._SHARED_DOCKER_MANAGER, 'get_container_mounts'
-        ):
-          volumes.extend(
-              BlueToothCapability._SHARED_DOCKER_MANAGER.get_container_mounts(
-                  self.ble_adapt
-              )
-          )
+        is_android_node = (
+            getattr(docker_node, 'type', '')
+            in ('android_emulator', 'android_device')
+            or docker_node.__class__.__name__ == 'AndroidDockerNode'
+        )
+        if hasattr(mgr, 'get_container_mounts'):
+          if is_android_node:
+            volumes.extend(
+                mgr.get_container_mounts(
+                    self.ble_adapt, include_shared_hci=True
+                )
+            )
+          else:
+            volumes.extend(mgr.get_container_mounts(self.ble_adapt))
       else:
         volumes.append('/var/run/dbus:/var/run/dbus')
     else:

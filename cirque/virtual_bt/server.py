@@ -13,13 +13,14 @@
 # limitations under the License.
 """Multi-Channel TCP/IP Virtual Bluetooth Controller System for Linux."""
 
+import ipaddress
 import json
 import logging
 import os
 import queue
 import socket
 import threading
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from cirque.common.docker_transport import bind_tcp_listener
 from cirque.virtual_bt.client import H4TcpClient, VirtualBtControlClient
@@ -131,6 +132,7 @@ class VirtualBluetoothServer:
       hci_port: int = 0,
       phy_port: int = 0,
       pcap_dir: Optional[str] = None,
+      allowed_remote_phy_hosts: Optional[Iterable[str]] = None,
   ):
     # Assign a unique 8-bit server sequence number so parallel test servers in
     # the same process generate non-overlapping default BD_ADDRs (`AA:BB:seq:`).
@@ -144,6 +146,18 @@ class VirtualBluetoothServer:
     self.control_port = control_port
     self.hci_port = hci_port
     self.phy_port = phy_port
+    allowed_hosts: Set[str] = set()
+    if allowed_remote_phy_hosts is not None:
+      for entry in allowed_remote_phy_hosts:
+        norm = str(entry).strip().lower()
+        if norm:
+          allowed_hosts.add(norm)
+    env_allowed = os.environ.get('CIRQUE_VIRTUAL_BT_ALLOWED_REMOTE_PHY_HOSTS', '')
+    for entry in env_allowed.split(','):
+      norm = entry.strip().lower()
+      if norm:
+        allowed_hosts.add(norm)
+    self._allowed_remote_phy_hosts: Set[str] = allowed_hosts
     self.phy_hub = LinkLayerHub(
         hub_id=(
             f'hub_{os.getpid()}_{self._server_instance_id:02x}_'
@@ -390,6 +404,16 @@ class VirtualBluetoothServer:
     if hasattr(self, 'phy_hub') and self.phy_hub is not None:
       self.phy_hub.reset_medium()
 
+  def _is_remote_phy_host_allowed(self, host: str) -> bool:
+    """Returns True if host is loopback or explicitly allowlisted."""
+    norm = host.strip().lower()
+    if norm in self._allowed_remote_phy_hosts or norm == 'localhost':
+      return True
+    try:
+      return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+      return False
+
   def connect_remote_phy(
       self, remote_host: str, remote_port: int, timeout: float = 5.0
   ) -> bool:
@@ -399,6 +423,8 @@ class VirtualBluetoothServer:
     host = remote_host.strip()
     if not host or any(c.isspace() or ord(c) < 32 for c in host):
       raise ValueError(f'Invalid remote PHY host: {remote_host!r}')
+    if not self._is_remote_phy_host_allowed(host):
+      raise ValueError(f'Remote PHY host is not allowlisted: {host!r}')
     if isinstance(remote_port, bool):
       raise ValueError(f'Invalid remote PHY port: {remote_port!r}')
     try:
@@ -498,8 +524,13 @@ class VirtualBluetoothServer:
       r_timeout = req.get('timeout', 5.0)
       try:
         self.connect_remote_phy(r_host, r_port, timeout=float(r_timeout))
-      except (ValueError, TypeError, OSError) as exc:
+      except (ValueError, TypeError) as exc:
         return {'status': 'error', 'error': str(exc)}
+      except OSError as exc:
+        logger.warning(
+            'bridge_remote_phy failed for %r:%r: %s', r_host, r_port, exc
+        )
+        return {'status': 'error', 'error': 'Failed to connect to remote PHY'}
       return {'status': 'ok', 'bridged_to': f'{r_host.strip()}:{int(r_port)}'}
     if cmd == 'inject_advertisement':
       self.phy_hub.transmit(

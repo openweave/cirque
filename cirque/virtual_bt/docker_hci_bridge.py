@@ -13,6 +13,7 @@
 # limitations under the License.
 """Docker HCI PTY, Unix control proxy, hciconfig, and BlueZ bridge."""
 
+import hashlib
 import json
 import logging
 import os
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import time
 import tty
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from cirque.common.docker_transport import (
     UnixToTcpProxy,
@@ -568,6 +569,9 @@ class DockerVirtualBtManager:
     self.pty_bridges: Dict[str, VirtualPtyHciBridge] = {}
     self.adapter_bridges: Dict[str, VirtualBluezAdapterBridge] = {}
     self.hci_proxies: Dict[str, UnixToTcpProxy] = {}
+    self.control_proxies: Dict[str, UnixToTcpProxy] = {}
+    self._tmp_sock_dirs: Dict[str, str] = {}
+    self._extra_sock_dirs: List[str] = []
     self._lock = threading.RLock()
     self._control_proxy = UnixToTcpProxy(
         self.control_sock_path,
@@ -694,6 +698,23 @@ class DockerVirtualBtManager:
     )
     write_executable_script(self.hciconfig_path, script, mode=0o755)
 
+  def _container_socket_dir(self, controller_id: str) -> str:
+    """Returns a short per-container directory for AF_UNIX proxy sockets."""
+    candidate = os.path.join(self.containers_dir, controller_id)
+    if len(os.path.join(candidate, 'hci_bridge.sock').encode('utf-8')) >= 107:
+      cid_hash = hashlib.sha1(controller_id.encode('utf-8')).hexdigest()[:8]
+      candidate = os.path.join(self.runtime_dir, 's', cid_hash)
+    if len(os.path.join(candidate, 'hci_bridge.sock').encode('utf-8')) >= 107:
+      cached = self._tmp_sock_dirs.get(controller_id)
+      if cached is not None and os.path.isdir(cached):
+        candidate = cached
+      else:
+        candidate = tempfile.mkdtemp(prefix='cbs_', dir='/tmp')
+        self._tmp_sock_dirs[controller_id] = candidate
+        self._extra_sock_dirs.append(candidate)
+    os.makedirs(candidate, exist_ok=True)
+    return candidate
+
   def register_controller(
       self, controller_id: str, bd_addr: str, dedicated_hci_port: int
   ) -> Tuple[str, VirtualBluezAdapterBridge]:
@@ -719,8 +740,7 @@ class DockerVirtualBtManager:
       adapter_bridge.start()
       self.adapter_bridges[controller_id] = adapter_bridge
 
-      container_dir = os.path.join(self.containers_dir, controller_id)
-      os.makedirs(container_dir, exist_ok=True)
+      container_dir = self._container_socket_dir(controller_id)
       hci_sock_path = os.path.join(container_dir, 'hci_bridge.sock')
       hci_proxy = UnixToTcpProxy(
           hci_sock_path,
@@ -732,6 +752,25 @@ class DockerVirtualBtManager:
       hci_proxy.start()
       self.hci_proxies[controller_id] = hci_proxy
 
+      ctrl_sock_path = os.path.join(container_dir, 'control.sock')
+      ctrl_proxy = UnixToTcpProxy(
+          ctrl_sock_path,
+          self.host_gateway,
+          self.control_port,
+          backlog=16,
+          connect_timeout_s=3.0,
+          io_timeout_s=3.0,
+          name=f'virtual-bt-ctrl-proxy-{controller_id}',
+          allowed_rpc_cmds=frozenset({'list_controllers'}),
+      )
+      try:
+        ctrl_proxy.start()
+      except BaseException:
+        hci_proxy.stop()
+        self.hci_proxies.pop(controller_id, None)
+        raise
+      self.control_proxies[controller_id] = ctrl_proxy
+
       symlink_hci = os.path.join(self.runtime_dir, 'hci_bridge.sock')
       if not os.path.lexists(symlink_hci):
         try:
@@ -741,23 +780,63 @@ class DockerVirtualBtManager:
 
       return pty_path, adapter_bridge
 
-  def get_container_mounts(self, controller_id: str) -> list[str]:
-    """Returns bind mounts for container HCI bridge socket."""
-    c_dir = os.path.join(self.containers_dir, controller_id)
-    hci_sock = os.path.join(c_dir, 'hci_bridge.sock')
-    return [f'{hci_sock}:/dev/virtual_bt/hci_bridge.sock']
+  def get_container_mounts(
+      self, controller_id: str, *, include_shared_hci: bool = False
+  ) -> list[str]:
+    """Returns per-container bind mounts for HCI and allowlisted control."""
+    with self._lock:
+      hci_proxy = self.hci_proxies.get(controller_id)
+      ctrl_proxy = self.control_proxies.get(controller_id)
+      if ctrl_proxy is None:
+        container_dir = self._container_socket_dir(controller_id)
+        ctrl_sock = os.path.join(container_dir, 'control.sock')
+        ctrl_proxy = UnixToTcpProxy(
+            ctrl_sock,
+            self.host_gateway,
+            self.control_port,
+            backlog=16,
+            connect_timeout_s=3.0,
+            io_timeout_s=3.0,
+            name=f'virtual-bt-ctrl-proxy-{controller_id}',
+            allowed_rpc_cmds=frozenset({'list_controllers'}),
+        )
+        ctrl_proxy.start()
+        self.control_proxies[controller_id] = ctrl_proxy
+      hci_sock = (
+          hci_proxy.sock_path
+          if hci_proxy is not None
+          else os.path.join(
+              self.containers_dir, controller_id, 'hci_bridge.sock'
+          )
+      )
+      ctrl_sock = ctrl_proxy.sock_path
+    mounts = [
+        f'{hci_sock}:/dev/virtual_bt/hci_bridge.sock',
+        f'{ctrl_sock}:/dev/virtual_bt/control.sock',
+    ]
+    if include_shared_hci and self._shared_hci_proxy is not None:
+      mounts.append(
+          f'{self.shared_hci_sock_path}:/dev/virtual_bt/shared_hci.sock'
+      )
+    return mounts
 
   def unregister_controller(self, controller_id: str) -> None:
     with self._lock:
       proxy = self.hci_proxies.pop(controller_id, None)
       if proxy is not None:
         proxy.stop()
+      ctrl_proxy = self.control_proxies.pop(controller_id, None)
+      if ctrl_proxy is not None:
+        ctrl_proxy.stop()
       adapter = self.adapter_bridges.pop(controller_id, None)
       if adapter is not None:
         adapter.stop()
       pty_bridge = self.pty_bridges.pop(controller_id, None)
       if pty_bridge is not None:
         pty_bridge.stop()
+      tmp_sock_dir = self._tmp_sock_dirs.pop(controller_id, None)
+    if tmp_sock_dir is not None:
+      shutil.rmtree(tmp_sock_dir, ignore_errors=True)
 
   def stop_all(self) -> None:
     if self._shared_hci_proxy is not None:
@@ -767,9 +846,17 @@ class DockerVirtualBtManager:
       for proxy in list(self.hci_proxies.values()):
         proxy.stop()
       self.hci_proxies.clear()
+      for ctrl_proxy in list(self.control_proxies.values()):
+        ctrl_proxy.stop()
+      self.control_proxies.clear()
       all_cids = set(self.adapter_bridges) | set(self.pty_bridges)
       for cid in list(all_cids):
         self.unregister_controller(cid)
+      extra_sock_dirs = list(self._extra_sock_dirs)
+      self._extra_sock_dirs.clear()
+      self._tmp_sock_dirs.clear()
+    for sock_dir in extra_sock_dirs:
+      shutil.rmtree(sock_dir, ignore_errors=True)
     if self._owns_runtime_dir and os.path.isdir(self.runtime_dir):
       shutil.rmtree(self.runtime_dir, ignore_errors=True)
     if self._fallback_conf_dir and os.path.isdir(self._fallback_conf_dir):

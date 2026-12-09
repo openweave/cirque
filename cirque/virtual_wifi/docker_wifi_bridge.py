@@ -1201,6 +1201,10 @@ class DockerVirtualWiFiManager:
     self._deferred_auto_connect: Dict[str, Dict[str, object]] = {}
     self._extra_wpa_dirs: List[str] = []
     self._tmp_wpa_dirs: Dict[str, str] = {}
+    self._station_data_proxies: Dict[str, UnixToTcpProxy] = {}
+    self._station_control_proxies: Dict[str, UnixToTcpProxy] = {}
+    self._tmp_sock_dirs: Dict[str, str] = {}
+    self._extra_sock_dirs: List[str] = []
     self._station_state_callbacks: List[
         Callable[[str, str, Dict[str, object]], None]
     ] = []
@@ -1427,6 +1431,70 @@ class DockerVirtualWiFiManager:
       self._tmp_wpa_dirs[station_id] = tmp_dir
       self._extra_wpa_dirs.append(tmp_dir)
       return tmp_dir
+
+  def _container_socket_dir(self, station_id: str) -> str:
+    """Returns a short per-container directory for AF_UNIX proxy sockets."""
+    candidate = os.path.join(self.containers_dir, station_id)
+    if len(os.path.join(candidate, 'control.sock').encode('utf-8')) >= 107:
+      sid_hash = hashlib.sha1(station_id.encode('utf-8')).hexdigest()[:8]
+      candidate = os.path.join(self.runtime_dir, 's', sid_hash)
+    if len(os.path.join(candidate, 'control.sock').encode('utf-8')) >= 107:
+      with self._lock:
+        cached = self._tmp_sock_dirs.get(station_id)
+        if cached is not None and os.path.isdir(cached):
+          candidate = cached
+        else:
+          candidate = tempfile.mkdtemp(prefix='cws_', dir='/tmp')
+          self._tmp_sock_dirs[station_id] = candidate
+          self._extra_sock_dirs.append(candidate)
+    os.makedirs(candidate, exist_ok=True)
+    return candidate
+
+  def _ensure_station_proxies(self, station_id: str) -> Tuple[str, str]:
+    """Starts per-station bound data.sock and allowlisted control.sock."""
+    with self._lock:
+      existing_data = self._station_data_proxies.get(station_id)
+      existing_ctrl = self._station_control_proxies.get(station_id)
+      if existing_data is not None and existing_ctrl is not None:
+        return existing_data.sock_path, existing_ctrl.sock_path
+      sock_dir = self._container_socket_dir(station_id)
+      data_sock = os.path.join(sock_dir, 'data.sock')
+      ctrl_sock = os.path.join(sock_dir, 'control.sock')
+      data_proxy = UnixToTcpProxy(
+          data_sock,
+          self.host,
+          self.data_port,
+          bidirectional=True,
+          io_timeout_s=None,
+          backlog=16,
+          name=f'vwifi-data-{station_id}',
+          bound_handshake_id=station_id,
+      )
+      ctrl_proxy = UnixToTcpProxy(
+          ctrl_sock,
+          self.host,
+          self.control_port,
+          backlog=16,
+          name=f'vwifi-ctrl-{station_id}',
+          allowed_rpc_cmds=frozenset({'list_aps'}),
+      )
+      data_proxy.start()
+      try:
+        ctrl_proxy.start()
+      except BaseException:
+        data_proxy.stop()
+        raise
+      self._station_data_proxies[station_id] = data_proxy
+      self._station_control_proxies[station_id] = ctrl_proxy
+      return data_sock, ctrl_sock
+
+  def get_container_mounts(self, station_id: str) -> List[str]:
+    """Returns per-container bind mounts for data.sock and control.sock."""
+    data_sock, ctrl_sock = self._ensure_station_proxies(station_id)
+    return [
+        f'{data_sock}:/dev/virtual_wifi/data.sock',
+        f'{ctrl_sock}:/dev/virtual_wifi/control.sock',
+    ]
 
   def add_station_state_callback(
       self, callback: Callable[[str, str, Dict[str, object]], None]
@@ -2566,6 +2634,15 @@ class DockerVirtualWiFiManager:
       self._pending_l3_flush.discard(station_id)
       self._l3_disconnect_gen.pop(station_id, None)
       self._deferred_auto_connect.pop(station_id, None)
+      data_proxy = self._station_data_proxies.pop(station_id, None)
+      ctrl_proxy = self._station_control_proxies.pop(station_id, None)
+      tmp_sock_dir = self._tmp_sock_dirs.pop(station_id, None)
+    if data_proxy is not None:
+      data_proxy.stop()
+    if ctrl_proxy is not None:
+      ctrl_proxy.stop()
+    if tmp_sock_dir is not None:
+      shutil.rmtree(tmp_sock_dir, ignore_errors=True)
     self.server.unregister_station(station_id)
 
   def start_station_dhcpcd(self, station_id: str) -> bool:
@@ -2593,10 +2670,18 @@ class DockerVirtualWiFiManager:
       dhcps = list(self._dhcp_servers.values())
       ras = list(self._ra_servers.values())
       extra_wpa_dirs = list(self._extra_wpa_dirs)
+      extra_sock_dirs = list(self._extra_sock_dirs)
+      station_proxies = list(self._station_data_proxies.values()) + list(
+          self._station_control_proxies.values()
+      )
       self._dhcp_servers.clear()
       self._ra_servers.clear()
       self._extra_wpa_dirs.clear()
       self._tmp_wpa_dirs.clear()
+      self._extra_sock_dirs.clear()
+      self._tmp_sock_dirs.clear()
+      self._station_data_proxies.clear()
+      self._station_control_proxies.clear()
       self._primary_ap_id = None
     if self.dhcp_server not in dhcps:
       dhcps.append(self.dhcp_server)
@@ -2606,9 +2691,13 @@ class DockerVirtualWiFiManager:
       d.stop()
     for r in ras:
       r.stop()
+    for p in station_proxies:
+      p.stop()
     self._control_proxy.stop()
     self._data_proxy.stop()
     for wpa_dir in extra_wpa_dirs:
       shutil.rmtree(wpa_dir, ignore_errors=True)
+    for sock_dir in extra_sock_dirs:
+      shutil.rmtree(sock_dir, ignore_errors=True)
     if self._owns_runtime_dir:
       shutil.rmtree(self.runtime_dir, ignore_errors=True)
