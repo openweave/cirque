@@ -90,7 +90,10 @@ class TestAndroidDockerNode(unittest.TestCase):
       node.run()
       self.mock_client.containers.run.assert_called_once()
       call_kwargs = self.mock_client.containers.run.call_args[1]
-      self.assertTrue(call_kwargs.get('privileged'))
+      self.assertFalse(call_kwargs.get('privileged', False))
+      self.assertIn('NET_ADMIN', call_kwargs.get('cap_add', []))
+      self.assertIn('NET_RAW', call_kwargs.get('cap_add', []))
+      self.assertNotIn('SYS_TIME', call_kwargs.get('cap_add', []))
       volumes = call_kwargs.get('volumes', [])
       self.assertIn('/fake/sdk:/opt/android/sdk:ro', volumes)
       self.assertIn('/fake/avd:/opt/android/avd_template:ro', volumes)

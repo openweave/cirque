@@ -20,6 +20,7 @@ import docker
 import cirque.common.utils as utils
 
 from cirque.common.cirquelog import CirqueLog
+from cirque.common.container_runtime import create_container_client
 from cirque.capabilities.trafficcontrolcapability \
     import TrafficControlCapability
 from cirque.nodes.dockernode import DockerNode
@@ -31,7 +32,7 @@ class TestTrafficControl(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
     CirqueLog.setup_cirque_logger(level=logging.DEBUG)
-    docker_client = docker.from_env()
+    docker_client = create_container_client()
 
     cls.trafficcontrol_capability = TrafficControlCapability(
         latencyMs=200, loss=25)
@@ -41,7 +42,7 @@ class TestTrafficControl(unittest.TestCase):
         'generic_node_image',
         capabilities=[cls.trafficcontrol_capability])
     cls.node2 = DockerNode(docker_client, 'generic_node_image')
-    kwargs = {'stdin_open': True, 'privileged': True}
+    kwargs = {'stdin_open': True}
     cls.node1.run(**kwargs)
     cls.node2.run(**kwargs)
 

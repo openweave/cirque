@@ -15,6 +15,7 @@
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.capabilities.hostpath import canonical_host_path
 from cirque.capabilities.hostpath import check_mount_spec
+from cirque.common.container_runtime import use_privileged_containers
 
 
 class MountCapability(BaseCapability):
@@ -44,7 +45,7 @@ class MountCapability(BaseCapability):
       host_path, target_path = self._validate_mount_pair(host_path, target_path)
       volumes.append('{}:{}'.format(host_path, target_path))
     args = {'volumes': volumes}
-    if self.privileged:
+    if self.privileged or use_privileged_containers():
       args['privileged'] = True
     return args
 

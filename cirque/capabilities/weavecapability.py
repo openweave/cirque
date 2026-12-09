@@ -17,6 +17,7 @@ import re
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.capabilities.hostpath import canonical_host_file
 from cirque.capabilities.hostpath import check_mount_spec
+from cirque.common.container_runtime import use_privileged_containers
 
 _DAEMON_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 
@@ -28,9 +29,11 @@ class WeaveCapability(BaseCapability):
     if not isinstance(daemon, str) or not _DAEMON_NAME_RE.fullmatch(daemon):
       raise ValueError(f'Invalid Weave daemon name: {daemon!r}')
 
-  def __init__(self, cert_path, cert_target_path=None, daemon='nldaemon'):
-    # The container runs privileged, so cert_path goes through the same
-    # host-path guard as MountCapability and must be a regular file.
+  def __init__(
+      self, cert_path, cert_target_path=None, daemon='nldaemon', privileged=False
+  ):
+    # cert_path goes through the same host-path guard as MountCapability
+    # and must be a regular file.
     canonical_cert = canonical_host_file(cert_path, 'Weave cert_path')
     resolved_target = (
         cert_target_path
@@ -42,6 +45,7 @@ class WeaveCapability(BaseCapability):
     self.cert_path = canonical_cert
     self.cert_target_path = resolved_target
     self.daemon = daemon
+    self.privileged = bool(privileged)
 
   @property
   def name(self):
@@ -50,16 +54,18 @@ class WeaveCapability(BaseCapability):
   def get_docker_run_args(self, docker_node):
     cert_path = canonical_host_file(self.cert_path, 'Weave cert_path')
     check_mount_spec(self.cert_target_path, 'Weave cert_target_path')
-    return {
+    args = {
         'volumes': ['{}:{}'.format(cert_path, self.cert_target_path)],
+        'cap_add': ['NET_ADMIN'],
         'sysctls': {
             'net.ipv6.conf.all.disable_ipv6': 0,
             'net.ipv4.conf.all.forwarding': 1,
             'net.ipv6.conf.all.forwarding': 1,
         },
-        # nldaemon needs a privileged container.
-        'privileged': True,
     }
+    if self.privileged or use_privileged_containers():
+      args['privileged'] = True
+    return args
 
   def disable_capability(self, docker_node):
     self._validate_daemon(self.daemon)

@@ -483,12 +483,19 @@ class AndroidDockerNode(DockerNode):
       if os.path.isdir(bt_android_dir):
         volumes.append(f'{bt_android_dir}:/opt/virtual_bt_android:ro')
 
+    from cirque.common.container_runtime import use_privileged_containers  # pylint: disable=g-import-not-at-top
+
     initial_args: Dict[str, Any] = {
-        'privileged': True,
-        'cap_add': ['SYS_TIME', 'NET_ADMIN'],
+        'cap_add': ['NET_ADMIN', 'NET_RAW'],
+        'sysctls': {
+            'net.ipv4.ip_forward': 1,
+            'net.ipv6.conf.all.disable_ipv6': 0,
+        },
         'environment': self._normalize_environment(self.environment or {}),
         'volumes': volumes,
     }
+    if use_privileged_containers():
+      initial_args['privileged'] = True
     if getattr(self, 'labels', None):
       initial_args['labels'] = dict(self.labels)
     if self.devices:
@@ -1056,28 +1063,16 @@ class AndroidDockerNode(DockerNode):
     if target_apk is None:
       apk_basename = os.path.basename(apk) or 'CHIPTool.apk'
       target_apk = f'/tmp/{apk_basename}'
-      container_id = getattr(self.container, 'id', None)
-      cp_success = False
-      if container_id:
-        cp_res = subprocess.run(
-            ['docker', 'cp', apk, f'{container_id}:{target_apk}'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if cp_res.returncode == 0:
-          cp_success = True
-      if not cp_success:
-        with open(apk, 'rb') as f:
-          data = f.read()
+      with open(apk, 'rb') as f:
+        data = f.read()
 
-        tar_stream = io.BytesIO()
-        with tarfile.open(fileobj=tar_stream, mode='w') as tar:
-          tarinfo = tarfile.TarInfo(name=apk_basename)
-          tarinfo.size = len(data)
-          tar.addfile(tarinfo, io.BytesIO(data))
-        tar_stream.seek(0)
-        self.container.put_archive('/tmp', tar_stream)
+      tar_stream = io.BytesIO()
+      with tarfile.open(fileobj=tar_stream, mode='w') as tar:
+        tarinfo = tarfile.TarInfo(name=apk_basename)
+        tarinfo.size = len(data)
+        tar.addfile(tarinfo, io.BytesIO(data))
+      tar_stream.seek(0)
+      self.container.put_archive('/tmp', tar_stream)
 
     success = False
     for attempt in range(3):

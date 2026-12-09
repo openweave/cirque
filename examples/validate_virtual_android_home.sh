@@ -41,6 +41,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -z "${CONTAINER_CLI:-}" ]]; then
+  if [[ "${CIRQUE_CONTAINER_RUNTIME:-auto}" == "podman" ]]; then
+    CONTAINER_CLI="podman"
+  else
+    CONTAINER_CLI="docker"
+  fi
+fi
 
 CTRL_CONTAINER=""
 DEV_CONTAINER=""
@@ -83,9 +90,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 discover_containers() {
-  for cid in $(docker ps --format "{{.Names}}"); do
+  for cid in $("${CONTAINER_CLI}" ps --format "{{.Names}}"); do
     local img
-    img="$(docker inspect --format '{{.Config.Image}}' "${cid}" 2>/dev/null || true)"
+    img="$("${CONTAINER_CLI}" inspect --format '{{.Config.Image}}' "${cid}" 2>/dev/null || true)"
     if [[ ("${img}" == *"android"* || "${cid}" == *"android"*) && -z "${CTRL_CONTAINER}" ]]; then
       CTRL_CONTAINER="${cid}"
     elif [[ ("${img}" == *"cirque-device-base"* || "${img}" == *"device-base"* || "${cid}" == *"matter"* || "${cid}" == *"iot"*) && -z "${DEV_CONTAINER}" ]]; then
@@ -113,7 +120,7 @@ if [[ "${NEGATIVE_MODE}" == "psk" ]]; then
   fi
   echo "Attempting WPA2 association with intentionally invalid PSK 'invalid_secret_key'..."
   set +e
-  neg_out=$(docker exec "${DEV_CONTAINER}" sh -c '
+  neg_out=$("${CONTAINER_CLI}" exec "${DEV_CONTAINER}" sh -c '
     gdbus call --system --dest fi.w1.wpa_supplicant1 \
       --object-path /fi/w1/wpa_supplicant1/Interfaces/0 \
       --method fi.w1.wpa_supplicant1.Interface.RemoveAllNetworks 2>/dev/null || true
@@ -161,7 +168,7 @@ fi
 echo "============================================================================"
 echo "  [1/4] Android Emulator (${CTRL_CONTAINER}): Data Plane & Tools"
 echo "============================================================================"
-docker exec "${CTRL_CONTAINER}" sh -c '
+"${CONTAINER_CLI}" exec "${CTRL_CONTAINER}" sh -c '
   set -x
   adb devices
   adb shell pm list packages | grep com.google.chip.chiptool || true
@@ -175,7 +182,7 @@ docker exec "${CTRL_CONTAINER}" sh -c '
 BT_FEATURE_FLAG="${CIRQUE_BT_FEATURE_FLAG:--feature -BluetoothEmulation}"
 WIFI_FEATURE_FLAG="${CIRQUE_WIFI_FEATURE_FLAG:--feature -WiFiPacketStream}"
 WIFI_TAP="${CIRQUE_WIFI_TAP:-cirque_tap0}"
-emu_cmdline=$(docker exec "${CTRL_CONTAINER}" ps -efww \
+emu_cmdline=$("${CONTAINER_CLI}" exec "${CTRL_CONTAINER}" ps -efww \
   | grep -- '-avd ' | grep -v grep || true)
 if [[ -z "${emu_cmdline}" ]]; then
   echo "ERROR: No running Android emulator found in ${CTRL_CONTAINER}" >&2
@@ -199,7 +206,7 @@ echo "Verified: emulator Bluetooth '${BT_FEATURE_FLAG}'," \
   "Wi-Fi '${WIFI_FEATURE_FLAG}' -> ${WIFI_TAP}."
 
 # Verify guest wlan0 DHCP lease
-ctrl_ip=$(docker exec "${CTRL_CONTAINER}" adb shell "ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" || true)
+ctrl_ip=$("${CONTAINER_CLI}" exec "${CTRL_CONTAINER}" adb shell "ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" || true)
 ctrl_ip=$(echo "${ctrl_ip}" | tr -d '\r\n')
 echo "Android guest wlan0 IP: ${ctrl_ip:-none}"
 if [[ -n "${ctrl_ip}" && "${ctrl_ip}" != 10.0.1.* ]]; then
@@ -210,7 +217,7 @@ echo ""
 echo "============================================================================"
 echo "  [2/4] IoTEndDevice (${DEV_CONTAINER}): GATT Service & BLE Advertising"
 echo "============================================================================"
-docker exec "${DEV_CONTAINER}" sh -c '
+"${CONTAINER_CLI}" exec "${DEV_CONTAINER}" sh -c '
   set -x
   (grep -E "GATT application registered|BLE advertisement started|CHIP:DL: BLE adv start" /tmp/chip-all-clusters.log 2>/dev/null | tail -n 5) || true
   ip -4 addr show dev wlan0 || true
@@ -220,7 +227,7 @@ echo ""
 echo "============================================================================"
 echo "  [3/4] Virtual Wi-Fi Data Plane Ping: Android Emulator -> IoTEndDevice"
 echo "============================================================================"
-dev_ip=$(docker exec "${DEV_CONTAINER}" sh -c "ip -4 -o addr show dev wlan0 | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null || true)
+dev_ip=$("${CONTAINER_CLI}" exec "${DEV_CONTAINER}" sh -c "ip -4 -o addr show dev wlan0 | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null || true)
 dev_ip=$(echo "${dev_ip}" | tr -d '\r\n')
 if [ -z "${dev_ip}" ]; then
   dev_ip="10.0.1.10"
@@ -228,8 +235,8 @@ fi
 echo "Target IoTEndDevice wlan0 IP: ${dev_ip}"
 
 echo "--- Ping from Android Emulator Guest to IoTEndDevice (${dev_ip}) ---"
-docker exec "${CTRL_CONTAINER}" adb shell "ping -c 1 -W 1 ${dev_ip}" >/dev/null 2>&1 || true
-ping_out=$(docker exec "${CTRL_CONTAINER}" adb shell "ping -c 3 -W 2 ${dev_ip}" 2>&1 || true)
+"${CONTAINER_CLI}" exec "${CTRL_CONTAINER}" adb shell "ping -c 1 -W 1 ${dev_ip}" >/dev/null 2>&1 || true
+ping_out=$("${CONTAINER_CLI}" exec "${CTRL_CONTAINER}" adb shell "ping -c 3 -W 2 ${dev_ip}" 2>&1 || true)
 echo "${ping_out}"
 if echo "${ping_out}" | grep -q "0% packet loss"; then
   echo "Ping passed: 0% packet loss over wlan0!"

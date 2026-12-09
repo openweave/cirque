@@ -20,6 +20,7 @@ import docker
 import cirque.common.utils as utils
 
 from cirque.common.cirquelog import CirqueLog
+from cirque.common.container_runtime import create_container_client
 from cirque.capabilities.wificapability import WiFiCapability
 from cirque.common.isolated_runtime_dirs import isolate_virtual_runtime_dirs
 from cirque.nodes.dockernode import DockerNode
@@ -35,7 +36,7 @@ class TestWiFiFeature(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
     CirqueLog.setup_cirque_logger(level=logging.DEBUG)
-    docker_client = docker.from_env()
+    docker_client = create_container_client()
 
     # bring up WiFi AP Node
     cls.ap = WiFiAPNode(docker_client)
@@ -44,7 +45,7 @@ class TestWiFiFeature(unittest.TestCase):
 
     cls.generic_node = DockerNode(
         docker_client, 'generic_node_image', capabilities=[cls.wifi_capability])
-    kwargs = {'stdin_open': True, 'privileged': True}
+    kwargs = {'stdin_open': True}
     cls.generic_node.run(**kwargs)
 
     cls.ap_ssid = cls.ap.get_wifi_ssid()
@@ -77,7 +78,10 @@ class TestWiFiFeature(unittest.TestCase):
     ret = docker_node.container.exec_run('dhcpcd wlan0')
     ipaddr = re.search(rb'wlan0: leased (\d+\.\d+\.\d+\.\d+) for (\d+) seconds',
                        ret.output)
-    self.assertIsNotNone(ipaddr)
+    self.assertIsNotNone(
+        ipaddr,
+        f'dhcpcd wlan0 failed (rc={ret.exit_code}): {ret.output!r}',
+    )
     docker_node.wifi_ipv4 = ipaddr.group(1).decode('utf-8')
     default_route = re.search(
         rb'wlan0: adding default route via (\d+\.\d+\.\d+\.\d+)', ret.output)
