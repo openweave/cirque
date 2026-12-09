@@ -38,7 +38,10 @@ class DockerNetworkCapability(BaseCapability):
     return self.network_type
 
   def get_docker_run_args(self, docker_node):
-    return {'network': self.network_name}
+    args = {'network': self.network_name}
+    if PcapCapability.get_active_pcap_dir():
+      args['cap_add'] = ['NET_RAW']
+    return args
 
   def enable_capability(self, docker_node):
     pcap_dir = PcapCapability.get_active_pcap_dir()

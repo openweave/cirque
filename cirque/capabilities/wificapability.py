@@ -21,7 +21,14 @@ import time
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.capabilities.bluetoothcapability import BlueToothCapability
 from cirque.common.cirquelog import CirqueLog
-from cirque.common.docker_transport import prepare_container_dbus_socket
+from cirque.common.container_runtime import (
+    require_rootful_feature,
+    use_privileged_containers,
+)
+from cirque.common.docker_transport import (
+    ensure_dbus_system_local_conf,
+    prepare_container_dbus_socket,
+)
 from cirque.common.exceptions import (
     IpNetnsExecError,
     LoadKernelError,
@@ -202,6 +209,12 @@ class WiFiCapability(BaseCapability):
     self._shared_bt_adapt = None
 
     if not self.use_virtual_wifi_tcp:
+      require_rootful_feature(
+          "Legacy Wi-Fi (mac80211_hwsim)",
+          alternative=(
+              "Use default virtual Wi-Fi TCP mode (use_virtual_wifi_tcp=True)."
+          ),
+      )
       if not WiFiCapability.is_mac80211_hwsim_loaded():
         try:
           WiFiCapability.load_kernel_mac80211_hwsim()
@@ -285,6 +298,13 @@ class WiFiCapability(BaseCapability):
 
   def get_docker_run_args(self, docker_node):
     if not self.use_virtual_wifi_tcp:
+      require_rootful_feature(
+          "Legacy Wi-Fi (mac80211_hwsim)",
+          client=getattr(docker_node, "_client", None),
+          alternative=(
+              "Use default virtual Wi-Fi TCP mode (use_virtual_wifi_tcp=True)."
+          ),
+      )
       return {"privileged": True}
     env = {
         "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/var/run/dbus/system_bus_socket",
@@ -317,7 +337,11 @@ class WiFiCapability(BaseCapability):
       mgr = WiFiCapability._SHARED_DOCKER_MANAGER
       if bt_cap is None:
         c_dbus_dir = mgr.get_container_dbus_dir(self.station_id)
-        volumes.append(f"{c_dbus_dir}:/run/dbus")
+        system_local_conf = ensure_dbus_system_local_conf(mgr.runtime_dir)
+        volumes.extend([
+            f"{c_dbus_dir}:/run/dbus",
+            f"{system_local_conf}:/etc/dbus-1/system-local.conf:ro",
+        ])
       is_ap_node = (
           self.is_ap or getattr(docker_node, "type", "") == "wifi_ap"
       )
@@ -341,7 +365,22 @@ class WiFiCapability(BaseCapability):
       ])
       if hasattr(mgr, "get_container_mounts"):
         volumes.extend(mgr.get_container_mounts(self.station_id))
-    return {"privileged": True, "environment": env, "volumes": volumes}
+    run_args = {
+        "cap_add": ["NET_ADMIN", "NET_RAW"],
+        "sysctls": {
+            "net.ipv4.conf.all.promote_secondaries": 1,
+            "net.ipv4.conf.default.promote_secondaries": 1,
+            "net.ipv6.conf.all.disable_ipv6": 0,
+            "net.ipv6.conf.all.accept_ra": 2,
+            "net.ipv6.conf.default.accept_ra": 2,
+            "net.ipv6.conf.default.autoconf": 1,
+        },
+        "environment": env,
+        "volumes": volumes,
+    }
+    if use_privileged_containers():
+      run_args["privileged"] = True
+    return run_args
 
   @staticmethod
   def _prepare_container_dbus_socket(
@@ -423,6 +462,13 @@ class WiFiCapability(BaseCapability):
   def enable_capability(self, docker_node):
     if self.use_virtual_wifi_tcp:
       return self._enable_virtual_wifi_tcp(docker_node)
+    require_rootful_feature(
+        "Legacy Wi-Fi (mac80211_hwsim)",
+        client=getattr(docker_node, "_client", None),
+        alternative=(
+            "Use default virtual Wi-Fi TCP mode (use_virtual_wifi_tcp=True)."
+        ),
+    )
     if not WiFiCapability.is_mac80211_hwsim_loaded():
       WiFiCapability.load_kernel_mac80211_hwsim()
     try:

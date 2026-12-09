@@ -20,6 +20,7 @@ on:
       - master
       - main
       - 'feature/**'
+      - 'feat/**'
   pull_request:
   workflow_dispatch:
 
@@ -59,6 +60,7 @@ jobs:
           .venv/bin/python -m unittest -v cirque/pcap/test_oracles.py
           .venv/bin/python -m unittest -v cirque/nodes/test/test_android_diagnostics.py
           .venv/bin/python -m unittest -v cirque/connectivity/test_homelan.py
+          .venv/bin/python -m unittest -v cirque/common/test_container_runtime.py
           .venv/bin/python -m unittest -v \
             cirque/connectivity/test_rf_channel_simulator.py \
             cirque/connectivity/test_threadsimpipe_fault.py \
@@ -87,9 +89,10 @@ jobs:
             cirque/home/test_home_ap_ordering.py \
             cirque/home/test_virtual_home_topology.py \
             cirque/common/test_docker_transport.py \
+            cirque/common/test_container_runtime.py \
             cirque/mcp/test/test_mcp_server.py
           .venv/bin/python -m coverage report \
-            --include="*/cirque/virtual_wifi/*,*/cirque/home/virtual_home_topology.py,*/cirque/home/__init__.py,*/cirque/common/docker_transport.py,*/cirque/mcp/server.py,*/cirque/mcp/__init__.py" \
+            --include="*/cirque/virtual_wifi/*,*/cirque/home/virtual_home_topology.py,*/cirque/home/__init__.py,*/cirque/common/docker_transport.py,*/cirque/common/container_runtime.py,*/cirque/mcp/server.py,*/cirque/mcp/__init__.py" \
             --omit="*/test_*" \
             --fail-under=95 -m
 
@@ -130,6 +133,90 @@ jobs:
         run: |
           .venv/bin/python -m unittest -v examples/test_virtual_home_ble_wifi_e2e.py
           .venv/bin/python examples/run_virtual_home_interactive.py --help
+
+  virtual-home-podman-e2e:
+    name: Virtual Home Rootless Podman E2E (Dual-Stack IPv6 + Virtual BT + Virtual Wi-Fi)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: virtual-rf-unit-and-coverage
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Podman, system, and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman crun uidmap python3-venv python3-dbus python3-gi dbus socat psmisc iproute2 iputils-ping
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/pip install --upgrade pip setuptools wheel
+          .venv/bin/pip install coverage docker pyroute2 flask requests protobuf
+
+      - name: Start rootless Podman Docker-compatible socket
+        run: |
+          # On Ubuntu 24.04/26.04 runners, the default AppArmor pasta profile
+          # blocks rootless Podman from signaling the pasta network helper on
+          # container teardown ("rootless netns: kill network process: permission
+          # denied"). Unload the pasta profile when present.
+          for profile in /etc/apparmor.d/pasta /etc/apparmor.d/usr.bin.pasta; do
+            if [ -f "${profile}" ]; then
+              sudo ln -sf "${profile}" /etc/apparmor.d/disable/ || true
+              sudo apparmor_parser -R "${profile}" 2>/dev/null || true
+            fi
+          done
+          mkdir -p "${HOME}/.config/containers"
+          printf '[engine]\nruntime = "crun"\nexit_command_delay = 10\n' > "${HOME}/.config/containers/containers.conf"
+          XDG_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          SOCK="${XDG_DIR}/podman/podman.sock"
+          mkdir -p "${XDG_DIR}/podman"
+          nohup podman system service --time=0 "unix://${SOCK}" >/tmp/podman-service.log 2>&1 &
+          for i in $(seq 1 30); do
+            if [ -S "${SOCK}" ] && podman --url "unix://${SOCK}" info >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          podman --url "unix://${SOCK}" info --format '{{.Host.OCIRuntime.Name}} {{.Host.Security.Rootless}}'
+
+      - name: Build Virtual RF Node Image with Podman
+        run: |
+          podman build -t cirque-device-base:latest \
+            -t cirque-virtual-rf-node:latest \
+            -f cirque/resources/Dockerfile.virtual_rf_node cirque/resources
+
+      - name: Run Virtual Wi-Fi Capability Tests under Rootless Podman
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          CIRQUE_CONTAINER_RUNTIME: podman
+          CONTAINER_CLI: podman
+        run: |
+          .venv/bin/python -m unittest -v cirque/capabilities/test/test_wifi_capability.py
+
+      - name: Run 2-Container Virtual Home E2E & Dual-Stack IPv6 Smoke under Rootless Podman
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          CIRQUE_CONTAINER_RUNTIME: podman
+          CONTAINER_CLI: podman
+        run: |
+          .venv/bin/python -m unittest -v examples/test_virtual_home_ble_wifi_e2e.py
+          .venv/bin/python - << 'EOF'
+          from cirque.common.container_runtime import create_container_client, detect_runtime
+          from cirque.connectivity.homelan import HomeLan
+
+          client = create_container_client(runtime='podman')
+          info = detect_runtime(client)
+          assert info.is_podman, f'Expected podman runtime, got {info}'
+          assert info.is_rootless, f'Expected rootless runtime, got {info}'
+
+          lan = HomeLan('ci_podman_ipv6_smoke', ipv6=True, docker_client=client)
+          try:
+            assert lan.subnet and ':' in lan.subnet, f'Missing IPv6 subnet: {lan.subnet}'
+            assert lan.gateway and ':' in lan.gateway, f'Missing IPv6 gateway: {lan.gateway}'
+          finally:
+            lan.close()
+          print('Rootless Podman dual-stack IPv6 HomeLan smoke passed:', info)
+          EOF
 
   android-emulator-virtual-home:
     name: Android Emulator Virtual Home (pty_bridge, hermetic tests, KVM smoke)

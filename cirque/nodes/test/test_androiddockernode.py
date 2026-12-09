@@ -90,7 +90,10 @@ class TestAndroidDockerNode(unittest.TestCase):
       node.run()
       self.mock_client.containers.run.assert_called_once()
       call_kwargs = self.mock_client.containers.run.call_args[1]
-      self.assertTrue(call_kwargs.get('privileged'))
+      self.assertFalse(call_kwargs.get('privileged', False))
+      self.assertIn('NET_ADMIN', call_kwargs.get('cap_add', []))
+      self.assertIn('NET_RAW', call_kwargs.get('cap_add', []))
+      self.assertNotIn('SYS_TIME', call_kwargs.get('cap_add', []))
       volumes = call_kwargs.get('volumes', [])
       self.assertIn('/fake/sdk:/opt/android/sdk:ro', volumes)
       self.assertIn('/fake/avd:/opt/android/avd_template:ro', volumes)
@@ -2744,6 +2747,48 @@ class TestAndroidDockerNode(unittest.TestCase):
     res_ok = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
     self.assertEqual(res_ok['status'], 'success')
     self.assertEqual(res_ok['commissioned_node_id'], 1)
+
+    # Real Android logcat with expected GetClock_RealTimeMS() 0x0000006C
+    # fallback and retried Sigma1 timeout before ": success" -> success
+    raw_android_success = (
+        'E CTL     : Session establishment failed for <0000000000000001, 1>, '
+        'error: src/protocols/secure_channel/CASESession.cpp:619: '
+        'CHIP Error 0x00000032: Timeout.  Next retry expected\n'
+        'E SC      : The device does not support GetClock_RealTimeMS() API: '
+        'src/system/SystemClock.cpp:125: CHIP Error 0x0000006C: Required '
+        'feature not supported by this configuration.\n'
+        'I CTL     : Commissioning complete for node ID '
+        '0x0000000000000001: success\n'
+    )
+    self.mock_container.exec_run = make_grep_exec(raw_android_success)
+    res_android = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_android['status'], 'success')
+    self.assertEqual(res_android['commissioned_node_id'], 1)
+
+    # Explicit C++ commissioning failure status -> failed
+    raw_cpp_fail = (
+        'E SC      : The device does not support GetClock_RealTimeMS() API: '
+        'src/system/SystemClock.cpp:125: CHIP Error 0x0000006C: Required '
+        'feature not supported by this configuration.\n'
+        'I CTL     : Commissioning complete for node ID '
+        '0x0000000000000001: CHIP Error 0x00000032: Timeout\n'
+    )
+    self.mock_container.exec_run = make_grep_exec(raw_cpp_fail)
+    res_cpp_fail = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_cpp_fail['status'], 'failed')
+    self.assertIsNone(res_cpp_fail['commissioned_node_id'])
+
+    # Benign GetClock_RealTimeMS() 0x0000006C alongside bare completion marker
+    raw_getclock_bare = (
+        'E SC      : The device does not support GetClock_RealTimeMS() API: '
+        'src/system/SystemClock.cpp:125: CHIP Error 0x0000006C: Required '
+        'feature not supported by this configuration.\n'
+        'D CHIP: Device commissioning completed for nodeId 1\n'
+    )
+    self.mock_container.exec_run = make_grep_exec(raw_getclock_bare)
+    res_bare_ok = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_bare_ok['status'], 'success')
+    self.assertEqual(res_bare_ok['commissioned_node_id'], 1)
 
   def test_identifier_validation_and_shell_safety(self):
     """Validates structured identifiers and shell quoting across helpers."""

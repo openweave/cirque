@@ -28,15 +28,25 @@ class LanAccessCapability(BaseCapability):
   def enable_capability(self, docker_node):
     node_address = docker_node.description['ipv4_addr']
     subnet = self.__home_lan.subnet
-    manipulate_iptable_src_dst_rule(self.__home_lan.logger, node_address,
-                                    subnet, 'ACCEPT')
-    manipulate_iptable_src_dst_rule(self.__home_lan.logger, subnet,
-                                    node_address, 'ACCEPT')
+    rootless = getattr(self.__home_lan, 'is_rootless', False)
+    manipulate_iptable_src_dst_rule(
+        self.__home_lan.logger, node_address, subnet, 'ACCEPT',
+        rootless_netns=rootless,
+    )
+    manipulate_iptable_src_dst_rule(
+        self.__home_lan.logger, subnet, node_address, 'ACCEPT',
+        rootless_netns=rootless,
+    )
 
   def disable_capability(self, docker_node):
     node_address = docker_node.description['ipv4_addr']
     subnet = self.__home_lan.subnet
+    rootless = getattr(self.__home_lan, 'is_rootless', False)
     manipulate_iptable_src_dst_rule(
-        self.__home_lan.logger, node_address, subnet, 'ACCEPT', add=False)
+        self.__home_lan.logger, node_address, subnet, 'ACCEPT', add=False,
+        rootless_netns=rootless,
+    )
     manipulate_iptable_src_dst_rule(
-        self.__home_lan.logger, subnet, node_address, 'ACCEPT', add=False)
+        self.__home_lan.logger, subnet, node_address, 'ACCEPT', add=False,
+        rootless_netns=rootless,
+    )

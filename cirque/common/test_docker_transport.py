@@ -252,12 +252,18 @@ class TestDockerTransport(unittest.TestCase):
 
     class FakeContainer:
 
-      def __init__(self):
+      def __init__(self, container_id='c1', started_at='t0'):
+        self.id = container_id
+        self.attrs = {'State': {'StartedAt': started_at}}
         self.commands = []
+        self.exit_code = 0
 
       def exec_run(self, cmd):
         self.commands.append(cmd)
-        return (0, b'')
+        return (self.exit_code, b'')
+
+    def _script_of(cmd):
+      return cmd[2] if isinstance(cmd, (list, tuple)) else cmd
 
     fake_container = FakeContainer()
     sock_path = os.path.join(self.temp_dir, 'test_dbus.sock')
@@ -267,26 +273,67 @@ class TestDockerTransport(unittest.TestCase):
     docker_transport.prepare_container_dbus_socket(
         fake_container, sock_path, stop_wpa=True, timeout_s=0.2
     )
-    self.assertGreater(len(fake_container.commands), 1)
+    self.assertEqual(len(fake_container.commands), 1)
+    batched = _script_of(fake_container.commands[0])
+    self.assertIn('/etc/passwd', batched)
+    self.assertIn('killall -9 wpa_supplicant', batched)
+    self.assertIn('chmod 0777 /run/dbus/system_bus_socket', batched)
+
+    # Second call on same container (e.g. BT + Wi-Fi sharing a node) is skipped.
+    docker_transport.prepare_container_dbus_socket(
+        fake_container, sock_path, stop_wpa=False, timeout_s=0.2
+    )
+    self.assertEqual(len(fake_container.commands), 1)
+
+    # Across container restarts (StartedAt changes), setup runs again.
+    fake_container.attrs = {'State': {'StartedAt': 't1'}}
+    docker_transport.prepare_container_dbus_socket(
+        fake_container, sock_path, stop_wpa=False, timeout_s=0.2
+    )
+    self.assertEqual(len(fake_container.commands), 2)
+
+    # Non-zero exit_code does not mark container prepared; next call retries.
+    failing_container = FakeContainer(container_id='c2', started_at='t0')
+    failing_container.exit_code = 1
+    docker_transport.prepare_container_dbus_socket(
+        failing_container, sock_path, stop_wpa=False, timeout_s=0.2
+    )
+    self.assertEqual(len(failing_container.commands), 1)
+    failing_container.exit_code = 0
+    docker_transport.prepare_container_dbus_socket(
+        failing_container, sock_path, stop_wpa=False, timeout_s=0.2
+    )
+    self.assertEqual(len(failing_container.commands), 2)
+    docker_transport.prepare_container_dbus_socket(
+        failing_container, sock_path, stop_wpa=False, timeout_s=0.2
+    )
+    self.assertEqual(len(failing_container.commands), 2)
+
+    # If BT ran first (stop_wpa=False), Wi-Fi (stop_wpa=True) only stops wpa.
+    bt_first_container = FakeContainer(container_id='c3')
+    docker_transport.prepare_container_dbus_socket(
+        bt_first_container, sock_path, stop_wpa=False, timeout_s=0.2
+    )
+    self.assertEqual(len(bt_first_container.commands), 1)
+    self.assertNotIn(
+        'killall -9 wpa_supplicant', _script_of(bt_first_container.commands[0])
+    )
+    docker_transport.prepare_container_dbus_socket(
+        bt_first_container, sock_path, stop_wpa=True, timeout_s=0.2
+    )
+    self.assertEqual(len(bt_first_container.commands), 2)
     self.assertIn(
-        ['sh', '-c', 'killall -9 wpa_supplicant >/dev/null 2>&1 || true'],
-        fake_container.commands,
+        'killall -9 wpa_supplicant', _script_of(bt_first_container.commands[1])
     )
-    self.assertTrue(
-        any(
-            isinstance(c, str) and 'chmod 0777 /run/dbus/system_bus_socket' in c
-            for c in fake_container.commands
-        )
-    )
+    self.assertNotIn('chmod 0777', _script_of(bt_first_container.commands[1]))
 
     # Verify stop_wpa=False does not invoke killall.
-    fake_no_wpa = FakeContainer()
+    fake_no_wpa = FakeContainer(container_id='c4')
     docker_transport.prepare_container_dbus_socket(
         fake_no_wpa, sock_path, stop_wpa=False, timeout_s=0.2
     )
     self.assertNotIn(
-        ['sh', '-c', 'killall -9 wpa_supplicant >/dev/null 2>&1 || true'],
-        fake_no_wpa.commands,
+        'killall -9 wpa_supplicant', _script_of(fake_no_wpa.commands[0])
     )
 
     # Verify None container handles cleanly without error
@@ -619,6 +666,24 @@ class TestUnixToTcpProxy(unittest.TestCase):
         s.sendall(struct.pack('!H', 5) + b'wifi0')
         echoed = s.recv(64)
         self.assertEqual(echoed, struct.pack('!H', 5) + b'wifi0')
+
+  def test_dbus_system_local_conf_allows_anonymous_and_external(self):
+    xml = docker_transport.build_dbus_system_local_conf_xml()
+    self.assertIn('<auth>EXTERNAL</auth>', xml)
+    self.assertIn('<auth>ANONYMOUS</auth>', xml)
+    self.assertIn('<allow_anonymous/>', xml)
+
+    conf_path = docker_transport.ensure_dbus_system_local_conf(self.temp_dir)
+    self.assertEqual(
+        conf_path, os.path.join(self.temp_dir, 'dbus_system_local.conf')
+    )
+    with open(conf_path, 'r', encoding='utf-8') as f:
+      self.assertEqual(f.read(), xml)
+
+    parent_dir = os.path.join(self.temp_dir, 'container_hci0')
+    dbus_dir = os.path.join(parent_dir, 'dbus')
+    docker_transport.prepare_container_dbus_dir(dbus_dir, restrict_parent=True)
+    self.assertEqual(os.stat(parent_dir).st_mode & 0o777, 0o700)
 
 
 if __name__ == '__main__':

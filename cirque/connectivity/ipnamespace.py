@@ -16,6 +16,8 @@ import pyroute2
 from pyroute2 import IPRoute
 import subprocess
 
+from cirque.common.container_runtime import require_rootful_feature
+
 
 class IpNameSpace:
 
@@ -63,6 +65,10 @@ class IpNameSpace:
     self.netns.route('add', dst='::/0', gateway=str(self.bridge.ipv6_addr))
 
   def open(self):
+    require_rootful_feature(
+        'IpNameSpace',
+        alternative='Use container-backed nodes in rootless mode.',
+    )
     self.netns = pyroute2.NetNS(self.namespace_name)
     self._setup_veth_pair()
     self._setup_ip_namespace_route()

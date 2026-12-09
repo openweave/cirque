@@ -15,6 +15,7 @@
 import ipaddress
 import os
 import random
+import sys
 import time
 
 from cirque.capabilities.wificapability import WiFiCapability
@@ -180,8 +181,14 @@ class WiFiAPNode(DockerNode):
       return fallback or "cirque-device-base:latest"
 
   def __del__(self):
+    if sys.meta_path is None:
+      return
     if hasattr(self, "container") and self.container:
-      self.stop()
+      try:
+        self.stop()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if hasattr(self, "logger") and self.logger:
+          self.logger.debug("WiFiAPNode __del__ teardown failed: %s", exc)
 
   @property
   def type(self):
@@ -206,7 +213,12 @@ class WiFiAPNode(DockerNode):
   def stop(self):
     if hasattr(self, "container") and self.container:
       self._teardown()
-      self.container.stop(timeout=0)
+      try:
+        self.container.stop(timeout=0)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning(
+            "WiFiAPNode container stop failed (continuing cleanup): %s", exc
+        )
       try:
         self.container.remove(force=True)
       except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -315,11 +327,12 @@ class WiFiAPNode(DockerNode):
         ),
         "iptables -A FORWARD -i wlan0 -o eth0 -j ACCEPT",
     ]
-
-    for rule in forward_rules:
-      ret = self.container.exec_run(rule)
-      if ret.exit_code != 0 and not self.wifi_capability.use_virtual_wifi_tcp:
-        raise ContainerExecError("unable to set forward rule: {}".format(rule))
+    batched_cmd = 'sh -c "' + " && ".join(forward_rules) + '"'
+    ret = self.container.exec_run(batched_cmd)
+    if ret.exit_code != 0 and not self.wifi_capability.use_virtual_wifi_tcp:
+      raise ContainerExecError(
+          "unable to set forward rules: {}".format(batched_cmd)
+      )
 
   _HOSTAPD_CONF_PATH = "/etc/hostapd/hostapd.conf"
 

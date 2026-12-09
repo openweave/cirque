@@ -1769,12 +1769,10 @@ class DockerVirtualWiFiManager:
           ' "net.ipv6.conf.$1.autoconf=0"'
           ' "net.ipv6.conf.$1.router_solicitations=0"'
           ' >/dev/null 2>&1 || true;'
-          ' ethtool -K "$1" tx off rx off >/dev/null 2>&1 || true'
+          ' ethtool -K "$1" tx off rx off >/dev/null 2>&1 || true;'
+          ' pkill -9 -f "[v]wifi_l2_agent.py" || true'
       )
       container.exec_run(['sh', '-c', tap_script, '_', tap_dev])
-      container.exec_run(
-          ['sh', '-c', 'pkill -9 -f "[v]wifi_l2_agent.py" || true']
-      )
       time.sleep(0.2)
       container.exec_run(
           [
@@ -2430,12 +2428,14 @@ class DockerVirtualWiFiManager:
         tap_dev = _validate_interface_name(
             tap_dev if isinstance(tap_dev, str) and tap_dev else 'cirque_tap0'
         )
-        container.exec_run(
-            ['sh', '-c', 'ip link set dev "$1" up 2>/dev/null || true', '_', tap_dev]
-        )
-        container.exec_run(
-            ['sh', '-c', 'pkill -9 -f "[v]wifi_l2_agent.py" || true']
-        )
+        container.exec_run([
+            'sh',
+            '-c',
+            'ip link set dev "$1" up 2>/dev/null || true; '
+            'pkill -9 -f "[v]wifi_l2_agent.py" || true',
+            '_',
+            tap_dev,
+        ])
         time.sleep(0.2)
         container.exec_run(
             [
@@ -2465,20 +2465,16 @@ class DockerVirtualWiFiManager:
             'ip link set dev wlan0 up',
             'ip -6 addr replace "$1" dev wlan0 nodad',
             'ip -6 route replace "$2" dev wlan0 2>/dev/null || true',
+            'pkill -9 -f "[v]wifi_l2_agent.py" || true',
         ]
-        container.exec_run(
-            [
-                'sh',
-                '-c',
-                ' && '.join(cmds),
-                '_',
-                f'{validated_v6}/{v6_plen}',
-                validated_net6,
-            ]
-        )
-        container.exec_run(
-            ['sh', '-c', 'pkill -9 -f "[v]wifi_l2_agent.py" || true']
-        )
+        container.exec_run([
+            'sh',
+            '-c',
+            ' && '.join(cmds),
+            '_',
+            f'{validated_v6}/{v6_plen}',
+            validated_net6,
+        ])
         time.sleep(0.2)
         container.exec_run(
             [

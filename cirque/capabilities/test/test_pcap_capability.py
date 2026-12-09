@@ -356,6 +356,17 @@ class TestPcapCapability(unittest.TestCase):
     finally:
       PcapCapability.close_all_writers()
 
+  def test_pcap_writer_file_mode_is_0o644_under_standard_umask(self):
+    """Verifies PcapWriter creates 0o644 files under umask 0o022."""
+    path = os.path.join(self.temp_dir, 'readable.pcap')
+    old_umask = os.umask(0o022)
+    try:
+      writer = PcapWriter(path, dlt=DLT_EN10MB)
+      writer.close()
+    finally:
+      os.umask(old_umask)
+    self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+
   def test_ble_crc24_known_vector(self):
     """Verifies BLE CRC-24 calculation against reference spec derivation.
 
