@@ -15,13 +15,15 @@
 
 import contextlib
 import errno
+import json
 import logging
 import os
 import selectors
 import socket
+import struct
 import threading
 import time
-from typing import Optional
+from typing import Collection, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,18 @@ _PUMP_CHUNK_BYTES = 65535
 # Longest time an open bidirectional stream takes to notice stop().
 _PUMP_POLL_INTERVAL_S = 1.0
 _ACCEPT_THREAD_JOIN_TIMEOUT_S = 2.0
+_HANDSHAKE_ID_MAX_BYTES = 256
+
+
+def _recv_exact(sock: socket.socket, num_bytes: int) -> Optional[bytes]:
+  """Reads exactly `num_bytes` from `sock`, returning None on EOF."""
+  buf = bytearray()
+  while len(buf) < num_bytes:
+    chunk = sock.recv(num_bytes - len(buf))
+    if not chunk:
+      return None
+    buf.extend(chunk)
+  return bytes(buf)
 
 
 def _recv_line_or_eof(sock: socket.socket, max_bytes: int) -> bytes:
@@ -308,8 +322,10 @@ class UnixToTcpProxy:
       bidirectional: bool = False,
       backlog: int = 16,
       connect_timeout_s: float = 5.0,
-      io_timeout_s: float = 5.0,
+      io_timeout_s: Optional[float] = 5.0,
       name: str = 'unix-tcp-proxy',
+      allowed_rpc_cmds: Optional[Collection[str]] = None,
+      bound_handshake_id: Optional[str] = None,
   ) -> None:
     """Initializes the proxy; `start()` begins accepting clients.
 
@@ -325,6 +341,12 @@ class UnixToTcpProxy:
         connecting. Idle bidirectional streams stay open because they are only
         read after the selector reports data.
       name: Name of the accept thread; client threads append `-client`.
+      allowed_rpc_cmds: Optional collection of lowercase JSON RPC command names
+        permitted on a single-RPC proxy. Requests outside the allowlist are
+        rejected locally without contacting the upstream TCP server.
+      bound_handshake_id: Optional host-bound station ID enforced on the
+        2-byte length-prefixed handshake of a bidirectional data stream. Clients
+        that present a different ID are disconnected before opening TCP.
     """
     self.sock_path = sock_path
     self._host = host
@@ -334,6 +356,14 @@ class UnixToTcpProxy:
     self._connect_timeout_s = connect_timeout_s
     self._io_timeout_s = io_timeout_s
     self._name = name
+    self._allowed_rpc_cmds = (
+        frozenset(str(c).strip().lower() for c in allowed_rpc_cmds)
+        if allowed_rpc_cmds is not None
+        else None
+    )
+    self._bound_handshake_id = (
+        bound_handshake_id.strip() if bound_handshake_id is not None else None
+    )
     self._running = threading.Event()
     self._listener: Optional[socket.socket] = None
     self._accept_thread: Optional[threading.Thread] = None
@@ -409,6 +439,34 @@ class UnixToTcpProxy:
     request = _recv_line_or_eof(client_sock, _RPC_REQUEST_MAX_BYTES)
     if not request:
       return
+    if self._allowed_rpc_cmds is not None:
+      try:
+        req_obj = json.loads(request.decode('utf-8').strip())
+      except (UnicodeDecodeError, json.JSONDecodeError):
+        err = {
+            'ok': False,
+            'status': 'error',
+            'error': 'invalid_request',
+        }
+        client_sock.sendall((json.dumps(err) + '\n').encode('utf-8'))
+        return
+      if not isinstance(req_obj, dict):
+        err = {
+            'ok': False,
+            'status': 'error',
+            'error': 'invalid_request',
+        }
+        client_sock.sendall((json.dumps(err) + '\n').encode('utf-8'))
+        return
+      cmd = str(req_obj.get('cmd', req_obj.get('command', ''))).strip().lower()
+      if cmd not in self._allowed_rpc_cmds:
+        err = {
+            'ok': False,
+            'status': 'error',
+            'error': 'command_not_allowed',
+        }
+        client_sock.sendall((json.dumps(err) + '\n').encode('utf-8'))
+        return
     with self._connect_tcp() as tcp_sock:
       tcp_sock.sendall(request)
       response = _recv_line_or_eof(tcp_sock, _RPC_RESPONSE_MAX_BYTES)
@@ -425,11 +483,43 @@ class UnixToTcpProxy:
       key.data.sendall(chunk)
     return True
 
+  def _verify_bound_handshake(self, client_sock: socket.socket) -> Optional[bytes]:
+    """Reads and validates the 2-byte length-prefixed handshake against bound ID."""
+    client_sock.settimeout(self._connect_timeout_s)
+    hdr = _recv_exact(client_sock, 2)
+    if not hdr:
+      return None
+    ident_len = struct.unpack('!H', hdr)[0]
+    if ident_len == 0 or ident_len > _HANDSHAKE_ID_MAX_BYTES:
+      return None
+    raw_ident = _recv_exact(client_sock, ident_len)
+    if not raw_ident:
+      return None
+    claimed = raw_ident.decode('utf-8', errors='replace').strip()
+    if claimed != self._bound_handshake_id:
+      logger.warning(
+          'Rejected mismatched handshake ID %r on %s (expected %r)',
+          claimed,
+          self._name,
+          self._bound_handshake_id,
+      )
+      return None
+    client_sock.settimeout(self._io_timeout_s)
+    bound_bytes = self._bound_handshake_id.encode('utf-8')
+    return struct.pack('!H', len(bound_bytes)) + bound_bytes
+
   def _pump_stream(self, client_sock: socket.socket) -> None:
+    handshake_packet: Optional[bytes] = None
+    if self._bound_handshake_id is not None:
+      handshake_packet = self._verify_bound_handshake(client_sock)
+      if handshake_packet is None:
+        return
     with (
         self._connect_tcp() as tcp_sock,
         selectors.DefaultSelector() as selector,
     ):
+      if handshake_packet is not None:
+        tcp_sock.sendall(handshake_packet)
       selector.register(client_sock, selectors.EVENT_READ, tcp_sock)
       selector.register(tcp_sock, selectors.EVENT_READ, client_sock)
       while self._running.is_set():

@@ -335,11 +335,12 @@ class WiFiCapability(BaseCapability):
               f"{mgr.wpa_conf_path}:"
               "/etc/dbus-1/system.d/fi.w1.wpa_supplicant1.conf:ro"
           ),
-          f"{mgr.runtime_dir}:/dev/virtual_wifi",
           f"{bin_dir}:/dev/virtual_wifi/bin:ro",
           f"{mgr.iwlist_path}:/sbin/iwlist:ro",
           f"{mgr.iwlist_path}:/usr/sbin/iwlist:ro",
       ])
+      if hasattr(mgr, "get_container_mounts"):
+        volumes.extend(mgr.get_container_mounts(self.station_id))
     return {"privileged": True, "environment": env, "volumes": volumes}
 
   @staticmethod

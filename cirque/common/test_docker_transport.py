@@ -520,6 +520,105 @@ class TestUnixToTcpProxy(unittest.TestCase):
       ) as srv:
         self.assertIsNotNone(srv)
 
+  def test_proxy_allowed_rpc_cmds_and_bound_handshake_id(self):
+    """UnixToTcpProxy enforces allowed_rpc_cmds and bound_handshake_id."""
+    import json
+    import struct
+
+    # Start a simple TCP echo server for RPC & stream tests.
+    tcp_srv = docker_transport.bind_tcp_listener('127.0.0.1', 0)
+    self.addCleanup(tcp_srv.close)
+    tcp_port = tcp_srv.getsockname()[1]
+    stop_evt = threading.Event()
+    received = []
+
+    def _accept_echo():
+      tcp_srv.settimeout(0.2)
+      while not stop_evt.is_set():
+        try:
+          conn, _ = tcp_srv.accept()
+        except OSError:
+          continue
+        with conn:
+          conn.settimeout(1.0)
+          data = conn.recv(4096)
+          if data:
+            received.append(data)
+            conn.sendall(data)
+
+    t = threading.Thread(target=_accept_echo, daemon=True)
+    t.start()
+    self.addCleanup(stop_evt.set)
+
+    with tempfile.TemporaryDirectory(prefix='dt_sec_') as tmp:
+      # 1. Single-RPC allowlist: rejects bad JSON, non-dict, disallowed cmd;
+      #    forwards allowed cmd.
+      ctrl_sock = os.path.join(tmp, 'ctrl.sock')
+      ctrl_proxy = docker_transport.UnixToTcpProxy(
+          ctrl_sock,
+          '127.0.0.1',
+          tcp_port,
+          allowed_rpc_cmds=frozenset({'list_aps'}),
+          name='test-ctrl-allowlist',
+      )
+      ctrl_proxy.start()
+      self.addCleanup(ctrl_proxy.stop)
+
+      def _send_rpc(raw_bytes):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+          s.settimeout(3.0)
+          s.connect(ctrl_sock)
+          s.sendall(raw_bytes)
+          return json.loads(s.makefile('r', encoding='utf-8').readline())
+
+      self.assertEqual(_send_rpc(b'not-json\n')['error'], 'invalid_request')
+      self.assertEqual(_send_rpc(b'[1, 2]\n')['error'], 'invalid_request')
+      self.assertEqual(
+          _send_rpc(b'{"cmd": "register_ap"}\n')['error'],
+          'command_not_allowed',
+      )
+      self.assertEqual(received, [])
+      ok_resp = _send_rpc(b'{"cmd": "list_aps"}\n')
+      self.assertEqual(ok_resp, {'cmd': 'list_aps'})
+      self.assertEqual(len(received), 1)
+
+      # 2. Bidirectional bound_handshake_id: rejects mismatch, zero/oversized
+      #    len, truncated EOF; forwards valid bound ID + payload.
+      data_sock = os.path.join(tmp, 'data.sock')
+      data_proxy = docker_transport.UnixToTcpProxy(
+          data_sock,
+          '127.0.0.1',
+          tcp_port,
+          bidirectional=True,
+          io_timeout_s=2.0,
+          bound_handshake_id='wifi0',
+          name='test-data-bound',
+      )
+      data_proxy.start()
+      self.addCleanup(data_proxy.stop)
+
+      for bad_payload in (
+          b'',  # immediate EOF
+          struct.pack('!H', 0),  # zero length
+          struct.pack('!H', 300),  # oversized
+          struct.pack('!H', 5) + b'wi',  # truncated ID
+          struct.pack('!H', 5) + b'wifi1',  # mismatched ID
+      ):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+          s.settimeout(2.0)
+          s.connect(data_sock)
+          if bad_payload:
+            s.sendall(bad_payload)
+          s.shutdown(socket.SHUT_WR)
+          self.assertEqual(s.recv(64), b'')
+
+      # Valid matching handshake forwards bound ID to upstream TCP server.
+      with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(2.0)
+        s.connect(data_sock)
+        s.sendall(struct.pack('!H', 5) + b'wifi0')
+        echoed = s.recv(64)
+        self.assertEqual(echoed, struct.pack('!H', 5) + b'wifi0')
 
 
 if __name__ == '__main__':

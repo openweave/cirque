@@ -1281,6 +1281,95 @@ class TestBluezDbusHardening(unittest.TestCase):
     # No injected <allow> directly under <busconfig>.
     self.assertEqual(root.findall('allow'), [])
 
+  def test_g3_bridge_remote_phy_ssrf_and_sanitized_oserror(self):
+    """bridge_remote_phy is blocked on container control.sock, allowlisted, and sanitizes OSError."""
+    import json
+    from cirque.virtual_bt.docker_hci_bridge import DockerVirtualBtManager
+
+    server = VirtualBluetoothServer(host='127.0.0.1')
+    server.start()
+    self.addCleanup(server.stop)
+    ctrl = server.create_controller(controller_id='hci0', dedicated_port=True)
+    mgr = DockerVirtualBtManager(
+        host='127.0.0.1',
+        control_port=server.control_port,
+        hci_port=server.hci_port,
+        phy_port=server.phy_port,
+    )
+    self.addCleanup(mgr.stop_all)
+    mgr.register_controller('hci0', ctrl.state.bd_addr, ctrl.dedicated_hci_port)
+
+    # 1. Start a real local TCP listener to detect SSRF connection attempts.
+    probe_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    self.addCleanup(probe_srv.close)
+    probe_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    probe_srv.bind(('127.0.0.1', 0))
+    probe_srv.listen(4)
+    probe_port = probe_srv.getsockname()[1]
+    accepted = threading.Event()
+
+    def _accept_once():
+      probe_srv.settimeout(1.0)
+      try:
+        conn, _ = probe_srv.accept()
+        accepted.set()
+        conn.close()
+      except OSError:
+        pass
+
+    t = threading.Thread(target=_accept_once, daemon=True)
+    t.start()
+
+    # Container-scoped control.sock must reject bridge_remote_phy without dialing.
+    mounts = {m.split(':')[1]: m.split(':')[0] for m in mgr.get_container_mounts('hci0')}
+    c_ctrl = mounts.get('/dev/virtual_bt/control.sock', mgr.control_sock_path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+      s.settimeout(3.0)
+      s.connect(c_ctrl)
+      req = {'cmd': 'bridge_remote_phy', 'host': '127.0.0.1', 'port': probe_port}
+      s.sendall((json.dumps(req) + '\n').encode('utf-8'))
+      resp = json.loads(s.makefile('r', encoding='utf-8').readline())
+    t.join(timeout=1.5)
+    self.assertEqual(resp.get('status'), 'error')
+    self.assertFalse(
+        accepted.is_set(),
+        'bridge_remote_phy over container control.sock opened outbound TCP connection (SSRF)',
+    )
+
+    # 2. Non-loopback host must be rejected by default allowlist without dialing.
+    ctl = VirtualBtControlClient('127.0.0.1', server.control_port)
+    for blocked_host in ('169.254.169.254', '10.0.0.1', 'metadata.google.internal'):
+      with self.assertRaises(ValueError):
+        server.connect_remote_phy(blocked_host, 80, timeout=0.5)
+      resp_blocked = ctl.bridge_remote_phy(blocked_host, 80)
+      self.assertEqual(resp_blocked.get('status'), 'error')
+
+    # 3. OSError on unreachable loopback port must return sanitized generic error,
+    #    NOT raw OS errno text like "[Errno 111] Connection refused".
+    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed_sock.bind(('127.0.0.1', 0))
+    closed_port = closed_sock.getsockname()[1]
+    closed_sock.close()
+    resp_err = ctl.bridge_remote_phy('127.0.0.1', closed_port)
+    self.assertEqual(resp_err.get('status'), 'error')
+    err_msg = str(resp_err.get('error', ''))
+    self.assertNotIn('Errno', err_msg)
+    self.assertNotIn('Connection refused', err_msg)
+
+    # 4. Explicit constructor/env allowlist permits a configured host.
+    with unittest.mock.patch.dict(
+        os.environ,
+        {'CIRQUE_VIRTUAL_BT_ALLOWED_REMOTE_PHY_HOSTS': 'peer-env.internal'},
+    ):
+      srv_allow = VirtualBluetoothServer(
+          host='127.0.0.1', allowed_remote_phy_hosts=['10.20.30.40']
+      )
+      self.assertTrue(srv_allow._is_remote_phy_host_allowed('10.20.30.40'))
+      self.assertTrue(srv_allow._is_remote_phy_host_allowed('peer-env.internal'))
+      self.assertTrue(srv_allow._is_remote_phy_host_allowed('localhost'))
+      self.assertTrue(srv_allow._is_remote_phy_host_allowed('::1'))
+      self.assertFalse(srv_allow._is_remote_phy_host_allowed('169.254.169.254'))
+
 
 if __name__ == '__main__':
   unittest.main()

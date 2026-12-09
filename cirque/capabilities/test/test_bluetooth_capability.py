@@ -317,19 +317,22 @@ class TestVirtualBluetoothControllerSystem(unittest.TestCase):
       self.assertNotIn('PSCAN', out)
       self.assertNotIn('ISCAN', out)
 
-      # Verify per-container D-Bus directory, read-only bin/ overlay, and
-      # org.bluez.conf are mounted without forcing network_mode: host.
+      # Verify per-container D-Bus directory, read-only bin/ overlay,
+      # per-container sockets, and org.bluez.conf without network_mode: host
+      # or shared runtime_dir exposure.
       rt_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.runtime_dir
       bin_dir = BlueToothCapability._SHARED_DOCKER_MANAGER.bin_dir
       self.assertIn(
           f'{rt_dir}/containers/hci0/dbus:/run/dbus',
           args0['volumes'],
       )
-      self.assertIn(f'{rt_dir}:/dev/virtual_bt', args0['volumes'])
+      self.assertNotIn(f'{rt_dir}:/dev/virtual_bt', args0['volumes'])
       self.assertIn(f'{bin_dir}:/dev/virtual_bt/bin:ro', args0['volumes'])
-      self.assertGreater(
-          args0['volumes'].index(f'{bin_dir}:/dev/virtual_bt/bin:ro'),
-          args0['volumes'].index(f'{rt_dir}:/dev/virtual_bt'),
+      self.assertTrue(
+          any(v.endswith(':/dev/virtual_bt/hci_bridge.sock') for v in args0['volumes'])
+      )
+      self.assertTrue(
+          any(v.endswith(':/dev/virtual_bt/control.sock') for v in args0['volumes'])
       )
       self.assertIn(
           f'{rt_dir}/org.bluez.conf:/etc/dbus-1/system.d/org.bluez.conf:ro',
@@ -401,9 +404,12 @@ class TestVirtualBluetoothControllerSystem(unittest.TestCase):
           ctrl.dedicated_hci_port,
       )
       mounts = manager.get_container_mounts(ctrl.state.controller_id)
-      self.assertEqual(len(mounts), 1)
+      self.assertEqual(len(mounts), 2)
       self.assertTrue(
           any('/dev/virtual_bt/hci_bridge.sock' in m for m in mounts)
+      )
+      self.assertTrue(
+          any('/dev/virtual_bt/control.sock' in m for m in mounts)
       )
 
       c_dir = os.path.join(manager.containers_dir, ctrl.state.controller_id)
@@ -1436,6 +1442,81 @@ class TestGattDiscoveryAndAttDatabase(unittest.TestCase):
         cap.disable_capability(None)
       self.assertEqual(BlueToothCapability.BLE_ADAPTS_LIST, [])
     finally:
+      BlueToothCapability.BLE_ADAPTS_LIST.clear()
+
+  def test_g2_container_bt_mount_isolation_and_allowlisted_control(self):
+    """Peer containers get isolated BT sockets; shared_hci.sock is Android-only."""
+    import json
+    import socket
+    from types import SimpleNamespace
+
+    BlueToothCapability.stop_virtual_server()
+    BlueToothCapability.BLE_ADAPTS_LIST.clear()
+    try:
+      cap_peer = BlueToothCapability(use_virtual_bt_tcp=True)
+      cap_android = BlueToothCapability(use_virtual_bt_tcp=True)
+      mgr = BlueToothCapability._SHARED_DOCKER_MANAGER
+      self.assertIsNotNone(mgr)
+
+      peer_args = cap_peer.get_docker_run_args(
+          SimpleNamespace(type='CHIPEndDevice', capabilities=[])
+      )
+      android_args = cap_android.get_docker_run_args(
+          SimpleNamespace(type='android_emulator', capabilities=[])
+      )
+      peer_vols = peer_args['volumes']
+      android_vols = android_args['volumes']
+
+      # 1. Neither peer nor Android mounts the shared runtime_dir rw.
+      self.assertNotIn(f'{mgr.runtime_dir}:/dev/virtual_bt', peer_vols)
+      self.assertNotIn(f'{mgr.runtime_dir}:/dev/virtual_bt', android_vols)
+      self.assertIn(f'{mgr.bin_dir}:/dev/virtual_bt/bin:ro', peer_vols)
+      self.assertIn(f'{mgr.bin_dir}:/dev/virtual_bt/bin:ro', android_vols)
+
+      peer_map = {v.split(':')[1]: v.split(':')[0] for v in peer_vols}
+      android_map = {v.split(':')[1]: v.split(':')[0] for v in android_vols}
+
+      # 2. shared_hci.sock is mounted ONLY for Android nodes, never for peers.
+      self.assertNotIn('/dev/virtual_bt/shared_hci.sock', peer_map)
+      self.assertEqual(
+          android_map.get('/dev/virtual_bt/shared_hci.sock'),
+          mgr.shared_hci_sock_path,
+      )
+
+      # 3. Peer gets per-container hci_bridge.sock and allowlisted control.sock.
+      c_ctrl = peer_map.get('/dev/virtual_bt/control.sock')
+      self.assertIsNotNone(c_ctrl, f'Missing per-container control.sock: {peer_vols}')
+      self.assertNotEqual(c_ctrl, mgr.control_sock_path)
+
+      def _bt_unix_rpc(sock_path, req_dict):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+          s.settimeout(3.0)
+          s.connect(sock_path)
+          s.sendall((json.dumps(req_dict) + '\n').encode('utf-8'))
+          line = s.makefile('r', encoding='utf-8').readline()
+          return json.loads(line) if line else {}
+
+      ok_resp = _bt_unix_rpc(c_ctrl, {'cmd': 'list_controllers'})
+      self.assertEqual(ok_resp.get('status'), 'ok')
+      self.assertGreaterEqual(len(ok_resp.get('controllers', [])), 2)
+
+      for priv_cmd in (
+          {'cmd': 'destroy_controller', 'controller_id': cap_android.ble_adapt},
+          {'cmd': 'reset_environment'},
+          {'cmd': 'set_rssi', 'rssi': -99},
+          {'cmd': 'bridge_remote_phy', 'host': '127.0.0.1', 'port': 9},
+      ):
+        resp = _bt_unix_rpc(c_ctrl, priv_cmd)
+        self.assertEqual(
+            resp.get('status'),
+            'error',
+            f'Privileged BT RPC allowed on container socket: {priv_cmd} -> {resp}',
+        )
+      # Controllers must still be intact.
+      after_resp = _bt_unix_rpc(c_ctrl, {'cmd': 'list_controllers'})
+      self.assertGreaterEqual(len(after_resp.get('controllers', [])), 2)
+    finally:
+      BlueToothCapability.stop_virtual_server()
       BlueToothCapability.BLE_ADAPTS_LIST.clear()
 
 
