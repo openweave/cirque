@@ -550,14 +550,19 @@ class AndroidDockerNode(DockerNode):
       ):
         image_to_use = 'cirque-android-runner:latest'
 
+    self._capabilities_released = False
     self.container = self._client.containers.run(
         image_to_use, detach=True, **kwargs
     )
     self.logger.info(
         'starting container with image %s args=%s', image_to_use, kwargs
     )
-    for capability in self.capabilities:
-      capability.enable_capability(self)
+    try:
+      for capability in self.capabilities:
+        capability.enable_capability(self)
+    except BaseException:
+      self._stop_after_failed_run()
+      raise
 
   def run_android_emulator(
       self,

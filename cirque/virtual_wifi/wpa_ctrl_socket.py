@@ -109,15 +109,19 @@ class WpaCtrlIfaceServer:
       if self._running:
         return
       self._wake_r, self._wake_w = os.pipe()
-      os.set_blocking(self._wake_r, False)
-      os.set_blocking(self._wake_w, False)
-      self._running = True
-      self._thread = threading.Thread(
-          target=self._serve_loop,
-          name='virtual-wifi-ctrl-iface',
-          daemon=True,
-      )
-      self._thread.start()
+      try:
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._serve_loop,
+            name='virtual-wifi-ctrl-iface',
+            daemon=True,
+        )
+        self._thread.start()
+      except BaseException:
+        self.stop()
+        raise
 
   def _wakeup(self) -> None:
     wake_w = self._wake_w
@@ -181,7 +185,11 @@ class WpaCtrlIfaceServer:
       thread = self._thread
       self._thread = None
       self._wakeup()
-    if thread is not None and thread is not threading.current_thread():
+    if (
+        thread is not None
+        and thread is not threading.current_thread()
+        and thread.is_alive()
+    ):
       thread.join(timeout=2.0)
     for ep in endpoints:
       self._cleanup_endpoint(ep)

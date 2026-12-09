@@ -375,14 +375,18 @@ class UnixToTcpProxy:
     self._listener = bind_unix_listener(
         self.sock_path, backlog=self._backlog, chmod_mode=_UNIX_SOCKET_MODE
     )
-    self._running.set()
-    self._accept_thread = threading.Thread(
-        target=self._accept_loop,
-        args=(self._listener,),
-        name=self._name,
-        daemon=True,
-    )
-    self._accept_thread.start()
+    try:
+      self._running.set()
+      self._accept_thread = threading.Thread(
+          target=self._accept_loop,
+          args=(self._listener,),
+          name=self._name,
+          daemon=True,
+      )
+      self._accept_thread.start()
+    except BaseException:
+      self.stop()
+      raise
 
   def stop(self) -> None:
     """Stops accepting, removes `sock_path`, and joins the accept thread.
@@ -401,9 +405,9 @@ class UnixToTcpProxy:
     # The socket file may already be gone, e.g. removed by hand.
     with contextlib.suppress(OSError):
       os.unlink(self.sock_path)
-    if self._accept_thread is not None:
-      self._accept_thread.join(timeout=_ACCEPT_THREAD_JOIN_TIMEOUT_S)
-      self._accept_thread = None
+    accept_thread, self._accept_thread = self._accept_thread, None
+    if accept_thread is not None and accept_thread.is_alive():
+      accept_thread.join(timeout=_ACCEPT_THREAD_JOIN_TIMEOUT_S)
 
   def _accept_loop(self, listener: socket.socket) -> None:
     while self._running.is_set():

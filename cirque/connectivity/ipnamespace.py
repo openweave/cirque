@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import pyroute2
 from pyroute2 import IPRoute
 import subprocess
@@ -64,18 +66,27 @@ class IpNameSpace:
 
   def open(self):
     self.netns = pyroute2.NetNS(self.namespace_name)
-    self._setup_veth_pair()
-    self._setup_ip_namespace_route()
+    try:
+      self._setup_veth_pair()
+      self._setup_ip_namespace_route()
+    except BaseException:
+      try:
+        self.close()
+      except Exception as exc:  # pylint: disable=broad-except
+        logging.getLogger(__name__).debug('Rollback failed: %s', exc)
+      raise
 
   def close(self):
-    if self.host_interface_id is not None:
-      with IPRoute() as ipr:
-        ipr.link('delete', ifname=self.host_interface_name)
-      self.host_interface_id = None
-    if self.netns is not None:
-      self.netns.close()
-      self.netns.remove()
-      self.netns = None
+    try:
+      if self.host_interface_id is not None:
+        with IPRoute() as ipr:
+          ipr.link('delete', ifname=self.host_interface_name)
+        self.host_interface_id = None
+    finally:
+      if self.netns is not None:
+        netns, self.netns = self.netns, None
+        netns.close()
+        netns.remove()
 
   def __del__(self):
     self.close()

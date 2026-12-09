@@ -665,12 +665,16 @@ class ThreadRadioSniffer:
       sock.close()
       raise
     self._sock = sock
-    self._writer = PcapWriter(self.pcap_path, dlt=DLT_IEEE802_15_4_WITHFCS)
-    self._stop.clear()
-    self._thread = threading.Thread(
-        target=self._run, name=f'thread-sniffer-{self.port}', daemon=True
-    )
-    self._thread.start()
+    try:
+      self._writer = PcapWriter(self.pcap_path, dlt=DLT_IEEE802_15_4_WITHFCS)
+      self._stop.clear()
+      self._thread = threading.Thread(
+          target=self._run, name=f'thread-sniffer-{self.port}', daemon=True
+      )
+      self._thread.start()
+    except BaseException:
+      self.stop()
+      raise
     logger.info(
         'Thread radio sniffer on %s:%d -> %s',
         OT_SIM_GROUP_ADDR,
@@ -712,7 +716,8 @@ class ThreadRadioSniffer:
     """Stops the capture thread and closes the socket and the pcap."""
     self._stop.set()
     if self._thread is not None:
-      self._thread.join(timeout=2.0)
+      if self._thread.is_alive():
+        self._thread.join(timeout=2.0)
       self._thread = None
     if self._sock is not None:
       self._sock.close()

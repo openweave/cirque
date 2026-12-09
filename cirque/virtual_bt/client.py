@@ -161,25 +161,35 @@ class H4TcpClient:
     self.host = host
     self.port = port
     self.sock = socket.create_connection((host, port), timeout=timeout)
-    self.sock.settimeout(None)
-    self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    self.parser = H4StreamParser()
-    self._lock = threading.RLock()
-    self._tx_lock = threading.Lock()
-    self._events: List[H4Packet] = []
-    self._acl_packets: List[Tuple[int, int, bytes]] = []
-    self._adv_reports: List[Dict[str, object]] = []
-    self._connections: Dict[int, Dict[str, object]] = {}
-    self._conn_generation_seq: int = 0
-    self._cv = threading.Condition(self._lock)
-    self._running = True
+    try:
+      self.sock.settimeout(None)
+      self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+      self.parser = H4StreamParser()
+      self._lock = threading.RLock()
+      self._tx_lock = threading.Lock()
+      self._events: List[H4Packet] = []
+      self._acl_packets: List[Tuple[int, int, bytes]] = []
+      self._adv_reports: List[Dict[str, object]] = []
+      self._connections: Dict[int, Dict[str, object]] = {}
+      self._conn_generation_seq: int = 0
+      self._cv = threading.Condition(self._lock)
+      self._running = True
 
-    if bind_controller_id:
-      with self._tx_lock:
-        self.sock.sendall(f'BIND {bind_controller_id}\n'.encode('utf-8'))
+      if bind_controller_id:
+        with self._tx_lock:
+          self.sock.sendall(f'BIND {bind_controller_id}\n'.encode('utf-8'))
 
-    self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
-    self._rx_thread.start()
+      self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
+      self._rx_thread.start()
+    except BaseException:
+      # The object is never returned to the caller, so release the socket
+      # here; close() is not used because it needs fields set above.
+      self._running = False
+      try:
+        self.sock.close()
+      except OSError as exc:
+        logger.debug('Error closing client socket after failed init: %s', exc)
+      raise
 
   def close(self) -> None:
     self._running = False

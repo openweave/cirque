@@ -13,10 +13,13 @@
 # limitations under the License.
 
 from threading import Lock
+import logging
 import subprocess
 import ipaddress
 
 from pyroute2 import IPRoute
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class EthBridge:
@@ -43,23 +46,44 @@ class EthBridge:
     self.ns_id = 0
 
   def open(self):
-    with IPRoute() as ipr:
-      ipr.link('add', ifname=self.bridge_name, kind='bridge')
-      self.bridge_link_id = ipr.link_lookup(ifname=self.bridge_name)[0]
-      print(self.bridge_link_id)
-      ipr.addr(
-          'add',
-          index=self.bridge_link_id,
-          address=str(self.ipv4_addr),
-          prefixlen=self.ipv4_network.prefixlen)
-      ipr.addr(
-          'add',
-          index=self.bridge_link_id,
-          address=str(self.ipv6_addr),
-          prefixlen=self.ipv6_network.prefixlen)
-      EthBridge.manage_nat_rule(self.ipv4_network, action='add')
-      EthBridge.manage_nat_rule(self.ipv6_network, action='add')
-      ipr.link('set', index=self.bridge_link_id, state='up')
+    link_added = False
+    nat_added = []
+    try:
+      with IPRoute() as ipr:
+        ipr.link('add', ifname=self.bridge_name, kind='bridge')
+        link_added = True
+        self.bridge_link_id = ipr.link_lookup(ifname=self.bridge_name)[0]
+        print(self.bridge_link_id)
+        ipr.addr(
+            'add',
+            index=self.bridge_link_id,
+            address=str(self.ipv4_addr),
+            prefixlen=self.ipv4_network.prefixlen)
+        ipr.addr(
+            'add',
+            index=self.bridge_link_id,
+            address=str(self.ipv6_addr),
+            prefixlen=self.ipv6_network.prefixlen)
+        for network in (self.ipv4_network, self.ipv6_network):
+          EthBridge.manage_nat_rule(network, action='add')
+          nat_added.append(network)
+        ipr.link('set', index=self.bridge_link_id, state='up')
+    except BaseException:
+      # Undo only what this call created; a pre-existing bridge with the
+      # same name (link add failed) is left untouched.
+      for network in reversed(nat_added):
+        try:
+          EthBridge.manage_nat_rule(network, action='del')
+        except Exception as exc:  # pylint: disable=broad-except
+          _LOGGER.debug('NAT rule rollback failed: %s', exc)
+      if link_added:
+        try:
+          with IPRoute() as ipr:
+            ipr.link('delete', ifname=self.bridge_name)
+        except Exception as exc:  # pylint: disable=broad-except
+          _LOGGER.debug('Bridge rollback failed: %s', exc)
+        self.bridge_link_id = None
+      raise
 
   def get_new_device_addr(self):
     with self.__addr_mtx:

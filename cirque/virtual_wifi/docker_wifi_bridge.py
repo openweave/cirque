@@ -39,7 +39,7 @@ import struct
 import tempfile
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from cirque.common.docker_transport import (
     UnixToTcpProxy,
@@ -55,6 +55,9 @@ from cirque.virtual_wifi.server import (
 from cirque.virtual_wifi.wpa2_supplicant_sm import Wpa2SupplicantStateMachine
 
 logger = logging.getLogger('VirtualWiFiDockerBridge')
+
+# Marks a dict key that was absent before a rollback snapshot.
+_UNSET = object()
 
 _IFACE_NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,15}$')
 _MAC_ADDR_RE = re.compile(r'^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$')
@@ -249,31 +252,40 @@ class VirtualDhcpServer:
     return self._ready_event.wait(timeout=timeout)
 
   def start(self) -> None:
-    with self._lock:
-      if self._running:
-        return
-      # SIMULATION-DISCLOSURE: The dhcp_server is a privileged infrastructure
-      # pseudo-station running on the distribution system (DS) side of the AP.
-      # It is pre-marked as completed to allow DHCP relaying over the virtual
-      # switch before client stations authenticate. Regular wireless client
-      # stations cannot bypass the WPA2 4-way handshake, and any unauthenticated
-      # data frame from client station IDs is dropped by the L2 port security gate.
-      if self.server is not None:
-        self.server.register_station(
-            self.station_id,
-            is_ap_bridge=True,
-            ap_id=self.ap_id or None,
-            is_non_learning=True,
+    registered = False
+    try:
+      with self._lock:
+        if self._running:
+          return
+        # SIMULATION-DISCLOSURE: The dhcp_server is a privileged infrastructure
+        # pseudo-station running on the distribution system (DS) side of the
+        # AP. It is pre-marked as completed to allow DHCP relaying over the
+        # virtual switch before client stations authenticate. Regular wireless
+        # client stations cannot bypass the WPA2 4-way handshake, and any
+        # unauthenticated data frame from client station IDs is dropped by the
+        # L2 port security gate.
+        if self.server is not None:
+          self.server.register_station(
+              self.station_id,
+              is_ap_bridge=True,
+              ap_id=self.ap_id or None,
+              is_non_learning=True,
+          )
+        registered = True
+        self._running = True
+        self._stop_event.clear()
+        self._ready_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f'vwifi-dhcp-{self.ap_id or "default"}',
+            daemon=True,
         )
-      self._running = True
-      self._stop_event.clear()
-      self._ready_event.clear()
-      self._thread = threading.Thread(
-          target=self._run_loop,
-          name=f'vwifi-dhcp-{self.ap_id or "default"}',
-          daemon=True,
-      )
-      self._thread.start()
+        self._thread.start()
+    except BaseException:
+      # A failed register_station() left nothing to undo.
+      if registered:
+        self.stop()
+      raise
 
   def stop(self) -> None:
     with self._lock:
@@ -292,7 +304,11 @@ class VirtualDhcpServer:
         sock.close()
       except OSError as exc:
         logger.debug('Socket close ignored: %s', exc)
-    if thread is not None and thread is not threading.current_thread():
+    if (
+        thread is not None
+        and thread is not threading.current_thread()
+        and thread.is_alive()
+    ):
       thread.join(timeout=2.0)
     if self.server is not None:
       self.server.unregister_station(self.station_id)
@@ -810,35 +826,44 @@ class VirtualRaServer:
     return self._ready_event.wait(timeout=timeout)
 
   def start(self) -> None:
-    with self._lock:
-      if self._running:
-        return
-      # SIMULATION-DISCLOSURE: ra_server is an AP-side infrastructure pseudo-station
-      # running on the distribution system (DS). It is pre-marked as completed to allow
-      # IPv6 router advertisements across the virtual switch.
-      if self.server is not None:
-        self.server.register_station(
-            self.station_id,
-            is_ap_bridge=True,
-            ap_id=self.ap_id or None,
-            is_non_learning=True,
+    registered = False
+    try:
+      with self._lock:
+        if self._running:
+          return
+        # SIMULATION-DISCLOSURE: ra_server is an AP-side infrastructure
+        # pseudo-station running on the distribution system (DS). It is
+        # pre-marked as completed to allow IPv6 router advertisements across
+        # the virtual switch.
+        if self.server is not None:
+          self.server.register_station(
+              self.station_id,
+              is_ap_bridge=True,
+              ap_id=self.ap_id or None,
+              is_non_learning=True,
+          )
+        registered = True
+        self._running = True
+        self._stop_event.clear()
+        self._ready_event.clear()
+        suffix = self.ap_id or 'default'
+        self._rx_thread = threading.Thread(
+            target=self._run_rx_loop,
+            name=f'vwifi-ra-{suffix}-rx',
+            daemon=True,
         )
-      self._running = True
-      self._stop_event.clear()
-      self._ready_event.clear()
-      suffix = self.ap_id or 'default'
-      self._rx_thread = threading.Thread(
-          target=self._run_rx_loop,
-          name=f'vwifi-ra-{suffix}-rx',
-          daemon=True,
-      )
-      self._tx_thread = threading.Thread(
-          target=self._run_periodic_tx,
-          name=f'vwifi-ra-{suffix}-tx',
-          daemon=True,
-      )
-      self._rx_thread.start()
-      self._tx_thread.start()
+        self._tx_thread = threading.Thread(
+            target=self._run_periodic_tx,
+            name=f'vwifi-ra-{suffix}-tx',
+            daemon=True,
+        )
+        self._rx_thread.start()
+        self._tx_thread.start()
+    except BaseException:
+      # A failed register_station() left nothing to undo.
+      if registered:
+        self.stop()
+      raise
 
   def stop(self) -> None:
     with self._lock:
@@ -861,7 +886,7 @@ class VirtualRaServer:
         logger.debug('Socket close ignored: %s', exc)
     cur = threading.current_thread()
     for t in (rx_t, tx_t):
-      if t is not None and t is not cur:
+      if t is not None and t is not cur and t.is_alive():
         t.join(timeout=2.0)
     if self.server is not None:
       self.server.unregister_station(self.station_id)
@@ -1157,83 +1182,98 @@ class DockerVirtualWiFiManager:
         runtime_dir = tempfile.mkdtemp(prefix='cirque_virtual_wifi_')
         self._owns_runtime_dir = True
     self.server = server
-    self.host = server.host
-    self.control_port = server.control_port
-    self.mgmt_port = server.mgmt_port
-    self.data_port = server.data_port
     self.runtime_dir = runtime_dir
-    self.containers_dir = os.path.join(runtime_dir, 'containers')
-    self.bin_dir = os.path.join(runtime_dir, 'bin')
-    self.control_sock_path = os.path.join(runtime_dir, 'control.sock')
-    self.data_sock_path = os.path.join(runtime_dir, 'data.sock')
-    self.wpa_conf_path = os.path.join(runtime_dir, 'fi.w1.wpa_supplicant1.conf')
-    self.l2_agent_path = os.path.join(self.bin_dir, 'vwifi_l2_agent.py')
-    self.iwlist_path = os.path.join(self.bin_dir, 'iwlist')
-    self.wpa_cli_path = os.path.join(self.bin_dir, 'wpa_cli')
-    self.dhcp_server = VirtualDhcpServer(
-        server_host=self.host,
-        data_port=self.data_port,
-        server=self.server,
-        server_ip='10.0.1.1',
-        server_mac='02:00:00:00:01:01',
-        start_ip=20,
-    )
-    self.ra_server = VirtualRaServer(
-        server_host=self.host,
-        data_port=self.data_port,
-        server=self.server,
-        ap_mac='02:00:00:00:01:01',
-        prefix='fd11:22::',
-        prefix_len=64,
-    )
-    self._lock = threading.RLock()
-    self._primary_ap_id: Optional[str] = None
-    self._dhcp_servers: Dict[str, VirtualDhcpServer] = {}
-    self._ra_servers: Dict[str, VirtualRaServer] = {}
-    self._station_nodes: Dict[str, object] = {}
-    self._station_ips: Dict[str, Tuple[str, str]] = {}
-    self._station_indices: Dict[str, int] = {}
-    self._station_is_ap: Dict[str, bool] = {}
-    self._station_last_l3: Dict[str, Tuple[str, str]] = {}
-    self._pending_l3_flush: Set[str] = set()
-    self._l3_disconnect_gen: Dict[str, int] = {}
-    self._ap_leases: Dict[Tuple[str, str], Tuple[str, str]] = {}
-    self._deferred_auto_connect: Dict[str, Dict[str, object]] = {}
-    self._extra_wpa_dirs: List[str] = []
-    self._tmp_wpa_dirs: Dict[str, str] = {}
-    self._station_data_proxies: Dict[str, UnixToTcpProxy] = {}
-    self._station_control_proxies: Dict[str, UnixToTcpProxy] = {}
-    self._tmp_sock_dirs: Dict[str, str] = {}
-    self._extra_sock_dirs: List[str] = []
-    self._station_state_callbacks: List[
-        Callable[[str, str, Dict[str, object]], None]
-    ] = []
-    if hasattr(self.server, 'add_ap_registered_callback'):
-      self.server.add_ap_registered_callback(self._on_ap_registered)
-    if hasattr(self.server, 'add_ap_unregistered_callback'):
-      self.server.add_ap_unregistered_callback(self._on_ap_unregistered)
-    self._control_proxy = UnixToTcpProxy(
-        self.control_sock_path,
-        self.host,
-        self.control_port,
-        backlog=32,
-        name='vwifi-unix-ctrl',
-    )
-    self._data_proxy = UnixToTcpProxy(
-        self.data_sock_path,
-        self.host,
-        self.data_port,
-        bidirectional=True,
-        io_timeout_s=None,
-        backlog=32,
-        name='vwifi-unix-data',
-    )
-    self._ensure_support_files()
-    self._control_proxy.start()
+    self._control_proxy: Optional[UnixToTcpProxy] = None
+    self._data_proxy: Optional[UnixToTcpProxy] = None
     try:
+      self.host = server.host
+      self.control_port = server.control_port
+      self.mgmt_port = server.mgmt_port
+      self.data_port = server.data_port
+      self.containers_dir = os.path.join(runtime_dir, 'containers')
+      self.bin_dir = os.path.join(runtime_dir, 'bin')
+      self.control_sock_path = os.path.join(runtime_dir, 'control.sock')
+      self.data_sock_path = os.path.join(runtime_dir, 'data.sock')
+      self.wpa_conf_path = os.path.join(
+          runtime_dir, 'fi.w1.wpa_supplicant1.conf'
+      )
+      self.l2_agent_path = os.path.join(self.bin_dir, 'vwifi_l2_agent.py')
+      self.iwlist_path = os.path.join(self.bin_dir, 'iwlist')
+      self.wpa_cli_path = os.path.join(self.bin_dir, 'wpa_cli')
+      self.dhcp_server = VirtualDhcpServer(
+          server_host=self.host,
+          data_port=self.data_port,
+          server=self.server,
+          server_ip='10.0.1.1',
+          server_mac='02:00:00:00:01:01',
+          start_ip=20,
+      )
+      self.ra_server = VirtualRaServer(
+          server_host=self.host,
+          data_port=self.data_port,
+          server=self.server,
+          ap_mac='02:00:00:00:01:01',
+          prefix='fd11:22::',
+          prefix_len=64,
+      )
+      self._lock = threading.RLock()
+      self._primary_ap_id: Optional[str] = None
+      self._dhcp_servers: Dict[str, VirtualDhcpServer] = {}
+      self._ra_servers: Dict[str, VirtualRaServer] = {}
+      self._station_nodes: Dict[str, object] = {}
+      self._station_ips: Dict[str, Tuple[str, str]] = {}
+      self._station_indices: Dict[str, int] = {}
+      self._station_is_ap: Dict[str, bool] = {}
+      self._station_last_l3: Dict[str, Tuple[str, str]] = {}
+      self._pending_l3_flush: Set[str] = set()
+      self._l3_disconnect_gen: Dict[str, int] = {}
+      self._ap_leases: Dict[Tuple[str, str], Tuple[str, str]] = {}
+      self._deferred_auto_connect: Dict[str, Dict[str, object]] = {}
+      self._extra_wpa_dirs: List[str] = []
+      self._tmp_wpa_dirs: Dict[str, str] = {}
+      self._station_data_proxies: Dict[str, UnixToTcpProxy] = {}
+      self._station_control_proxies: Dict[str, UnixToTcpProxy] = {}
+      self._tmp_sock_dirs: Dict[str, str] = {}
+      self._extra_sock_dirs: List[str] = []
+      self._station_state_callbacks: List[
+          Callable[[str, str, Dict[str, object]], None]
+      ] = []
+      if hasattr(self.server, 'add_ap_registered_callback'):
+        self.server.add_ap_registered_callback(self._on_ap_registered)
+      if hasattr(self.server, 'add_ap_unregistered_callback'):
+        self.server.add_ap_unregistered_callback(self._on_ap_unregistered)
+      self._control_proxy = UnixToTcpProxy(
+          self.control_sock_path,
+          self.host,
+          self.control_port,
+          backlog=32,
+          name='vwifi-unix-ctrl',
+      )
+      self._data_proxy = UnixToTcpProxy(
+          self.data_sock_path,
+          self.host,
+          self.data_port,
+          bidirectional=True,
+          io_timeout_s=None,
+          backlog=32,
+          name='vwifi-unix-data',
+      )
+      self._ensure_support_files()
+      self._control_proxy.start()
       self._data_proxy.start()
     except BaseException:
-      self._control_proxy.stop()
+      # Undo only what this call set up; the shared server keeps running.
+      if hasattr(self.server, 'remove_ap_registered_callback'):
+        self.server.remove_ap_registered_callback(self._on_ap_registered)
+      if hasattr(self.server, 'remove_ap_unregistered_callback'):
+        self.server.remove_ap_unregistered_callback(self._on_ap_unregistered)
+      for proxy in (self._data_proxy, self._control_proxy):
+        if proxy is None:
+          continue
+        try:
+          proxy.stop()
+        except Exception as exc:  # pylint: disable=broad-except
+          logger.debug('Proxy rollback failed: %s', exc)
       if self._owns_runtime_dir:
         shutil.rmtree(self.runtime_dir, ignore_errors=True)
       raise
@@ -1587,14 +1627,34 @@ class DockerVirtualWiFiManager:
     )
     ra.configure(ap_id=ap_id, ap_mac=bssid, prefix=v6_pfx)
     if start_if_running and getattr(self.server, '_running', False):
-      dhcp.start()
-      if start_ra:
-        ra.start()
+      self._start_ap_services(dhcp, ra, start_ra=start_ra)
       if wait_ready:
         dhcp.wait_ready(timeout=2.0)
         if start_ra:
           ra.wait_ready(timeout=2.0)
     return dhcp, ra
+
+  def _start_ap_services(
+      self,
+      dhcp: VirtualDhcpServer,
+      ra: VirtualRaServer,
+      *,
+      start_ra: bool = True,
+  ) -> None:
+    """Starts an AP's DHCP and RA servers; stops DHCP again if RA fails."""
+    dhcp_was_running = getattr(dhcp, '_running', False)
+    dhcp.start()
+    if not start_ra:
+      return
+    try:
+      ra.start()
+    except BaseException:
+      if not dhcp_was_running:
+        try:
+          dhcp.stop()
+        except Exception as exc:  # pylint: disable=broad-except
+          logger.debug('DHCP rollback failed: %s', exc)
+      raise
 
   def _on_ap_unregistered(self, ap_id: str) -> None:
     """Stops per-AP DHCP and RA servers when an AP is unregistered."""
@@ -1638,8 +1698,7 @@ class DockerVirtualWiFiManager:
     )
     if services is not None:
       dhcp, ra = services
-      dhcp.start()
-      ra.start()
+      self._start_ap_services(dhcp, ra)
 
   def register_station(
       self,
@@ -1649,6 +1708,15 @@ class DockerVirtualWiFiManager:
   ) -> Tuple[str, str, str]:
     """Allocates MAC, IPv4, and IPv6 addresses for a virtual Wi-Fi interface."""
     with self._lock:
+      # Snapshot so a failed registration restores, never drops, prior state.
+      prev_state = [
+          (table, table.get(station_id, _UNSET))
+          for table in (
+              self._station_indices,
+              self._station_ips,
+              self._station_is_ap,
+          )
+      ]
       self._station_indices[station_id] = idx
       if is_ap:
         mac = f'02:00:00:00:01:{idx + 1:02x}'
@@ -1661,20 +1729,66 @@ class DockerVirtualWiFiManager:
         ipv6 = ''
       self._station_ips[station_id] = (ipv4, ipv6)
       self._station_is_ap[station_id] = is_ap
-    if is_ap:
-      self.dhcp_server.start()
-      self.ra_server.start()
-    else:
-      self.dhcp_server.reserve_lease(mac, ipv4)
-    self.server.register_station(
-        station_id=station_id,
-        ifname='wlan0',
-        mac_addr=mac,
-        ipv4_addr=ipv4,
-        ipv6_addr=ipv6,
-        is_ap_bridge=is_ap,
-    )
+    dhcp_was_running = getattr(self.dhcp_server, '_running', False)
+    ra_was_running = getattr(self.ra_server, '_running', False)
+    prev_lease = None if is_ap else self.dhcp_server.get_lease(mac)
+    try:
+      if is_ap:
+        self.dhcp_server.start()
+        self.ra_server.start()
+      else:
+        self.dhcp_server.reserve_lease(mac, ipv4)
+      self.server.register_station(
+          station_id=station_id,
+          ifname='wlan0',
+          mac_addr=mac,
+          ipv4_addr=ipv4,
+          ipv6_addr=ipv6,
+          is_ap_bridge=is_ap,
+      )
+    except BaseException:
+      if is_ap:
+        # Stop only the shared services this call started.
+        for svc, was_running in (
+            (self.ra_server, ra_was_running),
+            (self.dhcp_server, dhcp_was_running),
+        ):
+          if was_running:
+            continue
+          try:
+            svc.stop()
+          except Exception as exc:  # pylint: disable=broad-except
+            logger.debug('Service rollback failed: %s', exc)
+      self._rollback_register_station(
+          station_id, prev_state, mac=mac, prev_lease=prev_lease, is_ap=is_ap
+      )
+      raise
     return mac, ipv4, ipv6
+
+  def _rollback_register_station(
+      self,
+      station_id: str,
+      prev_state: List[Tuple[Dict[str, Any], Any]],
+      *,
+      mac: str,
+      prev_lease: Optional[str],
+      is_ap: bool,
+  ) -> None:
+    """Restores station tables and, for a client, the lease of `mac`."""
+    if not is_ap:
+      try:
+        if prev_lease is None:
+          self.dhcp_server.release_lease(mac)
+        else:
+          self.dhcp_server.reserve_lease(mac, prev_lease)
+      except Exception as exc:  # pylint: disable=broad-except
+        logger.debug('Lease rollback failed: %s', exc)
+    with self._lock:
+      for table, value in prev_state:
+        if value is _UNSET:
+          table.pop(station_id, None)
+        else:
+          table[station_id] = value
 
   def setup_container_interface(
       self,

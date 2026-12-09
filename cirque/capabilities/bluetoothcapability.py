@@ -80,25 +80,48 @@ class BlueToothCapability(BaseCapability):
     )
     with cls._SHARED_LOCK:
       if cls._SHARED_VIRTUAL_SERVER is None:
-        cls._SHARED_VIRTUAL_SERVER = VirtualBluetoothServer(
-            host=host,
-            control_port=control_port,
-            hci_port=hci_port,
-            phy_port=phy_port,
-            pcap_dir=resolved_pcap_dir,
-        )
-        cls._SHARED_VIRTUAL_SERVER.start()
-        manager_host = '127.0.0.1' if host in ('0.0.0.0', '') else host
-        cls._SHARED_DOCKER_MANAGER = DockerVirtualBtManager(
-            host=manager_host,
-            control_port=cls._SHARED_VIRTUAL_SERVER.control_port,
-            hci_port=cls._SHARED_VIRTUAL_SERVER.hci_port,
-            phy_port=cls._SHARED_VIRTUAL_SERVER.phy_port,
-        )
-        cls._SHARED_BLUEZ_DBUS = BluezDbusVirtualService(
-            cls._SHARED_DOCKER_MANAGER
-        )
-        cls._SHARED_BLUEZ_DBUS.start()
+        server = docker_mgr = bluez_dbus = None
+        try:
+          server = VirtualBluetoothServer(
+              host=host,
+              control_port=control_port,
+              hci_port=hci_port,
+              phy_port=phy_port,
+              pcap_dir=resolved_pcap_dir,
+          )
+          server.start()
+          manager_host = '127.0.0.1' if host in ('0.0.0.0', '') else host
+          docker_mgr = DockerVirtualBtManager(
+              host=manager_host,
+              control_port=server.control_port,
+              hci_port=server.hci_port,
+              phy_port=server.phy_port,
+          )
+          bluez_dbus = BluezDbusVirtualService(docker_mgr)
+          bluez_dbus.start()
+        except BaseException:
+          # Publish the singleton only once fully started, and stop whatever
+          # this call started so later calls never reuse a half-started one.
+          log = CirqueLog.get_cirque_logger('bluetooth')
+          if bluez_dbus is not None:
+            try:
+              bluez_dbus.stop()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+              log.debug('Rollback bluez_dbus.stop failed: %s', exc)
+          if docker_mgr is not None:
+            try:
+              docker_mgr.stop_all()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+              log.debug('Rollback docker_mgr.stop_all failed: %s', exc)
+          if server is not None:
+            try:
+              server.stop()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+              log.debug('Rollback server.stop failed: %s', exc)
+          raise
+        cls._SHARED_VIRTUAL_SERVER = server
+        cls._SHARED_DOCKER_MANAGER = docker_mgr
+        cls._SHARED_BLUEZ_DBUS = bluez_dbus
         if not cls._ATEXIT_REGISTERED:
           # The shared service owns a dbus-daemon child process. Stop it when
           # the interpreter exits so callers that never call
@@ -206,6 +229,7 @@ class BlueToothCapability(BaseCapability):
     }
 
   def _setup_virtual_bt_controller(self):
+    server_was_running = BlueToothCapability._SHARED_VIRTUAL_SERVER is not None
     server = self.get_or_start_virtual_server(
         host=self.virtual_bt_host,
         control_port=self.control_port,
@@ -222,26 +246,38 @@ class BlueToothCapability(BaseCapability):
     self.ble_adapt_id = idx
     self.ble_adapt = f'hci{idx}'
     BlueToothCapability.BLE_ADAPTS_LIST.append(self.ble_adapt)
-
-    ctrl = server.create_controller(
-        controller_id=self.ble_adapt,
-        bd_addr=self.bd_addr if self.bd_addr else None,
-        dedicated_port=True,
+    # A controller that already exists under this id belongs to someone else
+    # (create_controller returns it as is); never tear it down on rollback.
+    get_controller = getattr(server, 'get_controller', None)
+    owns_controller = (
+        get_controller is None or get_controller(self.ble_adapt) is None
     )
-    self.bd_addr = ctrl.state.bd_addr
-    self.dedicated_hci_port = ctrl.dedicated_hci_port
 
-    if BlueToothCapability._SHARED_DOCKER_MANAGER is not None:
-      pty_path, _ = (
-          BlueToothCapability._SHARED_DOCKER_MANAGER.register_controller(
-              controller_id=self.ble_adapt,
-              bd_addr=self.bd_addr,
-              dedicated_hci_port=self.dedicated_hci_port,
-          )
+    try:
+      ctrl = server.create_controller(
+          controller_id=self.ble_adapt,
+          bd_addr=self.bd_addr if self.bd_addr else None,
+          dedicated_port=True,
       )
-      self.pty_device_path = pty_path
-    if BlueToothCapability._SHARED_BLUEZ_DBUS is not None:
-      BlueToothCapability._SHARED_BLUEZ_DBUS.export_adapter(self.ble_adapt)
+      self.bd_addr = ctrl.state.bd_addr
+      self.dedicated_hci_port = ctrl.dedicated_hci_port
+
+      if BlueToothCapability._SHARED_DOCKER_MANAGER is not None:
+        pty_path, _ = (
+            BlueToothCapability._SHARED_DOCKER_MANAGER.register_controller(
+                controller_id=self.ble_adapt,
+                bd_addr=self.bd_addr,
+                dedicated_hci_port=self.dedicated_hci_port,
+            )
+        )
+        self.pty_device_path = pty_path
+      if BlueToothCapability._SHARED_BLUEZ_DBUS is not None:
+        BlueToothCapability._SHARED_BLUEZ_DBUS.export_adapter(self.ble_adapt)
+    except BaseException:
+      self._rollback_virtual_bt_controller(
+          server, owns_controller, server_was_running
+      )
+      raise
 
     self.logger.info(
         'Allocated TCP VirtualBT controller %s (bd_addr=%s, control=%d, hci=%d,'
@@ -254,6 +290,32 @@ class BlueToothCapability(BaseCapability):
         self.phy_port,
         self.pty_device_path,
     )
+
+  def _rollback_virtual_bt_controller(
+      self, server, owns_controller, server_was_running
+  ):
+    """Releases what a failed _setup_virtual_bt_controller acquired."""
+    adapt = self.ble_adapt
+    if owns_controller:
+      mgr = BlueToothCapability._SHARED_DOCKER_MANAGER
+      for release in (
+          getattr(mgr, 'unregister_controller', None),
+          server.destroy_controller,
+      ):
+        if release is None:
+          continue
+        try:
+          release(adapt)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          self.logger.debug('Rollback of controller %s failed: %s', adapt, exc)
+    if adapt in BlueToothCapability.BLE_ADAPTS_LIST:
+      BlueToothCapability.BLE_ADAPTS_LIST.remove(adapt)
+    self.ble_adapt = ''
+    if not server_was_running and not BlueToothCapability.BLE_ADAPTS_LIST:
+      try:
+        BlueToothCapability.stop_virtual_server()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.debug('stop_virtual_server failed: %s', exc)
 
   def get_docker_run_args(self, docker_node):
     env = {

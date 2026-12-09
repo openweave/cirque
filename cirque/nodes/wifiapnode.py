@@ -107,40 +107,70 @@ class WiFiAPNode(DockerNode):
         self.wifi_capability.is_ap = True
         self.wifi_capability.auto_connect = True
         break
-    if self.wifi_capability is None:
-      self.wifi_capability = WiFiCapability(
-          use_virtual_wifi_tcp=use_virtual_wifi_tcp,
-          auto_connect=True,
-          is_ap=True,
-          ap_id=self.ap_id,
-          ipv4_subnet=ipv4_subnet,
-          ipv6_prefix=ipv6_prefix,
-      )
-      self.capabilities.append(self.wifi_capability)
-    if not self.ssid:
-      self.ssid = self.get_wifi_ssid()
-    if not self.password:
-      self.password = self.get_wifi_password()
-    if self.wifi_capability.use_virtual_wifi_tcp:
-      ap_state = WiFiCapability.register_virtual_ap(
-          ssid=self.ssid,
-          psk=self.password,
-          ap_id=self.ap_id,
-          frequency=self.frequency,
-          channel=self.channel,
-          signal=self.signal,
-          bssid=self.bssid,
-          ipv4_subnet=ipv4_subnet,
-          ipv4_addr=ipv4_addr,
-          ipv4_gateway=ipv4_gateway,
-          ipv6_prefix=ipv6_prefix,
-          ipv6_addr=ipv6_addr,
-          ipv6_gateway=ipv6_gateway,
-      )
-      if ap_state is not None:
-        self._apply_ap_state(ap_state)
-        if hasattr(self.wifi_capability, "bind_ap_state"):
-          self.wifi_capability.bind_ap_state(ap_state)
+    own_wifi_cap = None
+    new_ap_id = None
+    try:
+      if self.wifi_capability is None:
+        own_wifi_cap = WiFiCapability(
+            use_virtual_wifi_tcp=use_virtual_wifi_tcp,
+            auto_connect=True,
+            is_ap=True,
+            ap_id=self.ap_id,
+            ipv4_subnet=ipv4_subnet,
+            ipv6_prefix=ipv6_prefix,
+        )
+        self.wifi_capability = own_wifi_cap
+        self.capabilities.append(self.wifi_capability)
+      if not self.ssid:
+        self.ssid = self.get_wifi_ssid()
+      if not self.password:
+        self.password = self.get_wifi_password()
+      if self.wifi_capability.use_virtual_wifi_tcp:
+        known_ap_ids = self._registered_ap_ids()
+        ap_state = WiFiCapability.register_virtual_ap(
+            ssid=self.ssid,
+            psk=self.password,
+            ap_id=self.ap_id,
+            frequency=self.frequency,
+            channel=self.channel,
+            signal=self.signal,
+            bssid=self.bssid,
+            ipv4_subnet=ipv4_subnet,
+            ipv4_addr=ipv4_addr,
+            ipv4_gateway=ipv4_gateway,
+            ipv6_prefix=ipv6_prefix,
+            ipv6_addr=ipv6_addr,
+            ipv6_gateway=ipv6_gateway,
+        )
+        if ap_state is not None:
+          if ap_state.ap_id not in known_ap_ids:
+            new_ap_id = ap_state.ap_id
+          self._apply_ap_state(ap_state)
+          if hasattr(self.wifi_capability, "bind_ap_state"):
+            self.wifi_capability.bind_ap_state(ap_state)
+    except BaseException:
+      # The caller owns the capabilities it passed in; release only the AP
+      # registration and the WiFiCapability created by this constructor.
+      server = getattr(WiFiCapability, "_SHARED_VIRTUAL_SERVER", None)
+      if new_ap_id is not None and server is not None:
+        try:
+          server.unregister_ap(new_ap_id)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          self.logger.debug("unregister_ap(%s) failed: %s", new_ap_id, exc)
+      if own_wifi_cap is not None:
+        try:
+          own_wifi_cap.disable_capability(self)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          self.logger.debug("WiFiCapability rollback failed: %s", exc)
+      raise
+
+  @staticmethod
+  def _registered_ap_ids():
+    """Returns the AP ids already registered on the shared Wi-Fi server."""
+    server = getattr(WiFiCapability, "_SHARED_VIRTUAL_SERVER", None)
+    if server is None or not hasattr(server, "list_aps"):
+      return set()
+    return {getattr(ap, "ap_id", None) for ap in server.list_aps()}
 
   def _apply_ap_state(self, ap_state) -> None:
     """Stores resolved AP identity, RF, and subnet parameters from ap_state."""
@@ -204,8 +234,8 @@ class WiFiAPNode(DockerNode):
     }
 
   def stop(self):
+    self._teardown()
     if hasattr(self, "container") and self.container:
-      self._teardown()
       self.container.stop(timeout=0)
       try:
         self.container.remove(force=True)
@@ -220,6 +250,14 @@ class WiFiAPNode(DockerNode):
       kwargs.update({"name": self.container_name})
 
     super().run(**kwargs)
+    try:
+      self._start_access_point()
+    except BaseException:
+      self._stop_after_failed_run()
+      raise
+
+  def _start_access_point(self):
+    """Registers the AP or starts hostapd/dnsmasq in a started container."""
     self.logger.info("Creating WiFi AP node: %s", self.name)
     if self.wifi_capability.use_virtual_wifi_tcp:
       ap_state = WiFiCapability.register_virtual_ap(
@@ -364,6 +402,9 @@ class WiFiAPNode(DockerNode):
     self._update_hostapd_field("wpa_passphrase", self.password, "password")
 
   def _teardown(self):
+    if getattr(self, "_capabilities_released", False):
+      return
+    self._capabilities_released = True
     if not self.wifi_capability.use_virtual_wifi_tcp:
       try:
         self.logger.info("stopping hostapd...")

@@ -140,6 +140,41 @@ class CirqueHome:
       self.logger.critical('Cannot create device, type unspecified')
       return
     capabilities = []
+    device_node = None
+    try:
+      device_node = self._create_device_node(device_config, capabilities)
+      device_node.run()
+    except BaseException:
+      self._rollback_device(device_node, capabilities)
+      raise
+    if device_node.id is None:
+      self._rollback_device(device_node, capabilities)
+      return None
+    self.home['devices'][device_node.id] = device_node
+    return device_node.id
+
+  def _rollback_device(self, device_node, capabilities):
+    """Releases the node and capabilities of a device that failed to start."""
+    if device_node is not None:
+      # DockerNode.stop() disables the node's capabilities (including ones a
+      # node adds itself) exactly once, with or without a live container.
+      try:
+        device_node.stop()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning('Failed to roll back device node: %s', exc)
+      return
+    for capability in reversed(capabilities):
+      try:
+        capability.disable_capability(None)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning(
+            'Failed to roll back capability %s: %s',
+            getattr(capability, 'name', type(capability).__name__),
+            exc,
+        )
+
+  def _create_device_node(self, device_config, capabilities):
+    """Creates capabilities (appended to capabilities) and the device node."""
     device_type = device_config['type']
     base_image = device_config.get('base_image', device_type)
     self._append_docker_network_capability(device_config, capabilities)
@@ -213,10 +248,7 @@ class CirqueHome:
       device_node.wifi_psk = device_config['wifi_psk']
     elif 'psk' in device_config and device_type not in ('wifi_ap', 'APWifi'):
       device_node.wifi_psk = device_config['psk']
-    device_node.run()
-    if device_node.id is not None:
-      self.home['devices'][device_node.id] = device_node
-    return device_node.id
+    return device_node
 
   def _make_capability(self, capability, device_config):
     factory_functions = {

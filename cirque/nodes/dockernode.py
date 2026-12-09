@@ -259,6 +259,7 @@ class DockerNode:
         merge_capability_arg, capability_run_args, initial_args
     )
     merged_args = merge_capability_arg(merged_args, kwargs)
+    self._capabilities_released = False
     self.container = self._client.containers.run(
         self.image_name, detach=True, **merged_args
     )
@@ -271,21 +272,39 @@ class DockerNode:
           self.image_name,
       )
       return
-    self._install_ephemeral_udp_reuseport_guard()
-    for capability in self.capabilities:
-      capability.enable_capability(self)
+    try:
+      self._install_ephemeral_udp_reuseport_guard()
+      for capability in self.capabilities:
+        capability.enable_capability(self)
+    except BaseException:
+      self._stop_after_failed_run()
+      raise
+
+  def _stop_after_failed_run(self):
+    """Rolls back a partially started node without masking the error."""
+    try:
+      self.stop()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      self.logger.warning('Rollback of %s failed: %s', self.image_name, exc)
+
+  def _release_capabilities(self):
+    """Disables every capability once, even if no container was started."""
+    if getattr(self, '_capabilities_released', False):
+      return
+    self._capabilities_released = True
+    for capability in getattr(self, 'capabilities', []):
+      try:
+        capability.disable_capability(self)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self.logger.warning(
+            'Failed to disable capability %s: %s',
+            getattr(capability, 'name', capability.__class__.__name__),
+            exc,
+        )
 
   def stop(self):
+    self._release_capabilities()
     if hasattr(self, 'container') and self.container:
-      for capability in self.capabilities:
-        try:
-          capability.disable_capability(self)
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-          self.logger.warning(
-              'Failed to disable capability %s: %s',
-              getattr(capability, 'name', capability.__class__.__name__),
-              exc,
-          )
       stop_timeout = 0
       if (
           os.environ.get('CIRQUE_COVERAGE') == '1'

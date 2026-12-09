@@ -318,18 +318,31 @@ class VirtualBluezAdapterBridge:
       self.att_server.set_database(database)
 
   def start(self) -> None:
-    self.h4_client = H4TcpClient(self.host, self.dedicated_hci_port, bind_controller_id=self.bind_controller_id)
-    self.h4_client.reset()
-    with self._att_cv:
-      self._h4_conn_generations.clear()
-      self._retired_h4_conn_generations.clear()
-    self._running = True
-    self._poll_thread = threading.Thread(
-        target=self._poll_events_loop,
-        name=f'bluez-bridge-{self.controller_id}',
-        daemon=True,
-    )
-    self._poll_thread.start()
+    """Connects the H4 client and starts the event poll thread.
+
+    If any step raises, the H4 client and poll thread started so far are
+    released via stop() before the exception propagates.
+    """
+    try:
+      self.h4_client = H4TcpClient(
+          self.host,
+          self.dedicated_hci_port,
+          bind_controller_id=self.bind_controller_id,
+      )
+      self.h4_client.reset()
+      with self._att_cv:
+        self._h4_conn_generations.clear()
+        self._retired_h4_conn_generations.clear()
+      self._running = True
+      self._poll_thread = threading.Thread(
+          target=self._poll_events_loop,
+          name=f'bluez-bridge-{self.controller_id}',
+          daemon=True,
+      )
+      self._poll_thread.start()
+    except BaseException:
+      self.stop()
+      raise
 
   def stop(self) -> None:
     self._running = False
