@@ -217,6 +217,93 @@ def _env_to_dict(env_val: Any) -> Dict[str, str]:
   return result
 
 
+_CPP_COMMISSION_COMPLETE_RE = re.compile(
+    r'Commissioning complete for node ID\s+'
+    r'(0x[0-9a-fA-F]+|\d+)\s*:\s*([^\r\n]+)',
+    re.IGNORECASE,
+)
+_ON_COMMISSIONING_COMPLETE_CODE_RE = re.compile(
+    r'\bonCommissioningComplete\b'
+    r'(?:[^\r\n]*?\berrorCode\s*[:=]\s*|\s+for\s+nodeId\s+\S+\s*:\s*)'
+    r'(-?(?:0x[0-9a-fA-F]+|\d+))\b',
+    re.IGNORECASE,
+)
+_COMMISSION_COMPLETED_CODE_RE = re.compile(
+    r'\bCommissioning\s+completed\s+with\s+(?:code|result)\s*[:=]?\s*'
+    r'(-?(?:0x[0-9a-fA-F]+|\d+))\b',
+    re.IGNORECASE,
+)
+_COMMISSION_COMPLETED_SUCCESS_RE = re.compile(
+    r'\bCommissioning\s+completed\s+(?:with\s+success|successfully)\b',
+    re.IGNORECASE,
+)
+_BENIGN_GETCLOCK_ERROR_RE = re.compile(
+    r'GetClock_RealTimeMS\(\)\s+API:.*CHIP Error\s+0x0000006[Cc]\b'
+)
+_NONZERO_CHIP_ERROR_RE = re.compile(r'CHIP Error(?!\s+0x00000000\b)')
+
+
+def _evaluate_chiptool_commissioning_logcat(
+    logcat_out: str,
+) -> Tuple[bool, Optional[int]]:
+  """Evaluates filtered logcat lines once a completion marker is present.
+
+  Explicit completion lines (e.g. ``Commissioning complete for node ID ...:
+  success`` or ``onCommissioningComplete ...: 0``) take precedence over
+  earlier non-fatal fallback errors (such as ``GetClock_RealTimeMS``
+  ``0x0000006C``) or retried CASE handshakes that recovered before completion.
+  Bare completion markers without an explicit status/code still fail when a
+  non-zero ``CHIP Error`` is present.
+  """
+  explicit_success: Optional[bool] = None
+  has_nonzero_chip_error = False
+  for line in logcat_out.splitlines():
+    cpp_match = _CPP_COMMISSION_COMPLETE_RE.search(line)
+    if cpp_match:
+      status = cpp_match.group(2).strip()
+      if status.lower() == 'success' or (
+          not _NONZERO_CHIP_ERROR_RE.search(status)
+          and status.lower() in ('0', '0x0', '0x00000000')
+      ):
+        explicit_success = True
+      else:
+        explicit_success = False
+      continue
+
+    cb_match = _ON_COMMISSIONING_COMPLETE_CODE_RE.search(line)
+    if cb_match:
+      explicit_success = int(cb_match.group(1), 0) == 0
+      continue
+
+    code_match = _COMMISSION_COMPLETED_CODE_RE.search(line)
+    if code_match:
+      explicit_success = int(code_match.group(1), 0) == 0
+      continue
+
+    if _COMMISSION_COMPLETED_SUCCESS_RE.search(line):
+      explicit_success = True
+      continue
+
+    if _NONZERO_CHIP_ERROR_RE.search(line) and not (
+        _BENIGN_GETCLOCK_ERROR_RE.search(line)
+    ):
+      has_nonzero_chip_error = True
+
+  if explicit_success is not None:
+    success = explicit_success
+  else:
+    success = not has_nonzero_chip_error
+
+  commissioned_node_id = None
+  if success:
+    node_match = re.search(
+        r'(?:nodeId|node ID)\s+(0x[0-9a-fA-F]+|\d+)', logcat_out
+    )
+    if node_match:
+      commissioned_node_id = int(node_match.group(1), 0)
+  return success, commissioned_node_id
+
+
 class UiAutomatorHelper:
   """Pure-Python parser for Android uiautomator dump XML hierarchies."""
 
@@ -2179,15 +2266,9 @@ class AndroidDockerNode(DockerNode):
           or 'Commissioning complete' in logcat_out
           or 'Device commissioning completed' in logcat_out
       ):
-        if re.search(r'CHIP Error(?!\s+0x00000000\b)', logcat_out):
-          success = False
-          break
-        success = True
-        node_match = re.search(
-            r'(?:nodeId|node ID)\s+(0x[0-9a-fA-F]+|\d+)', logcat_out
+        success, commissioned_node_id = (
+            _evaluate_chiptool_commissioning_logcat(logcat_out)
         )
-        if node_match:
-          commissioned_node_id = int(node_match.group(1), 0)
         break
       crash_res = self.container.exec_run(
           'adb shell "logcat -d | grep -E '
