@@ -96,17 +96,16 @@ def _socket_path_from_uri(uri: str) -> Optional[str]:
 
 
 def _get_or_create_client(cache_key: tuple, factory) -> docker.DockerClient:
-  full_key = (cache_key, docker.from_env, docker.DockerClient)
   with _CACHE_LOCK:
-    cached = _CLIENT_CACHE.get(full_key)
+    cached = _CLIENT_CACHE.get(cache_key)
   if cached is not None:
     return cached  # type: ignore[return-value]
   client = factory()
   with _CACHE_LOCK:
-    existing = _CLIENT_CACHE.get(full_key)
+    existing = _CLIENT_CACHE.get(cache_key)
     if existing is not None:
       return existing  # type: ignore[return-value]
-    _CLIENT_CACHE[full_key] = client
+    _CLIENT_CACHE[cache_key] = client
   return client
 
 
@@ -155,9 +154,7 @@ def create_container_client(
   if selected == 'podman':
     explicit_podman = os.environ.get(PODMAN_SOCKET_ENV_VAR, '').strip()
     docker_host = os.environ.get('DOCKER_HOST', '').strip()
-    if explicit_podman:
-      target_url = resolve_podman_socket()
-    elif docker_host and 'podman' in docker_host.lower():
+    if not explicit_podman and docker_host and 'podman' in docker_host.lower():
       target_url = docker_host
     else:
       target_url = resolve_podman_socket()

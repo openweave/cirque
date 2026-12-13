@@ -353,7 +353,7 @@ class HomeLanGatewayTest(unittest.TestCase):
     }
 
     lan = self._make_lan('home_podman_ipv4')
-    # Setup should use a single podman unshare invocation for snooping + 3 rules.
+    # Setup should use one podman unshare invocation for snooping + 3 rules.
     self.assertEqual(len(self.subprocess_calls), 1)
     self.assertEqual(self.mock_iptable.call_count, 0)
     setup_cmd = self.subprocess_calls[0]

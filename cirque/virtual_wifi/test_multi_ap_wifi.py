@@ -983,6 +983,13 @@ class TestMultiApIntegrationPlumbing(unittest.TestCase):
       rest_service.TaskRunner.stop()
     super().tearDownClass()
 
+  def setUp(self):
+    super().setUp()
+    from cirque.common import container_runtime
+
+    container_runtime.clear_runtime_cache()
+    self.addCleanup(container_runtime.clear_runtime_cache)
+
   def tearDown(self):
     WiFiCapability.stop_virtual_server()
     WiFiCapability.WIFI_STATIONS_LIST.clear()

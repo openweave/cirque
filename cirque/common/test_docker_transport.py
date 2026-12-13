@@ -850,11 +850,45 @@ class TestUnixToTcpProxy(unittest.TestCase):
     )
     with open(conf_path, 'r', encoding='utf-8') as f:
       self.assertEqual(f.read(), xml)
+    self.assertEqual(os.stat(conf_path).st_mode & 0o777, 0o644)
 
     parent_dir = os.path.join(self.temp_dir, 'container_hci0')
     dbus_dir = os.path.join(parent_dir, 'dbus')
     docker_transport.prepare_container_dbus_dir(dbus_dir, restrict_parent=True)
     self.assertEqual(os.stat(parent_dir).st_mode & 0o777, 0o700)
+
+  def test_ensure_dbus_system_local_conf_atomic_write_and_skip_unchanged(self):
+    rt_dir = os.path.join(self.temp_dir, 'atomic_dbus')
+    conf_path = docker_transport.ensure_dbus_system_local_conf(rt_dir)
+    first_stat = os.stat(conf_path)
+    self.assertEqual(first_stat.st_mode & 0o777, 0o644)
+    self.assertEqual(os.listdir(rt_dir), ['dbus_system_local.conf'])
+
+    # Second call with identical content skips rewrite (same inode).
+    with mock.patch('os.replace', side_effect=AssertionError('rewrote file')):
+      conf_path_again = docker_transport.ensure_dbus_system_local_conf(rt_dir)
+    self.assertEqual(conf_path_again, conf_path)
+    self.assertEqual(os.stat(conf_path).st_ino, first_stat.st_ino)
+
+    # Stale content is atomically replaced with mode 0o644 and no leftover tmp.
+    with open(conf_path, 'w', encoding='utf-8') as f:
+      f.write('<stale/>')
+    os.chmod(conf_path, 0o600)
+    docker_transport.ensure_dbus_system_local_conf(rt_dir)
+    self.assertEqual(os.stat(conf_path).st_mode & 0o777, 0o644)
+    with open(conf_path, 'r', encoding='utf-8') as f:
+      self.assertEqual(
+          f.read(), docker_transport.build_dbus_system_local_conf_xml()
+      )
+    self.assertEqual(os.listdir(rt_dir), ['dbus_system_local.conf'])
+
+    # Failure during replace unlinks the temporary file cleanly.
+    with open(conf_path, 'w', encoding='utf-8') as f:
+      f.write('<stale2/>')
+    with mock.patch('os.replace', side_effect=OSError('replace failed')):
+      with self.assertRaises(OSError):
+        docker_transport.ensure_dbus_system_local_conf(rt_dir)
+    self.assertEqual(os.listdir(rt_dir), ['dbus_system_local.conf'])
 
 
 if __name__ == '__main__':

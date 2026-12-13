@@ -441,6 +441,10 @@ class TestCirqueGrpcService(unittest.TestCase):
     self.assertEqual(cfg['docker_network'], 'internal')
 
     # Verify CirqueHome consumes every generated key cleanly.
+    from cirque.common import container_runtime
+
+    container_runtime.clear_runtime_cache()
+    self.addCleanup(container_runtime.clear_runtime_cache)
     with mock.patch('docker.from_env', return_value=mock.MagicMock()):
       home = CirqueHome(home_id='grpc_aligned_home')
     self.addCleanup(home.destroy_home)

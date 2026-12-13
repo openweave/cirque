@@ -16,6 +16,7 @@
 import ipaddress
 import os
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -96,13 +97,18 @@ class ContainerRuntimeTest(unittest.TestCase):
       )
 
   def test_create_container_client_modes(self):
-    fake_client = mock.MagicMock()
-    with mock.patch('docker.DockerClient', return_value=fake_client) as dc_cls:
-      self.assertIs(
-          container_runtime.create_container_client(base_url='unix:///x.sock'),
-          fake_client,
+    def _fake_docker_client(base_url=None):
+      return SimpleNamespace(source='DockerClient', base_url=base_url)
+
+    def _fake_from_env():
+      return SimpleNamespace(source='from_env', base_url=None)
+
+    with mock.patch('docker.DockerClient', side_effect=_fake_docker_client):
+      client = container_runtime.create_container_client(
+          base_url='unix:///x.sock'
       )
-      dc_cls.assert_called_once_with(base_url='unix:///x.sock')
+      self.assertEqual(client.source, 'DockerClient')
+      self.assertEqual(client.base_url, 'unix:///x.sock')
 
     with (
         mock.patch.dict(
@@ -113,11 +119,12 @@ class ContainerRuntimeTest(unittest.TestCase):
             },
             clear=True,
         ),
-        mock.patch('docker.DockerClient', return_value=fake_client) as dc_cls,
+        mock.patch('docker.DockerClient', side_effect=_fake_docker_client),
     ):
-      container_runtime.create_container_client()
-      dc_cls.assert_called_once_with(
-          base_url='unix:///run/user/999/podman/podman.sock'
+      client = container_runtime.create_container_client()
+      self.assertEqual(client.source, 'DockerClient')
+      self.assertEqual(
+          client.base_url, 'unix:///run/user/999/podman/podman.sock'
       )
 
     with (
@@ -129,34 +136,35 @@ class ContainerRuntimeTest(unittest.TestCase):
             },
             clear=True,
         ),
-        mock.patch('docker.DockerClient', return_value=fake_client) as dc_cls,
+        mock.patch('docker.DockerClient', side_effect=_fake_docker_client),
     ):
-      container_runtime.create_container_client()
-      dc_cls.assert_called_once_with(
-          base_url='unix:///tmp/custom-podman.sock'
-      )
+      client = container_runtime.create_container_client()
+      self.assertEqual(client.source, 'DockerClient')
+      self.assertEqual(client.base_url, 'unix:///tmp/custom-podman.sock')
 
-    with mock.patch('docker.from_env', return_value=fake_client) as from_env:
-      container_runtime.create_container_client(runtime='docker')
-      from_env.assert_called_once_with()
+    with mock.patch('docker.from_env', side_effect=_fake_from_env):
+      client = container_runtime.create_container_client(runtime='docker')
+      self.assertEqual(client.source, 'from_env')
 
     with self.assertRaises(ValueError):
       container_runtime.create_container_client(runtime='invalid')
 
   def test_create_container_client_auto_falls_back_to_podman(self):
-    fake_client = mock.MagicMock()
+    def _fake_docker_client(base_url=None):
+      return SimpleNamespace(source='DockerClient', base_url=base_url)
+
     with (
         mock.patch.dict(
             os.environ, {'XDG_RUNTIME_DIR': '/run/user/777'}, clear=True
         ),
         mock.patch('docker.from_env', side_effect=RuntimeError('no docker')),
         mock.patch('os.path.exists', return_value=True),
-        mock.patch('docker.DockerClient', return_value=fake_client) as dc_cls,
+        mock.patch('docker.DockerClient', side_effect=_fake_docker_client),
     ):
       res = container_runtime.create_container_client(runtime='auto')
-      self.assertIs(res, fake_client)
-      dc_cls.assert_called_once_with(
-          base_url='unix:///run/user/777/podman/podman.sock'
+      self.assertEqual(res.source, 'DockerClient')
+      self.assertEqual(
+          res.base_url, 'unix:///run/user/777/podman/podman.sock'
       )
 
     container_runtime.clear_runtime_cache()
@@ -255,13 +263,16 @@ class ContainerRuntimeTest(unittest.TestCase):
     self.assertFalse(info.is_podman)
     self.assertFalse(info.is_rootless)
 
-    # Client without .api returns cleanly and rootful client passes require_rootful_feature.
+    # Client without .api returns cleanly and rootful client passes
+    # require_rootful_feature.
     no_api_client = type('NoApi', (), {})()
     with mock.patch.dict(os.environ, {}, clear=True):
       container_runtime.require_rootful_feature('Legacy', no_api_client)
 
   def test_cirque_podman_socket_overrides_docker_host(self):
-    fake_client = mock.MagicMock()
+    def _fake_docker_client(base_url=None):
+      return SimpleNamespace(source='DockerClient', base_url=base_url)
+
     with (
         mock.patch.dict(
             os.environ,
@@ -272,13 +283,11 @@ class ContainerRuntimeTest(unittest.TestCase):
             },
             clear=True,
         ),
-        mock.patch('docker.DockerClient', return_value=fake_client) as dc_cls,
+        mock.patch('docker.DockerClient', side_effect=_fake_docker_client),
     ):
       res = container_runtime.create_container_client()
-    self.assertIs(res, fake_client)
-    dc_cls.assert_called_once_with(
-        base_url='unix:///custom/override-podman.sock'
-    )
+    self.assertEqual(res.source, 'DockerClient')
+    self.assertEqual(res.base_url, 'unix:///custom/override-podman.sock')
 
   def test_detect_runtime_run_user_skips_info_and_version(self):
     podman_client = mock.MagicMock()
@@ -488,9 +497,8 @@ class LeastPrivilegeAndPhase3Test(unittest.TestCase):
       with open(cert_file, 'w', encoding='utf-8') as f:
         f.write('cert')
       with mock.patch.dict(os.environ, {}, clear=True):
-        mount_args = MountCapability([(host_dir, '/guest')]).get_docker_run_args(
-            None
-        )
+        mount_cap = MountCapability([(host_dir, '/guest')])
+        mount_args = mount_cap.get_docker_run_args(None)
         self.assertNotIn('privileged', mount_args)
 
         weave_args = WeaveCapability(cert_file).get_docker_run_args(None)
@@ -684,6 +692,88 @@ class LeastPrivilegeAndPhase3Test(unittest.TestCase):
         docker_transport.ensure_dbus_system_local_conf(tmp)
         docker_transport.prepare_container_dbus_dir(dbus_dir)
       self.assertGreaterEqual(mock_warn.call_count, 2)
+
+  def test_dbus_system_local_conf_mounted_only_in_rootless_runtime(self):
+    rootful_client = mock.MagicMock()
+    rootful_client.api.base_url = 'http+docker://localhost'
+    rootful_client.version.return_value = {
+        'Platform': {'Name': 'Docker Engine'}
+    }
+    rootful_client.info.return_value = {'SecurityOptions': ['name=apparmor']}
+    rootful_node = SimpleNamespace(
+        _client=rootful_client, capabilities=[], type='generic'
+    )
+
+    rootless_client = mock.MagicMock()
+    rootless_client.api.base_url = 'unix:///run/user/1000/podman/podman.sock'
+    rootless_node = SimpleNamespace(
+        _client=rootless_client, capabilities=[], type='generic'
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      bt_mgr = SimpleNamespace(
+          runtime_dir=tmp,
+          bin_dir=os.path.join(tmp, 'bin'),
+          org_bluez_conf_path=os.path.join(tmp, 'org.bluez.conf'),
+          hciconfig_path=os.path.join(tmp, 'hciconfig'),
+          get_container_dbus_dir=lambda adapt: os.path.join(tmp, adapt, 'dbus'),
+      )
+      bt = BlueToothCapability.__new__(BlueToothCapability)
+      bt.use_virtual_bt_tcp = True
+      bt.ble_adapt = 'hci0'
+      bt.ble_adapt_id = 0
+      bt.virtual_bt_host = '127.0.0.1'
+      bt.control_port = 1
+      bt.hci_port = 2
+      bt.dedicated_hci_port = 3
+      bt.phy_port = 4
+      bt.bd_addr = '00:11:22:33:44:55'
+
+      wifi_mgr = SimpleNamespace(
+          runtime_dir=tmp,
+          bin_dir=os.path.join(tmp, 'bin'),
+          wpa_conf_path=os.path.join(tmp, 'wpa.conf'),
+          iwlist_path=os.path.join(tmp, 'iwlist'),
+          get_container_dbus_dir=lambda sid: os.path.join(tmp, sid, 'dbus'),
+      )
+      wifi = WiFiCapability.__new__(WiFiCapability)
+      wifi.use_virtual_wifi_tcp = True
+      wifi.virtual_wifi_host = '127.0.0.1'
+      wifi.station_id = 'wifi0'
+      wifi.mac_addr = '02:00:00:00:02:01'
+      wifi.ipv4_addr = '10.0.1.11'
+      wifi.ipv6_addr = ''
+      wifi.control_port = 1
+      wifi.mgmt_port = 2
+      wifi.data_port = 3
+      wifi.is_ap = False
+
+      with (
+          mock.patch.dict(os.environ, {}, clear=True),
+          mock.patch.object(
+              BlueToothCapability, '_SHARED_DOCKER_MANAGER', bt_mgr
+          ),
+          mock.patch.object(
+              WiFiCapability, '_SHARED_DOCKER_MANAGER', wifi_mgr
+          ),
+      ):
+        bt_rootful_vols = bt.get_docker_run_args(rootful_node)['volumes']
+        wifi_rootful_vols = wifi.get_docker_run_args(rootful_node)['volumes']
+        self.assertFalse(
+            any('/etc/dbus-1/system-local.conf' in v for v in bt_rootful_vols)
+        )
+        self.assertFalse(
+            any('/etc/dbus-1/system-local.conf' in v for v in wifi_rootful_vols)
+        )
+
+        bt_rootless_vols = bt.get_docker_run_args(rootless_node)['volumes']
+        wifi_rootless_vols = wifi.get_docker_run_args(rootless_node)['volumes']
+        expected_mount = (
+            f'{os.path.join(tmp, "dbus_system_local.conf")}:'
+            '/etc/dbus-1/system-local.conf:ro'
+        )
+        self.assertIn(expected_mount, bt_rootless_vols)
+        self.assertIn(expected_mount, wifi_rootless_vols)
 
 
 if __name__ == '__main__':

@@ -22,6 +22,7 @@ from cirque.capabilities.basecapability import BaseCapability
 from cirque.capabilities.bluetoothcapability import BlueToothCapability
 from cirque.common.cirquelog import CirqueLog
 from cirque.common.container_runtime import (
+    is_rootless_runtime,
     require_rootful_feature,
     use_privileged_containers,
 )
@@ -384,11 +385,12 @@ class WiFiCapability(BaseCapability):
       mgr = WiFiCapability._SHARED_DOCKER_MANAGER
       if bt_cap is None:
         c_dbus_dir = mgr.get_container_dbus_dir(self.station_id)
-        system_local_conf = ensure_dbus_system_local_conf(mgr.runtime_dir)
-        volumes.extend([
-            f"{c_dbus_dir}:/run/dbus",
-            f"{system_local_conf}:/etc/dbus-1/system-local.conf:ro",
-        ])
+        volumes.append(f"{c_dbus_dir}:/run/dbus")
+        if is_rootless_runtime(getattr(docker_node, "_client", None)):
+          system_local_conf = ensure_dbus_system_local_conf(mgr.runtime_dir)
+          volumes.append(
+              f"{system_local_conf}:/etc/dbus-1/system-local.conf:ro"
+          )
       is_ap_node = (
           self.is_ap or getattr(docker_node, "type", "") == "wifi_ap"
       )

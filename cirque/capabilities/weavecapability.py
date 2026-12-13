@@ -30,7 +30,11 @@ class WeaveCapability(BaseCapability):
       raise ValueError(f'Invalid Weave daemon name: {daemon!r}')
 
   def __init__(
-      self, cert_path, cert_target_path=None, daemon='nldaemon', privileged=False
+      self,
+      cert_path,
+      cert_target_path=None,
+      daemon='nldaemon',
+      privileged=False,
   ):
     # cert_path goes through the same host-path guard as MountCapability
     # and must be a regular file.

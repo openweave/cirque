@@ -24,6 +24,7 @@ import selectors
 import socket
 import struct
 import tarfile
+import tempfile
 import threading
 import time
 from typing import Collection, Optional, Union
@@ -113,12 +114,26 @@ def ensure_dbus_system_local_conf(runtime_dir: str) -> str:
   """Writes and returns a reusable `system-local.conf` under `runtime_dir`."""
   os.makedirs(runtime_dir, exist_ok=True)
   conf_path = os.path.join(runtime_dir, 'dbus_system_local.conf')
-  with open(conf_path, 'w', encoding='utf-8') as conf_file:
-    conf_file.write(build_dbus_system_local_conf_xml())
+  content = build_dbus_system_local_conf_xml()
+  with contextlib.suppress(OSError):
+    with open(conf_path, 'r', encoding='utf-8') as existing:
+      if existing.read() == content:
+        return conf_path
+  fd, tmp_path = tempfile.mkstemp(
+      dir=runtime_dir, prefix='.dbus_system_local.', suffix='.tmp'
+  )
   try:
-    os.chmod(conf_path, 0o644)
-  except OSError as exc:
-    logger.warning('Failed to chmod %s to 0644: %s', conf_path, exc)
+    with os.fdopen(fd, 'w', encoding='utf-8') as tmp_file:
+      tmp_file.write(content)
+    try:
+      os.chmod(tmp_path, 0o644)
+    except OSError as exc:
+      logger.warning('Failed to chmod %s to 0644: %s', tmp_path, exc)
+    os.replace(tmp_path, conf_path)
+  except BaseException:
+    with contextlib.suppress(OSError):
+      os.unlink(tmp_path)
+    raise
   return conf_path
 
 

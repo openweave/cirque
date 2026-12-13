@@ -357,15 +357,18 @@ class BlueToothCapability(BaseCapability):
         c_dbus_dir = mgr.get_container_dbus_dir(self.ble_adapt)
         org_bluez_conf = mgr.org_bluez_conf_path
         hciconfig_bin = mgr.hciconfig_path
-        system_local_conf = ensure_dbus_system_local_conf(mgr.runtime_dir)
         volumes.extend([
             f'{c_dbus_dir}:/run/dbus',
             f'{org_bluez_conf}:/etc/dbus-1/system.d/org.bluez.conf:ro',
-            f'{system_local_conf}:/etc/dbus-1/system-local.conf:ro',
             f'{bin_dir}:/dev/virtual_bt/bin:ro',
             f'{hciconfig_bin}:/usr/local/bin/hciconfig:ro',
             f'{hciconfig_bin}:/usr/bin/hciconfig:ro',
         ])
+        if is_rootless_runtime(getattr(docker_node, '_client', None)):
+          system_local_conf = ensure_dbus_system_local_conf(mgr.runtime_dir)
+          volumes.append(
+              f'{system_local_conf}:/etc/dbus-1/system-local.conf:ro'
+          )
         is_android_node = (
             getattr(docker_node, 'type', '')
             in ('android_emulator', 'android_device')
