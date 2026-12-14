@@ -24,6 +24,7 @@ from cirque.virtual_bt.hci_h4 import (
     H4Packet,
     H4PacketType,
     HciOpcode,
+    MAX_EXTENDED_ADV_DATA_LEN,
     MAX_SUPPORTED_ADV_SETS,
     STATUS_ONLY_HCI_OPCODES,
     VirtualControllerState,
@@ -111,16 +112,21 @@ class VirtualBluetoothController:
     with self._lock:
       random_addr = self.state.random_addr
       adv_rand_addrs = [s.random_addr for s in self.state.adv_sets.values()]
+      conn_local_addrs = [
+          str(c.get('local_bd_addr', ''))
+          for c in self.state.connections.values()
+      ]
     addrs: List[str] = []
-    if random_addr and random_addr != '00:00:00:00:00:00':
-      addrs.append(random_addr.upper())
-    for adv_rand in adv_rand_addrs:
+    bd_upper = self.state.bd_addr.upper()
+    for candidate in (random_addr, *adv_rand_addrs, *conn_local_addrs):
+      addr_upper = candidate.upper()
       if (
-          adv_rand
-          and adv_rand != '00:00:00:00:00:00'
-          and adv_rand.upper() not in addrs
+          addr_upper
+          and addr_upper != '00:00:00:00:00:00'
+          and addr_upper != bd_upper
+          and addr_upper not in addrs
       ):
-        addrs.append(adv_rand.upper())
+        addrs.append(addr_upper)
     return addrs
 
   def _unregister_unused_random_addr(self, addr: str) -> None:
@@ -132,9 +138,16 @@ class VirtualBluetoothController:
     ):
       return
     with self._lock:
-      still_used = self.state.random_addr.upper() == addr_upper or any(
-          s.random_addr.upper() == addr_upper
-          for s in self.state.adv_sets.values()
+      still_used = (
+          self.state.random_addr.upper() == addr_upper
+          or any(
+              s.random_addr.upper() == addr_upper
+              for s in self.state.adv_sets.values()
+          )
+          or any(
+              str(c.get('local_bd_addr', '')).upper() == addr_upper
+              for c in self.state.connections.values()
+          )
       )
     if not still_used:
       self.phy_hub.unregister_local_endpoint(addr_upper)
@@ -263,6 +276,11 @@ class VirtualBluetoothController:
       old_set_addrs = [
           s.random_addr for s in self.state.adv_sets.values() if s.random_addr
       ]
+      old_conn_addrs = [
+          str(c.get('local_bd_addr', ''))
+          for c in self.state.connections.values()
+          if c.get('local_bd_addr')
+      ]
       self.state.random_addr = ''
       self.state.adv_sets.clear()
       self.state.adv_enabled = False
@@ -274,9 +292,7 @@ class VirtualBluetoothController:
       self._peer_to_handle.clear()
       self._acl_rx_reassembly.clear()
       self._next_handle = 0x0040
-    if old_rand:
-      self._unregister_unused_random_addr(old_rand)
-    for addr in old_set_addrs:
+    for addr in {a for a in (old_rand, *old_set_addrs, *old_conn_addrs) if a}:
       self._unregister_unused_random_addr(addr)
 
   def _handle_info_or_baseband_command(
@@ -338,6 +354,31 @@ class VirtualBluetoothController:
     self.state.adv_sets[handle] = adv_set
     return adv_set
 
+  def _update_extended_adv_buffer(
+      self, handle: int, op: int, chunk: bytes, attr_name: str
+  ) -> int:
+    """Updates adv_data or scan_rsp_data on handle with length validation."""
+    with self._lock:
+      existing = self.state.adv_sets.get(handle)
+      base = getattr(existing, attr_name) if existing is not None else b''
+      if op in (0x01, 0x03):
+        new_data = chunk
+      elif op in (0x00, 0x02):
+        new_data = base + chunk
+      elif op == 0x04:
+        new_data = base
+      else:
+        return 0x12
+      if len(new_data) > MAX_EXTENDED_ADV_DATA_LEN:
+        return 0x07
+      adv_set = self._get_or_create_adv_set(handle)
+      if adv_set is None:
+        return 0x07
+      setattr(adv_set, attr_name, new_data)
+      if handle == 0:
+        setattr(self.state, attr_name, new_data)
+      return 0x00
+
   def _handle_le_adv_or_scan_command(self, opcode: int, params: bytes) -> bool:
     """Handles LE advertising and scanning configuration HCI opcodes."""
     if opcode == HciOpcode.LE_SET_RANDOM_ADDRESS and len(params) >= 6:
@@ -354,18 +395,22 @@ class VirtualBluetoothController:
         return True
       handle = params[0]
       new_rand = bdaddr_bytes_to_str(params[1:7]).upper()
-      old_rand = ''
+      old_addrs: List[str] = []
       with self._lock:
         adv_set = self._get_or_create_adv_set(handle)
         if adv_set is not None:
-          old_rand = adv_set.random_addr.upper()
+          if adv_set.random_addr:
+            old_addrs.append(adv_set.random_addr.upper())
+          if handle == 0 and self.state.random_addr:
+            old_addrs.append(self.state.random_addr.upper())
           adv_set.random_addr = new_rand
           if handle == 0:
             self.state.random_addr = new_rand
       if adv_set is None:
         self.emit_h4(build_command_complete_event(opcode, 0x07))
         return True
-      self._unregister_unused_random_addr(old_rand)
+      for old_addr in set(old_addrs):
+        self._unregister_unused_random_addr(old_addr)
       if new_rand and new_rand != '00:00:00:00:00:00':
         self.phy_hub.register_local_endpoint(new_rand, self.on_phy_frame)
     elif opcode == HciOpcode.LE_SET_ADVERTISING_PARAMETERS:
@@ -416,18 +461,13 @@ class VirtualBluetoothController:
           params[2],
           params[3],
       )
-      chunk = params[4 : 4 + min(data_len, len(params) - 4)]
-      with self._lock:
-        adv_set = self._get_or_create_adv_set(handle)
-        if adv_set is not None:
-          if op in (0x01, 0x03):
-            adv_set.adv_data = chunk
-          elif op in (0x00, 0x02):
-            adv_set.adv_data += chunk
-          if handle == 0:
-            self.state.adv_data = adv_set.adv_data
-      if adv_set is None:
+      if data_len > MAX_EXTENDED_ADV_DATA_LEN:
         self.emit_h4(build_command_complete_event(opcode, 0x07))
+        return True
+      chunk = params[4 : 4 + min(data_len, len(params) - 4)]
+      status = self._update_extended_adv_buffer(handle, op, chunk, 'adv_data')
+      if status != 0x00:
+        self.emit_h4(build_command_complete_event(opcode, status))
         return True
     elif opcode == HciOpcode.LE_SET_SCAN_RESPONSE_DATA:
       if len(params) >= 1:
@@ -445,18 +485,15 @@ class VirtualBluetoothController:
           params[2],
           params[3],
       )
-      chunk = params[4 : 4 + min(data_len, len(params) - 4)]
-      with self._lock:
-        adv_set = self._get_or_create_adv_set(handle)
-        if adv_set is not None:
-          if op in (0x01, 0x03):
-            adv_set.scan_rsp_data = chunk
-          elif op in (0x00, 0x02):
-            adv_set.scan_rsp_data += chunk
-          if handle == 0:
-            self.state.scan_rsp_data = adv_set.scan_rsp_data
-      if adv_set is None:
+      if data_len > MAX_EXTENDED_ADV_DATA_LEN:
         self.emit_h4(build_command_complete_event(opcode, 0x07))
+        return True
+      chunk = params[4 : 4 + min(data_len, len(params) - 4)]
+      status = self._update_extended_adv_buffer(
+          handle, op, chunk, 'scan_rsp_data'
+      )
+      if status != 0x00:
+        self.emit_h4(build_command_complete_event(opcode, status))
         return True
     elif opcode == HciOpcode.LE_REMOVE_ADV_SET:
       if len(params) < 1:
@@ -517,28 +554,36 @@ class VirtualBluetoothController:
         HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE,
     )
     any_adv_enabled = False
+    status = 0x00
     with self._lock:
       if opcode == HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE:
-        if len(params) >= 2:
+        if len(params) < 2:
+          status = 0x12
+        else:
           num_sets = params[1]
-          if not enable and num_sets == 0:
+          if len(params) < 2 + num_sets * 4 or (enable and num_sets == 0):
+            status = 0x12
+          elif not enable and num_sets == 0:
             for adv_set in self.state.adv_sets.values():
               adv_set.enabled = False
           else:
-            for i in range(num_sets):
-              off = 2 + i * 4
-              if off >= len(params):
-                break
-              handle = params[off]
-              adv_set = self._get_or_create_adv_set(handle)
-              if adv_set is not None:
-                adv_set.enabled = enable
-        else:
-          adv_set = self._get_or_create_adv_set(0)
-          if adv_set is not None:
-            adv_set.enabled = enable
-        any_adv_enabled = any(s.enabled for s in self.state.adv_sets.values())
-        self.state.adv_enabled = any_adv_enabled
+            handles = [params[2 + i * 4] for i in range(num_sets)]
+            new_handles = {
+                h for h in handles if h not in self.state.adv_sets
+            }
+            if (
+                len(self.state.adv_sets) + len(new_handles)
+                > MAX_SUPPORTED_ADV_SETS
+            ):
+              status = 0x07
+            else:
+              for handle in handles:
+                adv_set = self._get_or_create_adv_set(handle)
+                if adv_set is not None:
+                  adv_set.enabled = enable
+        if status == 0x00:
+          any_adv_enabled = any(s.enabled for s in self.state.adv_sets.values())
+          self.state.adv_enabled = any_adv_enabled
       elif is_adv:
         self.state.adv_enabled = enable
         any_adv_enabled = enable
@@ -547,7 +592,9 @@ class VirtualBluetoothController:
         self.state.extended_scan = (
             opcode == HciOpcode.LE_SET_EXTENDED_SCAN_ENABLE
         )
-    self.emit_h4(build_command_complete_event(opcode, 0x00))
+    self.emit_h4(build_command_complete_event(opcode, status))
+    if status != 0x00:
+      return True
     if is_adv and any_adv_enabled:
       self.broadcast_advertising_once()
       self._start_adv_beacon_loop()
@@ -715,6 +762,7 @@ class VirtualBluetoothController:
       with self._lock:
         conn = self.state.connections.pop(handle, None)
         peer_addr = str(conn.get('peer_bd_addr', '')) if conn else ''
+        local_addr = str(conn.get('local_bd_addr', '')) if conn else ''
         self._peer_to_handle.pop(peer_addr, None)
         self._acl_rx_reassembly.pop(handle, None)
         if not self.state.connections:
@@ -723,11 +771,13 @@ class VirtualBluetoothController:
         self.phy_hub.transmit(
             LinkLayerFrame(
                 pdu_type=LinkLayerPduType.LL_TERMINATE_IND.value,
-                src_bd_addr=self._effective_bd_addr(),
+                src_bd_addr=local_addr or self._effective_bd_addr(),
                 dst_bd_addr=peer_addr,
                 reason=reason,
             )
         )
+      if local_addr:
+        self._unregister_unused_random_addr(local_addr)
       self.emit_h4(build_disconnection_complete_event(handle, reason, 0x00))
       return True
     if opcode == HciOpcode.READ_RSSI:
@@ -828,6 +878,7 @@ class VirtualBluetoothController:
       self.state.acl_tx_packets += 1
       conn = self.state.connections.get(handle)
       peer_addr = str(conn['peer_bd_addr']) if conn else None
+      local_addr = str(conn.get('local_bd_addr', '')) if conn else ''
       if pb_flag == 0x01:  # Continuing fragment (Vol 4 Part E 5.4.2).
         buf = self._acl_rx_reassembly.get(handle)
         if buf is None:
@@ -856,19 +907,35 @@ class VirtualBluetoothController:
       self.phy_hub.transmit(
           LinkLayerFrame(
               pdu_type=LinkLayerPduType.LL_DATA.value,
-              src_bd_addr=self._effective_bd_addr(),
+              src_bd_addr=local_addr or self._effective_bd_addr(),
               dst_bd_addr=peer_addr,
               payload_hex=l2cap_pdu.hex(),
           )
       )
 
   def _allocate_connection(
-      self, peer_bd_addr: str, peer_addr_type: int, role: int
+      self,
+      peer_bd_addr: str,
+      peer_addr_type: int,
+      role: int,
+      local_bd_addr: Optional[str] = None,
+      local_addr_type: Optional[int] = None,
   ) -> int:
     with self._lock:
       peer_upper = peer_bd_addr.upper()
+      bound_addr = (local_bd_addr or self._effective_bd_addr()).upper()
+      bound_type = (
+          self.state.own_addr_type
+          if local_addr_type is None
+          else local_addr_type
+      )
       if peer_upper in self._peer_to_handle:
-        return self._peer_to_handle[peer_upper]
+        handle = self._peer_to_handle[peer_upper]
+        conn = self.state.connections.get(handle)
+        if conn is not None:
+          conn['local_bd_addr'] = bound_addr
+          conn['local_addr_type'] = bound_type
+        return handle
       if not self.state.connections:
         self._next_handle = 0x0040
       handle = self._next_handle
@@ -877,6 +944,8 @@ class VirtualBluetoothController:
           'handle': handle,
           'peer_bd_addr': peer_upper,
           'peer_addr_type': peer_addr_type,
+          'local_bd_addr': bound_addr,
+          'local_addr_type': bound_type,
           'role': role,
           'connected_at': time.time(),
       }
@@ -981,28 +1050,53 @@ class VirtualBluetoothController:
     """Processes CONNECT_IND and CONNECT_RSP frames from the PHY."""
     is_periph = frame.pdu_type == LinkLayerPduType.CONNECT_IND.value
     role = 0x01 if is_periph else 0x00
-    if is_periph:
-      with self._lock:
-        dst_upper = frame.dst_bd_addr.upper()
+    with self._lock:
+      dst_upper = frame.dst_bd_addr.upper()
+      local_addr = self._effective_bd_addr()
+      local_addr_type = self.state.own_addr_type
+      if is_periph:
         matched_set = False
         for adv_set in self.state.adv_sets.values():
-          if (
-              adv_set.enabled
-              and self._effective_adv_set_addr(adv_set) == dst_upper
-          ):
+          eff_addr = self._effective_adv_set_addr(adv_set)
+          if adv_set.enabled and eff_addr == dst_upper:
             adv_set.enabled = False
+            if not matched_set:
+              local_addr = eff_addr
+              local_addr_type = adv_set.own_addr_type
             matched_set = True
         if matched_set:
           self.state.adv_enabled = any(
               s.enabled for s in self.state.adv_sets.values()
           )
-        elif not self.state.adv_sets:
-          self.state.adv_enabled = False
-    else:
-      with self._lock:
+        else:
+          if not self.state.adv_sets:
+            self.state.adv_enabled = False
+          if dst_upper == self.state.bd_addr.upper():
+            local_addr = dst_upper
+            local_addr_type = 0x00
+          elif (
+              self.state.random_addr
+              and dst_upper == self.state.random_addr.upper()
+          ):
+            local_addr = dst_upper
+            local_addr_type = 0x01
+          else:
+            for adv_set in self.state.adv_sets.values():
+              if self._effective_adv_set_addr(adv_set) == dst_upper:
+                local_addr = dst_upper
+                local_addr_type = adv_set.own_addr_type
+                break
+      else:
         self.state.initiating = False
+        if dst_upper and dst_upper != '00:00:00:00:00:00':
+          local_addr = dst_upper
+          local_addr_type = frame.dst_addr_type
     handle = self._allocate_connection(
-        frame.src_bd_addr, frame.src_addr_type, role=role
+        frame.src_bd_addr,
+        frame.src_addr_type,
+        role=role,
+        local_bd_addr=local_addr,
+        local_addr_type=local_addr_type,
     )
     timing = {
         'conn_interval': frame.conn_interval,
@@ -1035,9 +1129,9 @@ class VirtualBluetoothController:
       self.phy_hub.transmit(
           LinkLayerFrame(
               pdu_type=LinkLayerPduType.CONNECT_RSP.value,
-              src_bd_addr=self._effective_bd_addr(),
+              src_bd_addr=local_addr,
               dst_bd_addr=frame.src_bd_addr,
-              src_addr_type=self.state.own_addr_type,
+              src_addr_type=local_addr_type,
               dst_addr_type=frame.src_addr_type,
               **timing,
           )
@@ -1074,15 +1168,21 @@ class VirtualBluetoothController:
         )
         self.emit_h4(H4Packet(H4PacketType.ACL_DATA, hdr + frame.payload))
     elif pdu == LinkLayerPduType.LL_TERMINATE_IND.value:
+      local_addr = ''
       with self._lock:
         handle = self._peer_to_handle.pop(frame.src_bd_addr.upper(), None)
         if handle is None and len(self.state.connections) == 1:
           handle = next(iter(self.state.connections))
         if handle is not None:
-          self.state.connections.pop(handle, None)
+          conn = self.state.connections.pop(handle, None)
+          if conn is not None:
+            local_addr = str(conn.get('local_bd_addr', ''))
+            self._peer_to_handle.pop(str(conn.get('peer_bd_addr', '')), None)
           self._acl_rx_reassembly.pop(handle, None)
         if not self.state.connections:
           self._next_handle = 0x0040
+      if local_addr:
+        self._unregister_unused_random_addr(local_addr)
       if handle is not None:
         self.emit_h4(
             build_disconnection_complete_event(handle, frame.reason, 0x00)

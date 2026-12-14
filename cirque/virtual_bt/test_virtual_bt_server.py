@@ -27,6 +27,8 @@ import unittest
 from cirque.virtual_bt.controller import VirtualBluetoothController
 from cirque.virtual_bt.docker_hci_bridge import DockerVirtualBtManager
 from cirque.virtual_bt.hci_h4 import (
+    MAX_EXTENDED_ADV_DATA_LEN,
+    MAX_SUPPORTED_ADV_SETS,
     STATUS_ONLY_HCI_OPCODES,
     H4Packet,
     H4PacketType,
@@ -642,6 +644,250 @@ class TestVirtualBtServer(unittest.TestCase):
       self.assertEqual(periph.state.random_addr, '')
       self.assertEqual(periph.state.adv_sets, {})
       self.assertNotIn(rand_reset, hub._local_listeners)
+    finally:
+      periph.close()
+
+  def test_extended_adv_and_scan_rsp_data_enforces_251_byte_limit(self):
+    hub = LinkLayerHub()
+    periph = VirtualBluetoothController(
+        controller_id='periph-advlen',
+        bd_addr='AA:BB:CC:DD:EE:63',
+        phy_hub=hub,
+    )
+    try:
+      for opcode, attr_name in (
+          (HciOpcode.LE_SET_EXTENDED_ADVERTISING_DATA, 'adv_data'),
+          (HciOpcode.LE_SET_EXTENDED_SCAN_RESPONSE_DATA, 'scan_rsp_data'),
+      ):
+        first = b'\xAA' * 200
+        self.assertEqual(
+            self._command_complete(
+                periph, opcode, bytes([0, 0x01, 0, len(first)]) + first
+            ),
+            (0x00, b''),
+        )
+        rest = b'\xBB' * (MAX_EXTENDED_ADV_DATA_LEN - len(first))
+        self.assertEqual(
+            self._command_complete(
+                periph, opcode, bytes([0, 0x00, 0, len(rest)]) + rest
+            ),
+            (0x00, b''),
+        )
+        expected = first + rest
+        self.assertEqual(len(expected), MAX_EXTENDED_ADV_DATA_LEN)
+        self.assertEqual(getattr(periph.state.adv_sets[0], attr_name), expected)
+
+        # Appending even 1 more byte must fail and leave stored data unchanged.
+        status, _ = self._command_complete(
+            periph, opcode, bytes([0, 0x02, 0, 1]) + b'\xCC'
+        )
+        self.assertEqual(status, 0x07)
+        self.assertEqual(getattr(periph.state.adv_sets[0], attr_name), expected)
+
+        # Single command declaring >251 bytes must also fail cleanly.
+        status, _ = self._command_complete(
+            periph, opcode, bytes([0, 0x03, 0, MAX_EXTENDED_ADV_DATA_LEN + 1])
+        )
+        self.assertEqual(status, 0x07)
+        self.assertEqual(getattr(periph.state.adv_sets[0], attr_name), expected)
+    finally:
+      periph.close()
+
+  def test_multi_adv_set_connect_binds_set1_addr_acl_and_disconnect(self):
+    hub = LinkLayerHub()
+    periph = VirtualBluetoothController(
+        controller_id='periph-set1',
+        bd_addr='AA:BB:CC:DD:EE:64',
+        phy_hub=hub,
+    )
+    central = VirtualBluetoothController(
+        controller_id='central-set1',
+        bd_addr='AA:BB:CC:DD:EE:65',
+        phy_hub=hub,
+    )
+    central_evts = []
+    periph_evts = []
+    central.add_h4_sink(central_evts.append)
+    periph.add_h4_sink(periph_evts.append)
+    try:
+      set0_addr = 'C0:00:00:00:01:00'
+      set1_addr = 'C0:00:00:00:01:01'
+      for handle, rand_addr in ((0, set0_addr), (1, set1_addr)):
+        ext_params = bytearray(25)
+        ext_params[0] = handle
+        ext_params[10] = 0x01  # Random address
+        self.assertEqual(
+            self._command_complete(
+                periph,
+                HciOpcode.LE_SET_EXTENDED_ADVERTISING_PARAMETERS,
+                bytes(ext_params),
+            )[0],
+            0x00,
+        )
+        self.assertEqual(
+            self._command_complete(
+                periph,
+                HciOpcode.LE_SET_ADVERTISING_SET_RANDOM_ADDRESS,
+                bytes([handle]) + str_to_bdaddr_bytes(rand_addr),
+            ),
+            (0x00, b''),
+        )
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE,
+              bytes([0x01, 0x02, 0, 0, 0, 0, 1, 0, 0, 0]),
+          ),
+          (0x00, b''),
+      )
+
+      conn_params = (
+          struct.pack('<HHBB', 0x0060, 0x0030, 0x00, 0x01)
+          + str_to_bdaddr_bytes(set1_addr)
+          + struct.pack('<BHHHHHH', 0x00, 24, 24, 0, 500, 0, 0)
+      )
+      conn_hdr = struct.pack(
+          '<HB', HciOpcode.LE_CREATE_CONNECTION, len(conn_params)
+      )
+      central.process_h4_packet(
+          H4Packet(H4PacketType.COMMAND, conn_hdr + conn_params)
+      )
+      central_handle = next(iter(central.state.connections))
+      periph_handle = next(iter(periph.state.connections))
+      self.assertEqual(
+          central.state.connections[central_handle]['peer_bd_addr'], set1_addr
+      )
+      self.assertEqual(
+          periph.state.connections[periph_handle]['local_bd_addr'], set1_addr
+      )
+      self.assertTrue(periph.state.adv_sets[0].enabled)
+      self.assertFalse(periph.state.adv_sets[1].enabled)
+
+      # Removing Set 1 while connected must keep set1_addr bound in phy_hub.
+      self.assertEqual(
+          self._command_complete(periph, HciOpcode.LE_REMOVE_ADV_SET, b'\x01'),
+          (0x00, b''),
+      )
+      self.assertIn(set1_addr, hub._local_listeners)
+
+      # Bidirectional ACL traffic routes cleanly using set1_addr.
+      periph_evts.clear()
+      central_evts.clear()
+      l2cap_c2p = struct.pack('<HH', 3, 0x0004) + b'\x12\x01\x00'
+      central.process_h4_packet(
+          H4Packet(
+              H4PacketType.ACL_DATA,
+              struct.pack('<HH', central_handle, len(l2cap_c2p)) + l2cap_c2p,
+          )
+      )
+      self.assertTrue(
+          any(
+              raw[0] == int(H4PacketType.ACL_DATA) and raw.endswith(l2cap_c2p)
+              for raw in periph_evts
+          )
+      )
+      l2cap_p2c = struct.pack('<HH', 1, 0x0004) + b'\x13'
+      periph.process_h4_packet(
+          H4Packet(
+              H4PacketType.ACL_DATA,
+              struct.pack('<HH', periph_handle, len(l2cap_p2c)) + l2cap_p2c,
+          )
+      )
+      self.assertTrue(
+          any(
+              raw[0] == int(H4PacketType.ACL_DATA) and raw.endswith(l2cap_p2c)
+              for raw in central_evts
+          )
+      )
+
+      # Disconnecting from peripheral tears down central link and unregisters
+      # the now-unused set1_addr from phy_hub.
+      central_evts.clear()
+      disc_cmd = struct.pack(
+          '<HBHB', HciOpcode.DISCONNECT, 3, periph_handle, 0x13
+      )
+      periph.process_h4_packet(H4Packet(H4PacketType.COMMAND, disc_cmd))
+      self.assertEqual(central.state.connections, {})
+      self.assertTrue(
+          any(
+              len(raw) >= 7
+              and raw[0] == int(H4PacketType.EVENT)
+              and raw[1] == 0x05
+              and struct.unpack_from('<H', raw, 4)[0] == central_handle
+              for raw in central_evts
+          )
+      )
+      self.assertNotIn(set1_addr, hub._local_listeners)
+    finally:
+      central.close()
+      periph.close()
+
+  def test_handle_zero_adv_set_random_addr_unregisters_prior_ctrl_rand(self):
+    hub = LinkLayerHub()
+    periph = VirtualBluetoothController(
+        controller_id='periph-randleak',
+        bd_addr='AA:BB:CC:DD:EE:66',
+        phy_hub=hub,
+    )
+    try:
+      r_ctrl = 'C0:00:00:00:09:99'
+      r_adv0 = 'C0:00:00:00:01:00'
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_RANDOM_ADDRESS,
+              str_to_bdaddr_bytes(r_ctrl),
+          ),
+          (0x00, b''),
+      )
+      self.assertIn(r_ctrl, hub._local_listeners)
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_ADVERTISING_SET_RANDOM_ADDRESS,
+              bytes([0]) + str_to_bdaddr_bytes(r_adv0),
+          ),
+          (0x00, b''),
+      )
+      self.assertNotIn(r_ctrl, hub._local_listeners)
+      self.assertIn(r_adv0, hub._local_listeners)
+      periph.reset_state()
+      self.assertNotIn(r_ctrl, hub._local_listeners)
+      self.assertNotIn(r_adv0, hub._local_listeners)
+    finally:
+      periph.close()
+    self.assertEqual(hub._local_listeners, {})
+
+  def test_extended_adv_enable_rejects_truncated_and_excess_sets(self):
+    hub = LinkLayerHub()
+    periph = VirtualBluetoothController(
+        controller_id='periph-en-val',
+        bd_addr='AA:BB:CC:DD:EE:67',
+        phy_hub=hub,
+    )
+    try:
+      # Truncated (<2 bytes or missing per-set tuples) and enable with 0 sets.
+      for bad_params in (
+          b'\x01',
+          b'\x01\x00',
+          b'\x01\x02\x00\x00\x00\x00',
+      ):
+        status, _ = self._command_complete(
+            periph, HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE, bad_params
+        )
+        self.assertEqual(status, 0x12)
+      self.assertEqual(periph.state.adv_sets, {})
+
+      # Exceeding MAX_SUPPORTED_ADV_SETS must fail atomically with 0x07.
+      too_many = MAX_SUPPORTED_ADV_SETS + 1
+      payload = bytearray([0x01, too_many])
+      for handle in range(too_many):
+        payload.extend([handle, 0, 0, 0])
+      status, _ = self._command_complete(
+          periph, HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE, bytes(payload)
+      )
+      self.assertEqual(status, 0x07)
+      self.assertEqual(periph.state.adv_sets, {})
     finally:
       periph.close()
 

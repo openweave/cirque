@@ -22,6 +22,7 @@ import logging
 import os
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -45,6 +46,7 @@ from cirque.virtual_bt.client import VirtualBtControlClient
 from cirque.virtual_bt.docker_hci_bridge import (
     DockerVirtualBtManager,
     VirtualBluezAdapterBridge,
+    validate_controller_id,
 )
 from cirque.virtual_bt.server import VirtualBluetoothServer
 
@@ -120,7 +122,11 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     try:
       deadline = time.time() + 3.0
       while time.time() < deadline:
-        if os.path.exists(self.socket_path):
+        try:
+          st = os.lstat(self.socket_path)
+        except OSError:
+          st = None
+        if st is not None and stat.S_ISSOCK(st.st_mode):
           try:
             os.chmod(self.socket_path, 0o666)
           except OSError as exc:
@@ -210,7 +216,9 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
       )
       if explicit_addr:
         sock_path = _extract_unix_socket_path(explicit_addr)
-        if sock_path and not self._wait_for_socket_file(sock_path):
+        if sock_path and not self._wait_for_socket_file(
+            sock_path, chmod_socket=False
+        ):
           logger.warning('D-Bus socket unavailable at %s', sock_path)
           return False
         self._conn = Gio.DBusConnection.new_for_address_sync(
@@ -332,20 +340,49 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     exported.add(dev_path)
     self._exported_paths.add(dev_path)
 
-  def _wait_for_socket_file(self, socket_path: str) -> bool:
-    """Waits up to 8s for a container D-Bus socket to appear."""
-    deadline = time.time() + 8.0
-    while time.time() < deadline:
-      if os.path.exists(socket_path):
-        try:
-          os.chmod(socket_path, 0o666)
-        except OSError as exc:
-          logger.debug('Could not chmod container socket %s: %s', socket_path, exc)
+  def _wait_for_socket_file(
+      self,
+      socket_path: str,
+      chmod_socket: bool = False,
+      timeout_s: float = 8.0,
+  ) -> bool:
+    """Waits up to timeout_s for a real Unix domain socket at socket_path."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+      try:
+        st = os.lstat(socket_path)
+      except FileNotFoundError:
+        st = None
+      except OSError as exc:
+        logger.warning('Cannot stat D-Bus socket %s: %s', socket_path, exc)
+        return False
+      if st is not None:
+        if not stat.S_ISSOCK(st.st_mode):
+          logger.warning(
+              'Refusing non-socket D-Bus path %s (mode=%#o)',
+              socket_path,
+              stat.S_IFMT(st.st_mode),
+          )
+          return False
+        if chmod_socket:
+          try:
+            os.chmod(socket_path, 0o666)
+          except OSError as exc:
+            logger.debug(
+                'Could not chmod container socket %s: %s', socket_path, exc
+            )
         return True
+      if time.monotonic() >= deadline:
+        return False
       time.sleep(0.05)
-    return os.path.exists(socket_path)
 
-  def attach_bus_address(self, controller_id: str, dbus_address: str) -> bool:
+  def attach_bus_address(
+      self,
+      controller_id: str,
+      dbus_address: str,
+      *,
+      chmod_socket: bool = False,
+  ) -> bool:
     """Attaches org.bluez onto the specified D-Bus address."""
     if not self._running:
       logger.warning(
@@ -354,7 +391,9 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
       )
       return False
     sock_path = _extract_unix_socket_path(dbus_address)
-    if sock_path and not self._wait_for_socket_file(sock_path):
+    if sock_path and not self._wait_for_socket_file(
+        sock_path, chmod_socket=chmod_socket
+    ):
       logger.warning(
           'Container D-Bus socket unavailable for %s at %s',
           controller_id,
@@ -385,7 +424,9 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
 
   def attach_container_bus(self, controller_id: str, socket_path: str) -> bool:
     """Attaches org.bluez onto a container's /run/dbus/system_bus_socket."""
-    return self.attach_bus_address(controller_id, f'unix:path={socket_path}')
+    return self.attach_bus_address(
+        controller_id, f'unix:path={socket_path}', chmod_socket=True
+    )
 
   def detach_container_bus(self, controller_id: str) -> None:
     """Detaches and closes the container D-Bus connection for controller_id."""
@@ -511,6 +552,11 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
       self._close_peripheral_fds(cid)
       with self._lock:
         self._peripheral_char_paths.pop(cid, None)
+        confirm_unsupported = self.__dict__.get('_c2_confirm_unsupported')
+        if confirm_unsupported:
+          confirm_unsupported.difference_update(
+              {k for k in confirm_unsupported if k[0] == cid}
+          )
       if bridge is not None:
         objs = query_app_managed_objects(connection, sender, app_path)
         # pylint: disable=g-import-not-at-top
@@ -609,10 +655,14 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
               and len(raw_svc) >= 7
           ):
             vid, pid = struct.unpack('<HH', raw_svc[3:7])
-            if vid:
+            if vid is not None:
               adv_kwargs['vendor_id'] = vid
-            if pid:
+            if pid is not None:
               adv_kwargs['product_id'] = pid
+            if len(raw_svc) >= 8:
+              flags = raw_svc[7]
+              adv_kwargs['additional_data'] = bool(flags & 0x01)
+              adv_kwargs['extended_announcement'] = bool(flags & 0x02)
           logger.info(
               'RegisterAdvertisement for %s path=%s disc=%s extra=%s',
               cid,
@@ -776,6 +826,14 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     self._stop_dbus_proc()
 
 
+def _controller_id_arg(value: str) -> str:
+  """Argparse type validator for `--controller-id`."""
+  try:
+    return validate_controller_id(value)
+  except ValueError as exc:
+    raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
   """Parses CLI arguments for the standalone org.bluez D-Bus service."""
   parser = argparse.ArgumentParser(
@@ -794,6 +852,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
   )
   parser.add_argument(
       '--controller-id',
+      type=_controller_id_arg,
       default='hci0',
       help='BlueZ adapter controller ID to export (default: hci0).',
   )
@@ -873,6 +932,7 @@ def _wait_for_bus_name_owner(
 def main(argv: Optional[Sequence[str]] = None) -> int:
   """CLI entrypoint owning `org.bluez` on the target D-Bus system bus."""
   args = parse_args(argv)
+  validate_controller_id(args.controller_id)
   logging.basicConfig(
       level=getattr(logging, str(args.log_level).upper(), logging.INFO),
       format='%(asctime)s %(name)s %(levelname)s %(message)s',

@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests dynamic GATT path lookup and WriteValue/StartNotify fallback."""
 
+import os
 import struct
 import sys
 import threading
@@ -34,7 +35,11 @@ from cirque.virtual_bt.bluez_gatt_helpers import (
     acquire_gatt_characteristic_fd,
     extract_peripheral_char_paths,
 )
-from cirque.virtual_bt.bluez_gatt_mixin import BluezGattPeripheralMixin
+from cirque.virtual_bt.bluez_gatt_mixin import (
+    _MAX_C2_IND_QUEUE_SIZE,
+    BluezGattPeripheralMixin,
+)
+from cirque.virtual_bt.client import AclPacket
 
 
 class _FakeVariant:
@@ -727,8 +732,381 @@ class BluezGattMethodFallbackTest(unittest.TestCase):
     self.assertTrue(done.wait(timeout=2.0))
     self.assertEqual(errors, [])
     bridge.start_profile_advertising.assert_called_once_with(
-        discriminator=0x0ABC, vendor_id=0x1234, product_id=0x5678
+        discriminator=0x0ABC,
+        vendor_id=0x1234,
+        product_id=0x5678,
+        additional_data=False,
+        extended_announcement=False,
     )
+
+  def test_register_advertisement_forwards_zero_vid_pid_and_matter_flags(self):
+    mgr = types.SimpleNamespace(
+        dbus_dir='/nonexistent', adapter_bridges={}, _lock=threading.RLock()
+    )
+    svc = BluezDbusVirtualService(mgr)
+    bridge = mock.MagicMock()
+    bridge.profile = ble_bridge.MATTER_BLE_PROFILE
+    done = threading.Event()
+    errors = []
+
+    class _Inv:
+
+      def return_value(self, _val):
+        done.set()
+
+      def return_dbus_error(self, name, msg):
+        errors.append((name, msg))
+        done.set()
+
+    # Matter 0xFFF6 Service Data with vid=0, pid=0, additional_data + ext flags.
+    raw_svc = struct.pack('<BHHHB', 0x00, 0x0F00, 0x0000, 0x0000, 0x03)
+    params = types.SimpleNamespace(unpack=lambda: ('/org/example/adv1', {}))
+    with mock.patch(
+        'cirque.virtual_bt.bluez_dbus_daemon.query_advertisement_service_data',
+        return_value=raw_svc,
+    ):
+      svc._handle_adv_manager_method(
+          'hci0', bridge, None, ':1.5', 'RegisterAdvertisement', params, _Inv()
+      )
+    self.assertTrue(done.wait(timeout=2.0))
+    self.assertEqual(errors, [])
+    bridge.start_profile_advertising.assert_called_once_with(
+        discriminator=0x0F00,
+        vendor_id=0,
+        product_id=0,
+        additional_data=True,
+        extended_announcement=True,
+    )
+
+  def test_adapter_bridge_gen1_write_fires_before_disconnect_and_no_reorder(
+      self,
+  ):
+    bridge = VirtualBluezAdapterBridge(
+        controller_id='hci0',
+        bd_addr='AA:BB:CC:00:00:01',
+        host='127.0.0.1',
+        dedicated_hci_port=0,
+    )
+    db = AttDatabase(start_handle=1)
+    svc_h = db.add_primary_service(ble_bridge.MATTER_SERVICE_UUID_STR)
+    _, val_h = db.add_characteristic(
+        svc_h, ble_bridge.MATTER_C1_UUID_STR, properties=0x08
+    )
+    bridge.set_att_database(db)
+
+    class _FakeH4:
+
+      def __init__(self):
+        self._cv = threading.Condition()
+        self._adv_reports = []
+        self._connections = {
+            0x0040: {'peer_bd_addr': '11:22:33:44:55:01', 'generation': 1}
+        }
+        self._conn_generation_seq = 1
+        self._acl_packets = []
+
+      def send_acl_l2cap(self, handle, cid, pdu, expected_generation=None):
+        del handle, cid, pdu, expected_generation
+        return True
+
+    h4 = _FakeH4()
+    bridge.h4_client = h4
+    bridge._sync_from_h4_client()
+
+    events = []
+    bridge.on_disconnection_callback = lambda h, addr: events.append(
+        ('disc', h, addr)
+    )
+    bridge.on_connection_callback = lambda h, addr: events.append(
+        ('conn', h, addr)
+    )
+    bridge.on_write_callback = lambda data: events.append(('write', data))
+
+    # Scenario 6a: same-tick disconnect + trailing Gen-1 write must fire
+    # write BEFORE disconnect.
+    h4._connections = {}
+    h4._acl_packets = [
+        AclPacket(
+            (0x0040, ATT_CID, encode_write_req(val_h, b'gen1_final')),
+            generation=1,
+        )
+    ]
+    bridge._sync_from_h4_client()
+    self.assertEqual(
+        events,
+        [('write', b'gen1_final'), ('disc', 0x0040, '11:22:33:44:55:01')],
+    )
+
+    # Scenario 6b: concurrent _sync_from_h4_client during on_connection_callback
+    # must preserve strict FIFO write order (pkt1_first before pkt2_second).
+    events.clear()
+    h4._conn_generation_seq = 2
+    h4._connections = {
+        0x0040: {'peer_bd_addr': '11:22:33:44:55:01', 'generation': 2}
+    }
+    bridge._sync_from_h4_client()
+    events.clear()
+
+    in_on_conn = threading.Event()
+    resume_on_conn = threading.Event()
+
+    def _slow_on_conn(h, addr):
+      events.append(('conn', h, addr))
+      in_on_conn.set()
+      resume_on_conn.wait(timeout=2.0)
+
+    bridge.on_connection_callback = _slow_on_conn
+    h4._conn_generation_seq = 3
+    h4._connections = {
+        0x0040: {'peer_bd_addr': '11:22:33:44:55:02', 'generation': 3}
+    }
+    h4._acl_packets = [
+        AclPacket(
+            (0x0040, ATT_CID, encode_write_req(val_h, b'pkt1_first')),
+            generation=3,
+        )
+    ]
+    t1 = threading.Thread(target=bridge._sync_from_h4_client, daemon=True)
+    t1.start()
+    self.assertTrue(in_on_conn.wait(timeout=2.0))
+    h4._acl_packets = [
+        AclPacket(
+            (0x0040, ATT_CID, encode_write_req(val_h, b'pkt2_second')),
+            generation=3,
+        )
+    ]
+    bridge._sync_from_h4_client()
+    resume_on_conn.set()
+    t1.join(timeout=2.0)
+    self.assertFalse(t1.is_alive())
+    write_order = [e[1] for e in events if e[0] == 'write']
+    self.assertEqual(write_order, [b'pkt1_first', b'pkt2_second'])
+
+  def test_deferred_c2_notify_and_rpc_races_do_not_resurrect_after_disconnect(
+      self,
+  ):
+    bridge = _FakeBridge()
+    conn = _FakeAppConn()
+    harness = _MethodFallbackHarness(bridge, conn)
+    harness._get_c1_method_mode_set().add('hci0')
+    with _install_fake_gi():
+      # 1. Deferred notify canceled when disconnect bumps session epoch.
+      sleep_entered = threading.Event()
+      sleep_release = threading.Event()
+      spawned = []
+      real_thread = threading.Thread
+
+      def _capture_thread(*args, **kwargs):
+        t = real_thread(*args, **kwargs)
+        spawned.append(t)
+        return t
+
+      def _latched_sleep(_sec):
+        sleep_entered.set()
+        sleep_release.wait(timeout=2.0)
+
+      with mock.patch(
+          'cirque.virtual_bt.bluez_gatt_mixin.threading.Thread',
+          side_effect=_capture_thread,
+      ), mock.patch(
+          'cirque.virtual_bt.bluez_gatt_mixin.time.sleep',
+          side_effect=_latched_sleep,
+      ), mock.patch(
+          'cirque.virtual_bt.bluez_gatt_mixin.acquire_gatt_characteristic_fd',
+          side_effect=lambda *_a, error_out=None: (
+              error_out.append('org.bluez.Error.NotSupported')
+              if error_out is not None
+              else None
+          )
+          or None,
+      ):
+        harness._maybe_schedule_c2_notify('hci0', 'AA:BB:CC:DD:EE:01')
+        self.assertTrue(sleep_entered.wait(timeout=2.0))
+        bridge.connected_handles.clear()
+        harness._on_peripheral_disconnected('hci0', 0x0040, 'AA:BB:CC:DD:EE:01')
+        sleep_release.set()
+        for t in spawned:
+          t.join(timeout=2.0)
+      self.assertNotIn('hci0', harness._get_c2_prop_subs())
+      self.assertEqual(conn.calls, [])
+
+      # 2. Epoch changes while AcquireNotify is in flight -> FD closed.
+      bridge.connected_handles[0x0041] = 'AA:BB:CC:DD:EE:01'
+      r_fd, w_fd = os.pipe()
+      self.addCleanup(os.close, r_fd)
+
+      def _acquire_then_disconnect(*_args, **_kwargs):
+        bridge.connected_handles.clear()
+        harness._close_peripheral_fds('hci0')
+        return w_fd
+
+      with mock.patch(
+          'cirque.virtual_bt.bluez_gatt_mixin.acquire_gatt_characteristic_fd',
+          side_effect=_acquire_then_disconnect,
+      ):
+        harness._acquire_peripheral_c2_notify('hci0', 'AA:BB:CC:DD:EE:01')
+      self.assertNotIn('hci0', harness._peripheral_c2_fds)
+      # w_fd must have been closed immediately by stale-epoch cleanup.
+      with self.assertRaises(OSError):
+        os.fstat(w_fd)
+
+      # 3. Disconnect during signal_subscribe -> unsubscribed, no StartNotify.
+      bridge.connected_handles[0x0042] = 'AA:BB:CC:DD:EE:01'
+
+      class _DisconnectDuringSubConn(_FakeAppConn):
+
+        def signal_subscribe(
+            self, sender, iface, member, obj_path, arg0, flags, callback
+        ):
+          sub_id = super().signal_subscribe(
+              sender, iface, member, obj_path, arg0, flags, callback
+          )
+          bridge.connected_handles.clear()
+          harness._close_peripheral_fds('hci0')
+          return sub_id
+
+      sub_conn = _DisconnectDuringSubConn()
+      harness._start_peripheral_c2_notify_method(
+          'hci0', sub_conn, ':1.99', '/org/example/matter/ble/service0/c2'
+      )
+      self.assertEqual(sub_conn.unsubscribed, [42])
+      self.assertEqual(sub_conn.calls, [])
+      self.assertNotIn('hci0', harness._get_c2_prop_subs())
+
+  def test_method_mode_confirm_and_stop_notify_with_unsupported_caching(self):
+    bridge = _FakeBridge()
+    conn = _FakeAppConn(emit_on_start_notify=b'\x01\x02')
+    harness = _MethodFallbackHarness(bridge, conn)
+    with _install_fake_gi():
+      harness._start_peripheral_c2_notify_method(
+          'hci0', conn, ':1.99', '/org/example/matter/ble/service0/c2'
+      )
+      self.assertTrue(bridge.indication_event.wait(timeout=2.0))
+      conn.calls.clear()
+      bridge.indication_event.clear()
+      conn.emit_c2(b'\x03\x04')
+      harness._on_peripheral_c2_confirm('hci0')
+      self.assertTrue(bridge.indication_event.wait(timeout=2.0))
+      self.assertEqual(
+          [(m, p) for m, p, _ in conn.calls],
+          [('Confirm', '/org/example/matter/ble/service0/c2')],
+      )
+      harness._close_peripheral_fds('hci0')
+      self.assertIn(
+          ('StopNotify', '/org/example/matter/ble/service0/c2'),
+          [(m, p) for m, p, _ in conn.calls],
+      )
+
+      # UnknownMethod on Confirm is cached so subsequent confirms don't spam.
+      confirm_attempts = [0]
+
+      class _UnsupportedConfirmConn(_FakeAppConn):
+
+        def call_sync(
+            self,
+            sender,
+            obj_path,
+            iface,
+            method,
+            params,
+            reply_type,
+            flags,
+            timeout,
+            cancellable,
+        ):
+          if method == 'Confirm':
+            confirm_attempts[0] += 1
+            raise RuntimeError('org.freedesktop.DBus.Error.UnknownMethod')
+          return super().call_sync(
+              sender,
+              obj_path,
+              iface,
+              method,
+              params,
+              reply_type,
+              flags,
+              timeout,
+              cancellable,
+          )
+
+      conn2 = _UnsupportedConfirmConn()
+      harness2 = _MethodFallbackHarness(bridge, conn2)
+      try:
+        harness2._start_peripheral_c2_notify_method(
+            'hci0', conn2, ':1.99', '/org/example/matter/ble/service0/c2'
+        )
+        harness2._on_peripheral_c2_confirm('hci0')
+        harness2._on_peripheral_c2_confirm('hci0')
+        self.assertEqual(confirm_attempts[0], 1)
+      finally:
+        harness2._close_peripheral_fds('hci0')
+
+  def test_c2_props_malformed_value_bounded_queue_and_base_exc_rollback(self):
+    bridge = _FakeBridge()
+    conn = _FakeAppConn(emit_on_start_notify=b'\x01')
+    harness = _MethodFallbackHarness(bridge, conn)
+    with _install_fake_gi():
+      try:
+        harness._start_peripheral_c2_notify_method(
+            'hci0', conn, ':1.99', '/org/example/matter/ble/service0/c2'
+        )
+        self.assertTrue(bridge.indication_event.wait(timeout=2.0))
+        # Malformed Value (int and out-of-range byte) must not raise.
+        for bad_val in (12345, [999]):
+          conn.signal_cb(
+              conn,
+              ':1.99',
+              '/org/example/matter/ble/service0/c2',
+              'org.freedesktop.DBus.Properties',
+              'PropertiesChanged',
+              _FakeVariant(
+                  '(sa{sv}as)',
+                  ('org.bluez.GattCharacteristic1', {'Value': bad_val}, []),
+              ),
+          )
+        # Flood past bounded queue maxsize without confirming; stop must not
+        # deadlock on the full queue.
+        for i in range(_MAX_C2_IND_QUEUE_SIZE + 20):
+          conn.emit_c2(bytes([i % 256]))
+        ind_q = harness._get_c2_ind_state()['hci0'][0]
+        self.assertLessEqual(ind_q.qsize(), _MAX_C2_IND_QUEUE_SIZE)
+      finally:
+        harness._close_peripheral_fds('hci0')
+      self.assertNotIn('hci0', harness._get_c2_prop_subs())
+
+      # BaseException during signal_subscribe clears _C2_SUB_PENDING & reraises.
+      class _Abort(BaseException):
+        pass
+
+      class _SubAbortConn(_FakeAppConn):
+
+        def signal_subscribe(self, *_args):
+          raise _Abort('sub abort')
+
+      with self.assertRaises(_Abort):
+        harness._start_peripheral_c2_notify_method(
+            'hci0',
+            _SubAbortConn(),
+            ':1.99',
+            '/org/example/matter/ble/service0/c2',
+        )
+      self.assertNotIn('hci0', harness._get_c2_prop_subs())
+      self.assertNotIn('hci0', harness._get_c2_ind_state())
+
+      # BaseException during StartNotify rolls back subscription & reraises.
+      class _StartAbortConn(_FakeAppConn):
+
+        def call_sync(self, *_args):
+          raise _Abort('start abort')
+
+      abort_conn = _StartAbortConn()
+      with self.assertRaises(_Abort):
+        harness._start_peripheral_c2_notify_method(
+            'hci0', abort_conn, ':1.99', '/org/example/matter/ble/service0/c2'
+        )
+      self.assertEqual(abort_conn.unsubscribed, [42])
+      self.assertNotIn('hci0', harness._get_c2_prop_subs())
+      self.assertNotIn('hci0', harness._get_c2_ind_state())
 
   def test_matter_ble_adv_payload_includes_service_uuid_and_service_data(self):
     adv = ble_bridge.build_matter_ble_adv_payload(

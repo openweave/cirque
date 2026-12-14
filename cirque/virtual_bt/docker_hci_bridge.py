@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import pty
+import re
 import select
 import shutil
 import socket
@@ -55,7 +56,22 @@ __all__ = [
     'DockerVirtualBtManager',
     'VirtualBluezAdapterBridge',
     'VirtualPtyHciBridge',
+    'validate_controller_id',
 ]
+
+_CONTROLLER_ID_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$')
+
+
+def validate_controller_id(controller_id: str) -> str:
+  """Validates a controller ID is safe for filenames and D-Bus paths."""
+  if not isinstance(controller_id, str) or not _CONTROLLER_ID_RE.fullmatch(
+      controller_id
+  ):
+    raise ValueError(
+        f'Invalid controller_id {controller_id!r}: must match'
+        f' {_CONTROLLER_ID_RE.pattern}'
+    )
+  return controller_id
 
 
 # Matter BLE names that older callers imported from this module. They are
@@ -317,6 +333,7 @@ class VirtualPtyHciBridge:
       hci_tcp_port: int,
       runtime_dir: Optional[str] = None,
   ):
+    validate_controller_id(controller_id)
     self.controller_id = controller_id
     self.host = host
     self.hci_tcp_port = hci_tcp_port
@@ -685,6 +702,7 @@ class DockerVirtualBtManager:
 
   def get_container_dbus_dir(self, controller_id: str) -> str:
     """Returns a dedicated /run/dbus host directory for a single container."""
+    validate_controller_id(controller_id)
     return prepare_container_dbus_dir(
         os.path.join(self.containers_dir, controller_id, 'dbus')
     )
@@ -701,6 +719,7 @@ class DockerVirtualBtManager:
 
   def _container_socket_dir(self, controller_id: str) -> str:
     """Returns a short per-container directory for AF_UNIX proxy sockets."""
+    validate_controller_id(controller_id)
     candidate = os.path.join(self.containers_dir, controller_id)
     if len(os.path.join(candidate, 'hci_bridge.sock').encode('utf-8')) >= 107:
       cid_hash = hashlib.sha1(controller_id.encode('utf-8')).hexdigest()[:8]
@@ -727,6 +746,7 @@ class DockerVirtualBtManager:
     maps once all of them are running, so a failed call never replaces or
     tears down a controller already registered under the same ID.
     """
+    validate_controller_id(controller_id)
     with self._lock:
       self._generate_hciconfig_shim()
       had_tmp_sock_dir = controller_id in self._tmp_sock_dirs
