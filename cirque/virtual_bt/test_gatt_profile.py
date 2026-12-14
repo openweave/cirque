@@ -168,8 +168,22 @@ class TestProfileHelpers(unittest.TestCase):
 
     profile = ble_bridge.MATTER_BLE_PROFILE
     adv = profile.build_adv_data(discriminator=0xABC, vendor_id=0xFFF1)
+    self.assertEqual(len(adv), 19)
+    self.assertLessEqual(len(adv), 31)
+    self.assertIn(bytes([0x03, 0x03, 0xF6, 0xFF]), adv)
     svc = profile.parse_service_data(adv)
     self.assertEqual(profile.discriminator_from_service_data(svc), 0xABC)
+
+    adv_strict = ble_bridge.build_matter_ble_adv_payload(
+        discriminator=0xABC,
+        vendor_id=0xFFF1,
+        include_service_uuid=False,
+    )
+    self.assertEqual(len(adv_strict), 15)
+    self.assertNotIn(bytes([0x03, 0x03, 0xF6, 0xFF]), adv_strict)
+    svc_strict = profile.parse_service_data(adv_strict)
+    self.assertEqual(profile.discriminator_from_service_data(svc_strict), 0xABC)
+
     self.assertEqual(profile.local_name(0xABC), f'MATTER-{0xABC}')
     self.assertEqual(
         profile.discriminator_from_service_data(profile.default_service_data),

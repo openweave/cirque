@@ -191,7 +191,9 @@ class TestVirtualBtServer(unittest.TestCase):
     ctrl.add_h4_sink(lambda raw: captured_raw.append(raw))
 
     expected = {
+        HciOpcode.READ_LOCAL_SUPPORTED_CODECS_V1: b'\x00\x00',
         HciOpcode.READ_LOCAL_SUPPORTED_CODECS: b'\x00\x00',
+        HciOpcode.LE_READ_BUFFER_SIZE_V2: struct.pack('<HBHB', 251, 16, 0, 0),
         HciOpcode.GET_MWS_TRANSPORT_LAYER_CONFIGURATION: b'\x00',
     }
     for opcode, return_params in expected.items():
@@ -209,6 +211,29 @@ class TestVirtualBtServer(unittest.TestCase):
       self.assertEqual(struct.unpack_from('<H', raw_evt, 4)[0], opcode)
       self.assertEqual(raw_evt[6], 0x00)
       self.assertEqual(raw_evt[7:], return_params)
+
+    # Verify LMP features report SSP Controller Support (byte 6 bit 3) + Ext.
+    captured_raw.clear()
+    ctrl.process_h4_packet(
+        H4Packet(
+            H4PacketType.COMMAND,
+            struct.pack('<HB', HciOpcode.READ_LOCAL_SUPPORTED_FEATURES, 0),
+        )
+    )
+    self.assertEqual(len(captured_raw), 1)
+    self.assertTrue(captured_raw[0][7 + 6] & 0x08)
+
+    captured_raw.clear()
+    ctrl.process_h4_packet(
+        H4Packet(
+            H4PacketType.COMMAND,
+            struct.pack('<HBB', HciOpcode.READ_LOCAL_EXT_FEATURES, 1, 1),
+        )
+    )
+    self.assertEqual(len(captured_raw), 1)
+    self.assertEqual(captured_raw[0][7], 1)
+    self.assertEqual(captured_raw[0][8], 1)
+    self.assertTrue(captured_raw[0][9] & 0x01)
 
     # Negative control: a status-only command (LE_Set_Default_PHY, 0x2031,
     # answered by the generic fallback) stays status-only.
@@ -332,6 +357,293 @@ class TestVirtualBtServer(unittest.TestCase):
     )
     central.close()
     periph.close()
+
+  def test_extended_scan_response_sets_connectable_bit_0x001b(self):
+    """Extended SCAN_RSP reports must carry Connectable bit (0x001B).
+
+    Per BT Core Spec Vol 4 Part E Section 7.7.65.13, legacy SCAN_RSP to ADV_IND
+    uses Event_Type 0x001B (Connectable | Scannable | Scan_Response | Legacy).
+    """
+    hub = LinkLayerHub()
+    scanner = VirtualBluetoothController('hci1', '00:11:22:33:44:55', hub)
+    periph = VirtualBluetoothController('hci0', 'AA:BB:CC:DD:EE:02', hub)
+    captured_raw = []
+    scanner.add_h4_sink(captured_raw.append)
+    try:
+      periph.state.adv_enabled = True
+      periph.state.adv_data = b'\x02\x01\x06\x03\x03\xed\xfe'
+      periph.state.scan_rsp_data = b'\x13\x09Virtual BLE Device'
+
+      # Active scan + LE Extended Scan Enable (0x2042).
+      self.assertEqual(
+          self._command_complete(
+              scanner,
+              HciOpcode.LE_SET_EXTENDED_SCAN_PARAMETERS,
+              b'\x00\x00\x01\x01\x10\x00\x10\x00',
+          )[0],
+          0x00,
+      )
+      scanner.process_h4_packet(
+          H4Packet(
+              H4PacketType.COMMAND,
+              struct.pack('<HB', HciOpcode.LE_SET_EXTENDED_SCAN_ENABLE, 6)
+              + b'\x01\x00\x00\x00\x00\x00',
+          )
+      )
+      cmd_complete_evts = [
+          raw
+          for raw in captured_raw
+          if len(raw) >= 7
+          and raw[0] == int(H4PacketType.EVENT)
+          and raw[1] == 0x0E
+          and struct.unpack_from('<H', raw, 4)[0]
+          == HciOpcode.LE_SET_EXTENDED_SCAN_ENABLE
+      ]
+      self.assertEqual(len(cmd_complete_evts), 1)
+      self.assertEqual(cmd_complete_evts[0][6], 0x00)
+      periph.broadcast_advertising_once()
+
+      ext_reports = [
+          raw
+          for raw in captured_raw
+          if len(raw) >= 7
+          and raw[0] == int(H4PacketType.EVENT)
+          and raw[1] == 0x3E
+          and raw[3] == 0x0D
+      ]
+      event_types = [struct.unpack_from('<H', raw, 5)[0] for raw in ext_reports]
+      self.assertIn(0x0013, event_types)
+      self.assertIn(0x001B, event_types)
+      self.assertNotIn(0x001A, event_types)
+    finally:
+      scanner.close()
+      periph.close()
+
+  def test_multi_advertising_sets_concurrent_broadcast_and_lifecycle(self):
+    """Verifies 8 supported adv sets and concurrent 0xFEE1 + 0xFEE2 beacons."""
+    hub = LinkLayerHub()
+    scanner = VirtualBluetoothController('hci1', '00:11:22:33:44:55', hub)
+    periph = VirtualBluetoothController('hci0', 'AA:BB:CC:DD:EE:03', hub)
+    captured_raw = []
+    scanner.add_h4_sink(captured_raw.append)
+    try:
+      # Verify LE_READ_NUM_SUPPORTED_ADV_SETS == 8 and MAX_ADV_DATA_LEN == 251.
+      self.assertEqual(
+          self._command_complete(
+              periph, HciOpcode.LE_READ_NUM_SUPPORTED_ADV_SETS
+          ),
+          (0x00, struct.pack('<B', 8)),
+      )
+      self.assertEqual(
+          self._command_complete(periph, HciOpcode.LE_READ_MAX_ADV_DATA_LEN),
+          (0x00, struct.pack('<H', 251)),
+      )
+
+      # Configure Set 0 (0xFEE1) and Set 1 (0xFEE2).
+      for handle, rand_addr, adv_payload in (
+          (0, 'C0:00:00:00:01:00', b'\x02\x01\x06\x03\x03\xe1\xfe'),
+          (1, 'C0:00:00:00:01:01', b'\x02\x01\x06\x03\x03\xe2\xfe'),
+      ):
+        ext_params = bytearray(25)
+        ext_params[0] = handle
+        ext_params[10] = 0x01  # Own_Address_Type = Random
+        status, ret = self._command_complete(
+            periph,
+            HciOpcode.LE_SET_EXTENDED_ADVERTISING_PARAMETERS,
+            bytes(ext_params),
+        )
+        self.assertEqual(status, 0x00)
+        self.assertEqual(len(ret), 1)
+        self.assertEqual(
+            self._command_complete(
+                periph,
+                HciOpcode.LE_SET_ADVERTISING_SET_RANDOM_ADDRESS,
+                bytes([handle]) + str_to_bdaddr_bytes(rand_addr),
+            ),
+            (0x00, b''),
+        )
+        self.assertEqual(
+            self._command_complete(
+                periph,
+                HciOpcode.LE_SET_EXTENDED_ADVERTISING_DATA,
+                bytes([handle, 0x03, 0x00, len(adv_payload)]) + adv_payload,
+            ),
+            (0x00, b''),
+        )
+
+      # Enable both sets simultaneously.
+      enable_params = bytes([
+          0x01,  # Enable
+          0x02,  # Num_Sets = 2
+          0x00,
+          0x00,
+          0x00,
+          0x00,  # Handle 0
+          0x01,
+          0x00,
+          0x00,
+          0x00,  # Handle 1
+      ])
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE,
+              enable_params,
+          ),
+          (0x00, b''),
+      )
+      self.assertTrue(periph.state.adv_enabled)
+      self.assertEqual(periph.state.adv_data, b'\x02\x01\x06\x03\x03\xe1\xfe')
+
+      # Enable extended scanning on scanner and broadcast both sets.
+      self.assertEqual(
+          self._command_complete(
+              scanner,
+              HciOpcode.LE_SET_EXTENDED_SCAN_PARAMETERS,
+              b'\x00\x00\x01\x01\x10\x00\x10\x00',
+          )[0],
+          0x00,
+      )
+      scanner.process_h4_packet(
+          H4Packet(
+              H4PacketType.COMMAND,
+              struct.pack('<HB', HciOpcode.LE_SET_EXTENDED_SCAN_ENABLE, 6)
+              + b'\x01\x00\x00\x00\x00\x00',
+          )
+      )
+      captured_raw.clear()
+      periph.broadcast_advertising_once()
+
+      report_payloads = [
+          raw[29:]
+          for raw in captured_raw
+          if len(raw) >= 29
+          and raw[0] == int(H4PacketType.EVENT)
+          and raw[1] == 0x3E
+          and raw[3] == 0x0D
+          and struct.unpack_from('<H', raw, 5)[0] == 0x0013
+      ]
+      self.assertIn(b'\x02\x01\x06\x03\x03\xe1\xfe', report_payloads)
+      self.assertIn(b'\x02\x01\x06\x03\x03\xe2\xfe', report_payloads)
+
+      # Remove handle 0: handle 1 must stay active.
+      self.assertEqual(
+          self._command_complete(periph, HciOpcode.LE_REMOVE_ADV_SET, b'\x00'),
+          (0x00, b''),
+      )
+      self.assertNotIn(0, periph.state.adv_sets)
+      self.assertIn(1, periph.state.adv_sets)
+      self.assertTrue(periph.state.adv_enabled)
+
+      # Clear all sets.
+      self.assertEqual(
+          self._command_complete(periph, HciOpcode.LE_CLEAR_ADV_SETS),
+          (0x00, b''),
+      )
+      self.assertEqual(periph.state.adv_sets, {})
+      self.assertFalse(periph.state.adv_enabled)
+    finally:
+      scanner.close()
+      periph.close()
+
+  def test_remove_adv_set_handle_zero_unregisters_random_addr(self):
+    hub = LinkLayerHub()
+    periph = VirtualBluetoothController(
+        controller_id='periph-rm0',
+        bd_addr='AA:BB:CC:DD:EE:61',
+        phy_hub=hub,
+    )
+    try:
+      rand_addr = 'C0:00:00:00:02:00'
+      ext_params = bytearray(25)
+      ext_params[0] = 0
+      ext_params[10] = 0x01  # Own_Address_Type = Random
+      status, _ = self._command_complete(
+          periph,
+          HciOpcode.LE_SET_EXTENDED_ADVERTISING_PARAMETERS,
+          bytes(ext_params),
+      )
+      self.assertEqual(status, 0x00)
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_ADVERTISING_SET_RANDOM_ADDRESS,
+              bytes([0]) + str_to_bdaddr_bytes(rand_addr),
+          ),
+          (0x00, b''),
+      )
+      self.assertEqual(periph.state.random_addr, rand_addr)
+      self.assertIn(rand_addr, hub._local_listeners)
+
+      # Removing handle 0 must clear mirrored state.random_addr and unregister.
+      self.assertEqual(
+          self._command_complete(periph, HciOpcode.LE_REMOVE_ADV_SET, b'\x00'),
+          (0x00, b''),
+      )
+      self.assertEqual(periph.state.random_addr, '')
+      self.assertNotIn(rand_addr, hub._local_listeners)
+    finally:
+      periph.close()
+
+  def test_clear_adv_sets_and_reset_unregister_handle_zero_random_addr(self):
+    hub = LinkLayerHub()
+    periph = VirtualBluetoothController(
+        controller_id='periph-clr-rst',
+        bd_addr='AA:BB:CC:DD:EE:62',
+        phy_hub=hub,
+    )
+    try:
+      rand_clear = 'C0:00:00:00:02:10'
+      ext_params = bytearray(25)
+      ext_params[0] = 0
+      ext_params[10] = 0x01
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_EXTENDED_ADVERTISING_PARAMETERS,
+              bytes(ext_params),
+          )[0],
+          0x00,
+      )
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_ADVERTISING_SET_RANDOM_ADDRESS,
+              bytes([0]) + str_to_bdaddr_bytes(rand_clear),
+          ),
+          (0x00, b''),
+      )
+      self.assertIn(rand_clear, hub._local_listeners)
+
+      # LE_CLEAR_ADV_SETS must clear handle-0 mirrored random_addr and
+      # unregister it from phy_hub.
+      self.assertEqual(
+          self._command_complete(periph, HciOpcode.LE_CLEAR_ADV_SETS),
+          (0x00, b''),
+      )
+      self.assertEqual(periph.state.random_addr, '')
+      self.assertNotIn(rand_clear, hub._local_listeners)
+
+      # Now register a new handle-0 random addr and verify RESET unregisters it.
+      rand_reset = 'C0:00:00:00:02:20'
+      self.assertEqual(
+          self._command_complete(
+              periph,
+              HciOpcode.LE_SET_ADVERTISING_SET_RANDOM_ADDRESS,
+              bytes([0]) + str_to_bdaddr_bytes(rand_reset),
+          ),
+          (0x00, b''),
+      )
+      self.assertIn(rand_reset, hub._local_listeners)
+      self.assertEqual(
+          self._command_complete(periph, HciOpcode.RESET),
+          (0x00, b''),
+      )
+      self.assertEqual(periph.state.random_addr, '')
+      self.assertEqual(periph.state.adv_sets, {})
+      self.assertNotIn(rand_reset, hub._local_listeners)
+    finally:
+      periph.close()
 
 
 def _other_local_ipv4_addresses():

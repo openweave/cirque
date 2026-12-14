@@ -112,8 +112,18 @@ def build_matter_ble_adv_payload(
     product_id: int = 0x8001,
     additional_data: bool = False,
     extended_announcement: bool = False,
+    include_service_uuid: bool = True,
 ) -> bytes:
-  """Builds Matter BLE 0xFFF6 Service Data AD payload (Core Spec 5.4.2.5.1)."""
+  """Builds Matter BLE 0xFFF6 Service Data AD payload (Core Spec 5.4.2.5.1).
+
+  When ``include_service_uuid`` is True (default), matches Linux BlueZ
+  ``LEAdvertisement1`` (``ServiceUUIDs`` + ``ServiceData``, as used by Matter
+  ``BluezAdvertisement.cpp``): emits Flags (0x01), Complete 16-bit Service
+  Class UUIDs 0xFFF6 (0x03, needed for Android ``ScanFilter.setServiceUuid``),
+  and 0xFFF6 Service Data (0x16). Total payload is 19 bytes (<= 31-byte legacy
+  BLE adv limit). Setting ``include_service_uuid=False`` emits the 15-byte
+  Flags + 0x16 Service Data payload only.
+  """
   op_code = 0x00
   disc_and_version = discriminator & 0x0FFF
   flags = (0x01 if additional_data else 0x00) | (
@@ -125,8 +135,9 @@ def build_matter_ble_adv_payload(
       '<BHHHB', op_code, disc_and_version, vid, pid, flags
   )
   ad_flags = bytes([0x02, 0x01, 0x06])
+  ad_uuids = bytes([0x03, 0x03, 0xF6, 0xFF]) if include_service_uuid else b''
   ad_svc = bytes([len(service_data) + 3, 0x16, 0xF6, 0xFF]) + service_data
-  return ad_flags + ad_svc
+  return ad_flags + ad_uuids + ad_svc
 
 
 def parse_matter_ble_service_data(adv_data: bytes) -> Optional[bytes]:

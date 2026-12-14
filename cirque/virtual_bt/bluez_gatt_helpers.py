@@ -20,10 +20,11 @@ helpers for userspace BlueZ emulation.
 import logging
 import os
 import time
-from typing import Dict, Optional, Set
+from typing import Dict, List, Optional, Set
 from xml.sax.saxutils import escape as xml_escape
 
 from cirque.virtual_bt.adapter_bridge import VirtualBluezAdapterBridge
+from cirque.virtual_bt.att_db import uuid_matches
 from cirque.virtual_bt.gatt_profile import BleGattProfile, get_default_profile
 
 logger = logging.getLogger('VirtualBtBluezGattHelpers')
@@ -308,14 +309,40 @@ def build_managed_objects_dict(
   return objects
 
 
+def is_gatt_acquire_unsupported_error(error_text: str) -> bool:
+  """Returns True only for explicit UnknownMethod/NotSupported D-Bus errors."""
+  return any(
+      tok in error_text
+      for tok in (
+          'org.freedesktop.DBus.Error.UnknownMethod',
+          'org.bluez.Error.NotSupported',
+          'UnknownMethod',
+          'NotSupported',
+      )
+  )
+
+
 def acquire_gatt_characteristic_fd(
     app_conn,
     sender: str,
     char_path: str,
     method_name: str,
     periph_dev_path: str,
+    error_out: Optional[List[str]] = None,
 ) -> Optional[int]:
-  """Calls AcquireWrite or AcquireNotify on a peripheral GATT characteristic."""
+  """Calls AcquireWrite or AcquireNotify on a peripheral GATT characteristic.
+
+  Args:
+    app_conn: Gio.DBusConnection used to reach the peripheral GATT application.
+    sender: D-Bus bus name owning the GATT application.
+    char_path: Object path of the GattCharacteristic1 instance.
+    method_name: Either 'AcquireWrite' or 'AcquireNotify'.
+    periph_dev_path: Object path of the peer BlueZ Device1 object.
+    error_out: Optional list populated with the last exception string on None.
+
+  Returns:
+    The stolen blocking UNIX socket FD, or None if acquisition failed.
+  """
   from gi.repository import GLib  # pylint: disable=g-import-not-at-top
 
   opts = GLib.Variant(
@@ -327,6 +354,7 @@ def acquire_gatt_characteristic_fd(
           },
       ),
   )
+  last_error = ''
   for _ in range(30):
     try:
       _, fd_list = app_conn.call_with_unix_fd_list_sync(
@@ -349,25 +377,61 @@ def acquire_gatt_characteristic_fd(
           logger.debug('set_blocking failed on fd %d: %s', fd, exc)
         return fd
     except Exception as exc:  # pylint: disable=broad-exception-caught
+      last_error = str(exc)
       logger.info(
           'acquire_gatt_characteristic_fd %s on %s failed: %s',
           method_name,
           char_path,
           exc,
       )
-      if 'ServiceUnknown' in str(exc) or 'NameHasNoOwner' in str(exc):
+      if any(
+          tok in last_error
+          for tok in (
+              'ServiceUnknown',
+              'NameHasNoOwner',
+              'UnknownMethod',
+              'UnknownObject',
+              'NotSupported',
+          )
+      ):
         break
       time.sleep(0.05)
+  if error_out is not None and last_error:
+    error_out.append(last_error)
   return None
 
 
-def query_advertisement_discriminator(
+def extract_peripheral_char_paths(
+    objects: Dict[str, Dict[str, Dict[str, object]]],
+    write_uuid: str,
+    indicate_uuid: str,
+) -> Dict[str, str]:
+  """Maps 'c1'/'c2' roles to registered GattCharacteristic1 D-Bus paths."""
+  paths: Dict[str, str] = {}
+  for obj_path, ifaces in objects.items():
+    char_props = ifaces.get('org.bluez.GattCharacteristic1')
+    if not isinstance(char_props, dict):
+      continue
+    raw_uuid = char_props.get('UUID')
+    if not raw_uuid:
+      continue
+    char_uuid = (
+        raw_uuid.unpack() if hasattr(raw_uuid, 'unpack') else str(raw_uuid)
+    )
+    if 'c1' not in paths and uuid_matches(char_uuid, write_uuid):
+      paths['c1'] = str(obj_path)
+    elif 'c2' not in paths and uuid_matches(char_uuid, indicate_uuid):
+      paths['c2'] = str(obj_path)
+  return paths
+
+
+def query_advertisement_service_data(
     connection,
     sender: str,
     adv_path: str,
     profile: Optional[BleGattProfile] = None,
-) -> int:
-  """Queries the profile discriminator from an LEAdvertisement1 object."""
+) -> bytes:
+  """Queries raw profile ServiceData bytes from an LEAdvertisement1 object."""
   from gi.repository import GLib  # pylint: disable=g-import-not-at-top
 
   profile = profile or get_default_profile()
@@ -384,17 +448,25 @@ def query_advertisement_discriminator(
         None,
     )
     sdata = res.unpack()[0]
-    raw = b''
     for key in profile.service_data_keys():
       if sdata.get(key):
-        raw = bytes(sdata[key])
-        break
-    disc = profile.discriminator_from_service_data(raw) if raw else None
-    if disc is not None:
-      return disc
+        return bytes(sdata[key])
   except Exception as exc:  # pylint: disable=broad-exception-caught
-    logger.debug('query_advertisement_discriminator notice: %s', exc)
-  return profile.default_discriminator
+    logger.debug('query_advertisement_service_data notice: %s', exc)
+  return b''
+
+
+def query_advertisement_discriminator(
+    connection,
+    sender: str,
+    adv_path: str,
+    profile: Optional[BleGattProfile] = None,
+) -> int:
+  """Queries the profile discriminator from an LEAdvertisement1 object."""
+  profile = profile or get_default_profile()
+  raw = query_advertisement_service_data(connection, sender, adv_path, profile)
+  disc = profile.discriminator_from_service_data(raw) if raw else None
+  return disc if disc is not None else profile.default_discriminator
 
 
 def query_app_managed_objects(connection, sender: str, app_path: str) -> dict:

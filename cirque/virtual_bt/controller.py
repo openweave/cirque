@@ -17,12 +17,14 @@ import logging
 import struct
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from cirque.virtual_bt.hci_h4 import (
+    AdvertisingSetState,
     H4Packet,
     H4PacketType,
     HciOpcode,
+    MAX_SUPPORTED_ADV_SETS,
     STATUS_ONLY_HCI_OPCODES,
     VirtualControllerState,
     bdaddr_bytes_to_str,
@@ -30,13 +32,13 @@ from cirque.virtual_bt.hci_h4 import (
     build_command_status_event,
     build_disconnection_complete_event,
     build_le_advertising_report_event,
-    build_le_extended_advertising_report_event,
     build_le_connection_complete_event,
-    build_le_enhanced_connection_complete_event,
-    build_le_read_remote_features_complete_event,
-    build_read_remote_version_info_complete_event,
     build_le_connection_update_complete_event,
+    build_le_enhanced_connection_complete_event,
+    build_le_extended_advertising_report_event,
+    build_le_read_remote_features_complete_event,
     build_number_of_completed_packets_event,
+    build_read_remote_version_info_complete_event,
     build_static_hci_reply,
     controller_state_to_dict,
 )
@@ -105,14 +107,72 @@ class VirtualBluetoothController:
         return self.state.random_addr.upper()
       return self.state.bd_addr.upper()
 
+  def _all_registered_random_addrs(self) -> List[str]:
+    with self._lock:
+      random_addr = self.state.random_addr
+      adv_rand_addrs = [s.random_addr for s in self.state.adv_sets.values()]
+    addrs: List[str] = []
+    if random_addr and random_addr != '00:00:00:00:00:00':
+      addrs.append(random_addr.upper())
+    for adv_rand in adv_rand_addrs:
+      if (
+          adv_rand
+          and adv_rand != '00:00:00:00:00:00'
+          and adv_rand.upper() not in addrs
+      ):
+        addrs.append(adv_rand.upper())
+    return addrs
+
+  def _unregister_unused_random_addr(self, addr: str) -> None:
+    addr_upper = addr.upper()
+    if (
+        not addr_upper
+        or addr_upper == '00:00:00:00:00:00'
+        or addr_upper == self.state.bd_addr.upper()
+    ):
+      return
+    with self._lock:
+      still_used = self.state.random_addr.upper() == addr_upper or any(
+          s.random_addr.upper() == addr_upper
+          for s in self.state.adv_sets.values()
+      )
+    if not still_used:
+      self.phy_hub.unregister_local_endpoint(addr_upper)
+
+  def _effective_adv_set_addr(self, adv_set: AdvertisingSetState) -> str:
+    if adv_set.own_addr_type == 0x01:
+      if adv_set.random_addr and adv_set.random_addr != '00:00:00:00:00:00':
+        return adv_set.random_addr.upper()
+      return self._effective_bd_addr()
+    return self.state.bd_addr.upper()
+
+  def _get_active_adv_sets(self) -> List[Tuple[str, int, bytes, bytes]]:
+    """Returns active (src_addr, addr_type, adv_data, scan_rsp_data) tuples."""
+    with self._lock:
+      active: List[Tuple[str, int, bytes, bytes]] = []
+      for adv_set in self.state.adv_sets.values():
+        if adv_set.enabled:
+          active.append((
+              self._effective_adv_set_addr(adv_set),
+              adv_set.own_addr_type,
+              adv_set.adv_data,
+              adv_set.scan_rsp_data,
+          ))
+      if not active and self.state.adv_enabled:
+        active.append((
+            self._effective_bd_addr(),
+            self.state.own_addr_type,
+            self.state.adv_data,
+            self.state.scan_rsp_data,
+        ))
+      return active
+
   def close(self) -> None:
     self._adv_stop_event.set()
     self.phy_hub.unregister_local_endpoint(self.state.bd_addr)
-    if (
-        self.state.random_addr
-        and self.state.random_addr != '00:00:00:00:00:00'
-    ):
-      self.phy_hub.unregister_local_endpoint(self.state.random_addr.upper())
+    for addr in self._all_registered_random_addrs():
+      if addr != self.state.bd_addr.upper():
+        self.phy_hub.unregister_local_endpoint(addr)
     if self._pcap_writer is not None:
       self._pcap_writer.close()
       self._pcap_writer = None
@@ -146,33 +206,30 @@ class VirtualBluetoothController:
         logger.warning('Error dispatching H4 packet to sink: %s', exc)
 
   def broadcast_advertising_once(self) -> None:
-    """Broadcasts an ADV_IND frame onto the Link Layer PHY bus."""
-    with self._lock:
-      if not self.state.adv_enabled:
-        return
-      adv_payload, addr_type = self.state.adv_data, self.state.own_addr_type
-      src_addr = self._effective_bd_addr()
-    self.phy_hub.transmit(
-        LinkLayerFrame(
-            pdu_type=LinkLayerPduType.ADV_IND.value,
-            src_bd_addr=src_addr,
-            dst_bd_addr='FF:FF:FF:FF:FF:FF',
-            src_addr_type=addr_type,
-            payload_hex=adv_payload.hex(),
-        )
-    )
+    """Broadcasts ADV_IND frames for all enabled advertising sets onto PHY."""
+    active_sets = self._get_active_adv_sets()
+    if not active_sets:
+      return
+    for src_addr, addr_type, adv_payload, _ in active_sets:
+      self.phy_hub.transmit(
+          LinkLayerFrame(
+              pdu_type=LinkLayerPduType.ADV_IND.value,
+              src_bd_addr=src_addr,
+              dst_bd_addr='FF:FF:FF:FF:FF:FF',
+              src_addr_type=addr_type,
+              payload_hex=adv_payload.hex(),
+          )
+      )
 
   def _adv_beacon_loop(self) -> None:
-    """Periodically rebroadcasts `ADV_IND` every 80ms while advertising is on.
+    """Periodically rebroadcasts `ADV_IND` while advertising is enabled.
 
     This ensures a Central controller that enables scanning *after* the
     Peripheral called `LE_Set_Advertising_Enable(1)` still discovers the
     peripheral without waiting for an explicit `SCAN_REQ`.
     """
     while not self._adv_stop_event.is_set():
-      with self._lock:
-        enabled = self.state.adv_enabled
-      if not enabled:
+      if not self._get_active_adv_sets():
         break
       self.broadcast_advertising_once()
       self._adv_stop_event.wait(0.8)
@@ -202,6 +259,12 @@ class VirtualBluetoothController:
   def reset_state(self) -> None:
     """Clears controller advertising, scanning, initiation, filter, and links."""
     with self._lock:
+      old_rand = self.state.random_addr
+      old_set_addrs = [
+          s.random_addr for s in self.state.adv_sets.values() if s.random_addr
+      ]
+      self.state.random_addr = ''
+      self.state.adv_sets.clear()
       self.state.adv_enabled = False
       self.state.scan_enabled = False
       self.state.initiating = False
@@ -211,6 +274,10 @@ class VirtualBluetoothController:
       self._peer_to_handle.clear()
       self._acl_rx_reassembly.clear()
       self._next_handle = 0x0040
+    if old_rand:
+      self._unregister_unused_random_addr(old_rand)
+    for addr in old_set_addrs:
+      self._unregister_unused_random_addr(addr)
 
   def _handle_info_or_baseband_command(
       self, opcode: int, params: bytes
@@ -219,6 +286,21 @@ class VirtualBluetoothController:
     if opcode == HciOpcode.RESET:
       self.reset_state()
       self.emit_h4(build_command_complete_event(opcode, 0x00))
+      return True
+    if opcode == HciOpcode.READ_LOCAL_EXT_FEATURES:
+      page = params[0] if params else 0
+      if page == 0:
+        ext_feats = bytes([0, 0, 0, 0, 0x60, 0, 0x08, 0x80])
+      elif page == 1:
+        host_byte = 0x01 | (0x02 if self.state.le_host_support else 0x00)
+        ext_feats = bytes([host_byte, 0, 0, 0, 0, 0, 0, 0])
+      else:
+        ext_feats = bytes(8)
+      self.emit_h4(
+          build_command_complete_event(
+              opcode, 0x00, struct.pack('<BB8s', page, 1, ext_feats)
+          )
+      )
       return True
     reply = build_static_hci_reply(opcode, self.state)
     if reply is not None:
@@ -236,12 +318,25 @@ class VirtualBluetoothController:
       self.state.le_event_mask = params[:8]
     elif opcode not in (
         HciOpcode.SET_EVENT_MASK,
+        HciOpcode.WRITE_EXTENDED_INQUIRY_RESPONSE,
         HciOpcode.WRITE_LE_HOST_SUPPORT,
         HciOpcode.LE_SET_EVENT_MASK,
     ):
       return False
     self.emit_h4(build_command_complete_event(opcode, 0x00))
     return True
+
+  def _get_or_create_adv_set(
+      self, handle: int
+  ) -> Optional[AdvertisingSetState]:
+    adv_set = self.state.adv_sets.get(handle)
+    if adv_set is not None:
+      return adv_set
+    if len(self.state.adv_sets) >= MAX_SUPPORTED_ADV_SETS:
+      return None
+    adv_set = AdvertisingSetState(handle=handle)
+    self.state.adv_sets[handle] = adv_set
+    return adv_set
 
   def _handle_le_adv_or_scan_command(self, opcode: int, params: bytes) -> bool:
     """Handles LE advertising and scanning configuration HCI opcodes."""
@@ -250,42 +345,152 @@ class VirtualBluetoothController:
       with self._lock:
         old_rand = self.state.random_addr.upper()
         self.state.random_addr = new_rand
-      if (
-          old_rand
-          and old_rand != '00:00:00:00:00:00'
-          and old_rand != self.state.bd_addr
-      ):
-        self.phy_hub.unregister_local_endpoint(old_rand)
+      self._unregister_unused_random_addr(old_rand)
+      if new_rand and new_rand != '00:00:00:00:00:00':
+        self.phy_hub.register_local_endpoint(new_rand, self.on_phy_frame)
+    elif opcode == HciOpcode.LE_SET_ADVERTISING_SET_RANDOM_ADDRESS:
+      if len(params) < 7:
+        self.emit_h4(build_command_complete_event(opcode, 0x12))
+        return True
+      handle = params[0]
+      new_rand = bdaddr_bytes_to_str(params[1:7]).upper()
+      old_rand = ''
+      with self._lock:
+        adv_set = self._get_or_create_adv_set(handle)
+        if adv_set is not None:
+          old_rand = adv_set.random_addr.upper()
+          adv_set.random_addr = new_rand
+          if handle == 0:
+            self.state.random_addr = new_rand
+      if adv_set is None:
+        self.emit_h4(build_command_complete_event(opcode, 0x07))
+        return True
+      self._unregister_unused_random_addr(old_rand)
       if new_rand and new_rand != '00:00:00:00:00:00':
         self.phy_hub.register_local_endpoint(new_rand, self.on_phy_frame)
     elif opcode == HciOpcode.LE_SET_ADVERTISING_PARAMETERS:
       if len(params) < 15:
         self.emit_h4(build_command_complete_event(opcode, 0x12))
         return True
-      self.state.adv_params = params
-      # Byte 5 of LE_Set_Advertising_Parameters is Own_Address_Type.
-      self.state.own_addr_type = params[5]
-    elif opcode in (
-        HciOpcode.LE_SET_ADVERTISING_DATA,
-        HciOpcode.LE_SET_EXTENDED_ADVERTISING_DATA,
-    ):
-      # Legacy LE_Set_Advertising_Data (0x2008) has a 1-byte length header
-      # (`[Adv_Data_Len][Adv_Data:31B]`), whereas Extended Advertising Data
-      # (0x2037) has a 4-byte header (`[Adv_Handle][Op][Frag_Pref][Len]`).
-      off = 1 if opcode == HciOpcode.LE_SET_ADVERTISING_DATA else 4
-      if len(params) >= off:
-        self.state.adv_data = params[
-            off : off + min(params[off - 1], len(params) - off)
+      with self._lock:
+        self.state.adv_params = params
+        # Byte 5 of LE_Set_Advertising_Parameters is Own_Address_Type.
+        self.state.own_addr_type = params[5]
+    elif opcode == HciOpcode.LE_SET_EXTENDED_ADVERTISING_PARAMETERS:
+      if len(params) < 25:
+        self.emit_h4(
+            build_command_complete_event(opcode, 0x12, struct.pack('<b', 0))
+        )
+        return True
+      handle = params[0]
+      own_addr_type = params[10]
+      with self._lock:
+        adv_set = self._get_or_create_adv_set(handle)
+        if adv_set is not None:
+          adv_set.adv_params = params
+          adv_set.own_addr_type = own_addr_type
+          if handle == 0:
+            self.state.adv_params = params
+            self.state.own_addr_type = own_addr_type
+      if adv_set is None:
+        self.emit_h4(
+            build_command_complete_event(opcode, 0x07, struct.pack('<b', 0))
+        )
+        return True
+      # Core Spec Vol 4 Part E 7.8.53: returns Status + Selected_Tx_Power (1B).
+      self.emit_h4(
+          build_command_complete_event(opcode, 0x00, struct.pack('<b', 0))
+      )
+      return True
+    elif opcode == HciOpcode.LE_SET_ADVERTISING_DATA:
+      if len(params) >= 1:
+        with self._lock:
+          self.state.adv_data = params[1 : 1 + min(params[0], len(params) - 1)]
+    elif opcode == HciOpcode.LE_SET_EXTENDED_ADVERTISING_DATA:
+      if len(params) < 4:
+        self.emit_h4(build_command_complete_event(opcode, 0x12))
+        return True
+      handle, op, _frag_pref, data_len = (
+          params[0],
+          params[1],
+          params[2],
+          params[3],
+      )
+      chunk = params[4 : 4 + min(data_len, len(params) - 4)]
+      with self._lock:
+        adv_set = self._get_or_create_adv_set(handle)
+        if adv_set is not None:
+          if op in (0x01, 0x03):
+            adv_set.adv_data = chunk
+          elif op in (0x00, 0x02):
+            adv_set.adv_data += chunk
+          if handle == 0:
+            self.state.adv_data = adv_set.adv_data
+      if adv_set is None:
+        self.emit_h4(build_command_complete_event(opcode, 0x07))
+        return True
+    elif opcode == HciOpcode.LE_SET_SCAN_RESPONSE_DATA:
+      if len(params) >= 1:
+        with self._lock:
+          self.state.scan_rsp_data = params[
+              1 : 1 + min(params[0], len(params) - 1)
+          ]
+    elif opcode == HciOpcode.LE_SET_EXTENDED_SCAN_RESPONSE_DATA:
+      if len(params) < 4:
+        self.emit_h4(build_command_complete_event(opcode, 0x12))
+        return True
+      handle, op, _frag_pref, data_len = (
+          params[0],
+          params[1],
+          params[2],
+          params[3],
+      )
+      chunk = params[4 : 4 + min(data_len, len(params) - 4)]
+      with self._lock:
+        adv_set = self._get_or_create_adv_set(handle)
+        if adv_set is not None:
+          if op in (0x01, 0x03):
+            adv_set.scan_rsp_data = chunk
+          elif op in (0x00, 0x02):
+            adv_set.scan_rsp_data += chunk
+          if handle == 0:
+            self.state.scan_rsp_data = adv_set.scan_rsp_data
+      if adv_set is None:
+        self.emit_h4(build_command_complete_event(opcode, 0x07))
+        return True
+    elif opcode == HciOpcode.LE_REMOVE_ADV_SET:
+      if len(params) < 1:
+        self.emit_h4(build_command_complete_event(opcode, 0x12))
+        return True
+      handle = params[0]
+      old_rand = ''
+      with self._lock:
+        removed = self.state.adv_sets.pop(handle, None)
+        if removed is not None:
+          old_rand = removed.random_addr
+          if handle == 0 and self.state.random_addr.upper() == old_rand.upper():
+            self.state.random_addr = ''
+        self.state.adv_enabled = any(
+            s.enabled for s in self.state.adv_sets.values()
+        )
+      if old_rand:
+        self._unregister_unused_random_addr(old_rand)
+    elif opcode == HciOpcode.LE_CLEAR_ADV_SETS:
+      with self._lock:
+        old_addrs = [
+            s.random_addr for s in self.state.adv_sets.values() if s.random_addr
         ]
-    elif opcode in (
-        HciOpcode.LE_SET_SCAN_RESPONSE_DATA,
-        HciOpcode.LE_SET_EXTENDED_SCAN_RESPONSE_DATA,
-    ):
-      off = 1 if opcode == HciOpcode.LE_SET_SCAN_RESPONSE_DATA else 4
-      if len(params) >= off:
-        self.state.scan_rsp_data = params[
-            off : off + min(params[off - 1], len(params) - off)
-        ]
+        set_zero = self.state.adv_sets.get(0)
+        if (
+            set_zero is not None
+            and set_zero.random_addr
+            and self.state.random_addr.upper() == set_zero.random_addr.upper()
+        ):
+          self.state.random_addr = ''
+        self.state.adv_sets.clear()
+        self.state.adv_enabled = False
+      for addr in old_addrs:
+        self._unregister_unused_random_addr(addr)
     elif opcode in (
         HciOpcode.LE_SET_SCAN_PARAMETERS,
         HciOpcode.LE_SET_EXTENDED_SCAN_PARAMETERS,
@@ -311,19 +516,42 @@ class VirtualBluetoothController:
         HciOpcode.LE_SET_ADVERTISING_ENABLE,
         HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE,
     )
+    any_adv_enabled = False
     with self._lock:
-      if is_adv:
+      if opcode == HciOpcode.LE_SET_EXTENDED_ADVERTISING_ENABLE:
+        if len(params) >= 2:
+          num_sets = params[1]
+          if not enable and num_sets == 0:
+            for adv_set in self.state.adv_sets.values():
+              adv_set.enabled = False
+          else:
+            for i in range(num_sets):
+              off = 2 + i * 4
+              if off >= len(params):
+                break
+              handle = params[off]
+              adv_set = self._get_or_create_adv_set(handle)
+              if adv_set is not None:
+                adv_set.enabled = enable
+        else:
+          adv_set = self._get_or_create_adv_set(0)
+          if adv_set is not None:
+            adv_set.enabled = enable
+        any_adv_enabled = any(s.enabled for s in self.state.adv_sets.values())
+        self.state.adv_enabled = any_adv_enabled
+      elif is_adv:
         self.state.adv_enabled = enable
+        any_adv_enabled = enable
       else:
         self.state.scan_enabled = enable
         self.state.extended_scan = (
             opcode == HciOpcode.LE_SET_EXTENDED_SCAN_ENABLE
         )
     self.emit_h4(build_command_complete_event(opcode, 0x00))
-    if enable and is_adv:
+    if is_adv and any_adv_enabled:
       self.broadcast_advertising_once()
       self._start_adv_beacon_loop()
-    elif enable:
+    elif not is_adv and enable:
       # When scanning starts, broadcast an immediate SCAN_REQ onto the virtual
       # PHY so any already-advertising peripherals respond immediately with
       # ADV_IND + optional SCAN_RSP.
@@ -380,11 +608,12 @@ class VirtualBluetoothController:
           peer_addr = first_addr
           peer_type = self.state.filter_accept_list[first_addr]
 
+    direct_connect = bool(peer_addr and peer_addr != '00:00:00:00:00:00')
     with self._lock:
       self.state.extended_conn = (
           opcode == HciOpcode.LE_EXTENDED_CREATE_CONNECTION
       )
-      self.state.initiating = True
+      self.state.initiating = not direct_connect
       self.state.initiating_params = {
           'filter_policy': filter_policy,
           'peer_addr': peer_addr,
@@ -395,9 +624,7 @@ class VirtualBluetoothController:
       }
     self.emit_h4(build_command_status_event(opcode, 0x00))
 
-    if peer_addr and peer_addr != '00:00:00:00:00:00':
-      with self._lock:
-        self.state.initiating = False
+    if direct_connect:
       self.phy_hub.transmit(
           LinkLayerFrame(
               pdu_type=LinkLayerPduType.CONNECT_IND.value,
@@ -695,7 +922,7 @@ class VirtualBluetoothController:
         ev_type = 0x00 if pdu == LinkLayerPduType.ADV_IND.value else 0x04
         if getattr(self.state, 'extended_scan', False):
           ext_ev_type = (
-              0x0013 if pdu == LinkLayerPduType.ADV_IND.value else 0x001A
+              0x0013 if pdu == LinkLayerPduType.ADV_IND.value else 0x001B
           )
           self.emit_h4(
               build_le_extended_advertising_report_event(
@@ -727,23 +954,26 @@ class VirtualBluetoothController:
           )
       return True
     if pdu == LinkLayerPduType.SCAN_REQ.value:
-      with self._lock:
-        adv_enabled, scan_rsp = (
-            self.state.adv_enabled,
-            self.state.scan_rsp_data or b'',
-        )
-      if adv_enabled:
-        if frame.dst_bd_addr.upper() == 'FF:FF:FF:FF:FF:FF':
+      active_sets = self._get_active_adv_sets()
+      if active_sets:
+        dst_upper = frame.dst_bd_addr.upper()
+        if dst_upper == 'FF:FF:FF:FF:FF:FF':
           self.broadcast_advertising_once()
-        self.phy_hub.transmit(
-            LinkLayerFrame(
-                pdu_type=LinkLayerPduType.SCAN_RSP.value,
-                src_bd_addr=self._effective_bd_addr(),
-                dst_bd_addr=frame.src_bd_addr,
-                src_addr_type=self.state.own_addr_type,
-                payload_hex=scan_rsp.hex() if scan_rsp else '',
-            )
-        )
+          responding_sets = active_sets
+        else:
+          responding_sets = [s for s in active_sets if s[0] == dst_upper]
+          if not responding_sets:
+            responding_sets = active_sets
+        for src_addr, addr_type, _, scan_rsp in responding_sets:
+          self.phy_hub.transmit(
+              LinkLayerFrame(
+                  pdu_type=LinkLayerPduType.SCAN_RSP.value,
+                  src_bd_addr=src_addr,
+                  dst_bd_addr=frame.src_bd_addr,
+                  src_addr_type=addr_type,
+                  payload_hex=scan_rsp.hex() if scan_rsp else '',
+              )
+          )
       return True
     return False
 
@@ -753,7 +983,21 @@ class VirtualBluetoothController:
     role = 0x01 if is_periph else 0x00
     if is_periph:
       with self._lock:
-        self.state.adv_enabled = False
+        dst_upper = frame.dst_bd_addr.upper()
+        matched_set = False
+        for adv_set in self.state.adv_sets.values():
+          if (
+              adv_set.enabled
+              and self._effective_adv_set_addr(adv_set) == dst_upper
+          ):
+            adv_set.enabled = False
+            matched_set = True
+        if matched_set:
+          self.state.adv_enabled = any(
+              s.enabled for s in self.state.adv_sets.values()
+          )
+        elif not self.state.adv_sets:
+          self.state.adv_enabled = False
     else:
       with self._lock:
         self.state.initiating = False

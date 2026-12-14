@@ -247,6 +247,7 @@ class VirtualBluezAdapterBridge:
     ] = None
     self.on_cccd_callback: Optional[Callable[[int, int], None]] = None
     self.on_connection_callback: Optional[Callable[[int, str], None]] = None
+    self.on_disconnection_callback: Optional[Callable[[int, str], None]] = None
 
     # ATT Server holding genuine dynamic database for peripheral roles
     self.att_server = AttServer(AttDatabase())
@@ -1267,6 +1268,18 @@ class VirtualBluezAdapterBridge:
 
     return new_writes, new_inds, new_cfms
 
+  def _dispatch_disconnection_callbacks(
+      self, disconnected_conns: List[Tuple[int, str]]
+  ) -> None:
+    """Invokes on_disconnection_callback outside bridge locks."""
+    if self.on_disconnection_callback is None or not disconnected_conns:
+      return
+    for conn_handle, peer_bd in disconnected_conns:
+      try:
+        self.on_disconnection_callback(conn_handle, peer_bd)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning('on_disconnection_callback error: %s', exc)
+
   def _dispatch_bridge_callbacks(
       self,
       new_discoveries,
@@ -1338,6 +1351,11 @@ class VirtualBluezAdapterBridge:
         h4._acl_packets.clear()
 
       new_discoveries = []
+      disconnected_conns: List[Tuple[int, str]] = []
+      new_conns: List[Tuple[int, str]] = []
+      new_writes: List[bytes] = []
+      new_inds: List[bytes] = []
+      new_cfms = 0
       with self._lock:
         for rep in advs:
           addr = str(rep['bd_addr'])
@@ -1373,33 +1391,56 @@ class VirtualBluezAdapterBridge:
             )
         ]
         for h in stale_handles:
-          self.connected_handles.pop(h, None)
+          prev_addr = self.connected_handles.pop(h, None)
           self.discovered_gatt.pop(h, None)
+          if prev_addr is not None:
+            disconnected_conns.append((h, str(prev_addr)))
         if (
             stale_handles
             and self.auto_readvertise_on_disconnect
             and self._custom_adv_params is not None
         ):
           readvertise_params = self._custom_adv_params
-        new_conns = []
         for h, cinfo in conns.items():
           p_addr = str(cinfo['peer_bd_addr'])
           h4_gen = cinfo.get('generation')
+          had_prev = h in self.connected_handles
+          prev_addr = self.connected_handles.get(h)
           if self._set_connected_handle(h, p_addr, h4_gen=h4_gen):
+            if had_prev and prev_addr is not None:
+              disconnected_conns.append((h, str(prev_addr)))
             new_conns.append((h, p_addr))
         for reset_h in set(stale_handles) | {h for h, _ in new_conns}:
           self.att_server.reset_connection_state(reset_h)
-        self._deferred_att_callbacks = deferred_att_callbacks
-        try:
-          new_writes, new_inds, new_cfms = self._process_acl_att_packets(acls)
-        finally:
-          self._deferred_att_callbacks = None
+        if not disconnected_conns:
+          self._deferred_att_callbacks = deferred_att_callbacks
+          try:
+            new_writes, new_inds, new_cfms = self._process_acl_att_packets(acls)
+          finally:
+            self._deferred_att_callbacks = None
 
+    if disconnected_conns:
+      self._dispatch_disconnection_callbacks(disconnected_conns)
     if readvertise_params is not None:
       try:
         self.start_custom_advertising(*readvertise_params)
       except Exception as exc:
         logger.warning('Auto-readvertise after disconnect failed: %s', exc)
+    if disconnected_conns:
+      if new_conns:
+        self._dispatch_bridge_callbacks([], [], [], 0, new_conns)
+        new_conns = []
+      if acls:
+        with self._sync_lock:
+          if self.h4_client is not None:
+            with self._lock:
+              self._deferred_att_callbacks = deferred_att_callbacks
+              try:
+                new_writes, new_inds, new_cfms = (
+                    self._process_acl_att_packets(acls)
+                )
+              finally:
+                self._deferred_att_callbacks = None
     self._dispatch_bridge_callbacks(
         new_discoveries,
         new_writes,

@@ -59,6 +59,7 @@ class HciOpcode(IntEnum):
   WRITE_VOICE_SETTING = 0x0C26
   READ_NUM_SUPPORTED_IAC = 0x0C38
   READ_PAGE_SCAN_TYPE = 0x0C46
+  WRITE_EXTENDED_INQUIRY_RESPONSE = 0x0C52
   WRITE_SIMPLE_PAIRING_MODE = 0x0C56
   READ_INQ_RSP_TX_POWER = 0x0C58
   READ_DEF_ERR_DATA_REPORTING = 0x0C5A
@@ -78,6 +79,7 @@ class HciOpcode(IntEnum):
   READ_BUFFER_SIZE = 0x1005
   READ_BD_ADDR = 0x1009
   READ_DATA_BLOCK_SIZE = 0x100A
+  READ_LOCAL_SUPPORTED_CODECS_V1 = 0x100B
   READ_LOCAL_PAIRING_OPTS = 0x100C
   READ_LOCAL_SUPPORTED_CODECS = 0x100D
 
@@ -116,11 +118,15 @@ class HciOpcode(IntEnum):
   LE_SET_RPA_TIMEOUT = 0x202E
   LE_READ_MAX_DATA_LEN = 0x202F
   LE_SET_DEFAULT_PHY = 0x2031
+  LE_SET_ADVERTISING_SET_RANDOM_ADDRESS = 0x2035
   LE_SET_EXTENDED_ADVERTISING_PARAMETERS = 0x2036
   LE_SET_EXTENDED_ADVERTISING_DATA = 0x2037
   LE_SET_EXTENDED_SCAN_RESPONSE_DATA = 0x2038
   LE_SET_EXTENDED_ADVERTISING_ENABLE = 0x2039
+  LE_READ_MAX_ADV_DATA_LEN = 0x203A
   LE_READ_NUM_SUPPORTED_ADV_SETS = 0x203B
+  LE_REMOVE_ADV_SET = 0x203C
+  LE_CLEAR_ADV_SETS = 0x203D
   LE_SET_EXTENDED_SCAN_PARAMETERS = 0x2041
   LE_SET_EXTENDED_SCAN_ENABLE = 0x2042
   LE_EXTENDED_CREATE_CONNECTION = 0x2043
@@ -536,8 +542,6 @@ def build_le_connection_update_complete_event(
   return H4Packet(H4PacketType.EVENT, event_payload)
 
 
-
-
 def build_acl_packet(
     handle: int, l2cap_cid: int, l2cap_payload: bytes, pb_flag: int = 0x02
 ) -> H4Packet:
@@ -570,6 +574,23 @@ def parse_acl_packet(payload: bytes) -> Tuple[int, int, bytes]:
   return handle, l2cap_cid, l2cap_payload
 
 
+MAX_SUPPORTED_ADV_SETS = 8
+MAX_EXTENDED_ADV_DATA_LEN = 251
+
+
+@dataclass
+class AdvertisingSetState:
+  """Per-handle LE Extended Advertising set state (BT Core Spec 7.8.52-59)."""
+
+  handle: int
+  enabled: bool = False
+  own_addr_type: int = 0x00
+  random_addr: str = ''
+  adv_params: bytes = b''
+  adv_data: bytes = b''
+  scan_rsp_data: bytes = b''
+
+
 @dataclass
 class VirtualControllerState:
   """Internal state of an emulated Bluetooth LE Controller."""
@@ -585,6 +606,7 @@ class VirtualControllerState:
   adv_params: bytes = b''
   adv_data: bytes = b''
   scan_rsp_data: bytes = b''
+  adv_sets: Dict[int, AdvertisingSetState] = field(default_factory=dict)
   scan_enabled: bool = False
   scan_type: int = 0x01  # Active scan by default
   own_addr_type: int = 0x00
@@ -650,8 +672,11 @@ def build_static_hci_reply(
       # controller answers each opcode it does not implement with Unknown
       # HCI Command (0x01) rather than publishing a hand-written bit table.
       HciOpcode.READ_LOCAL_SUPPORTED_COMMANDS: bytes([0xFF] * 64),
+      # Byte 4 = 0x60 (BR/EDR Not Supported + LE Supported),
+      # Byte 6 = 0x08 (Secure Simple Pairing Controller Support, required by
+      # Android btm_sec_dev_reset), Byte 7 = 0x80 (Extended Features Page 1).
       HciOpcode.READ_LOCAL_SUPPORTED_FEATURES: bytes(
-          [0, 0, 0, 0, 0x60, 0, 0, 0]
+          [0, 0, 0, 0, 0x60, 0, 0x08, 0x80]
       ),
       HciOpcode.READ_BUFFER_SIZE: struct.pack(
           '<HBHH',
@@ -678,7 +703,7 @@ def build_static_hci_reply(
       HciOpcode.READ_FLOW_CONTROL_MODE: struct.pack('<B', 0),
       HciOpcode.READ_AUTH_PAYLOAD_TO: struct.pack('<HH', 0x0040, 0x0BB8),
       HciOpcode.READ_LOCAL_EXT_FEATURES: struct.pack(
-          '<BB8s', 0, 0, bytes([0, 0, 0, 0, 0x60, 0, 0, 0])
+          '<BB8s', 0, 1, bytes([0, 0, 0, 0, 0x60, 0, 0x08, 0x80])
       ),
       HciOpcode.READ_DATA_BLOCK_SIZE: struct.pack('<HHH', 1024, 1024, 16),
       HciOpcode.READ_LOCAL_PAIRING_OPTS: struct.pack('<BB', 0, 0),
@@ -694,16 +719,24 @@ def build_static_hci_reply(
       HciOpcode.LE_READ_FILTER_ACCEPT_LIST_SIZE: struct.pack('<B', 16),
       HciOpcode.LE_READ_DEF_DATA_LEN: struct.pack('<HH', 251, 2120),
       HciOpcode.LE_READ_RESOLV_LIST_SIZE: struct.pack('<B', 16),
-      HciOpcode.LE_READ_MAX_DATA_LEN: struct.pack('<HHHH', 251, 2120, 251, 2120),
-      HciOpcode.LE_READ_NUM_SUPPORTED_ADV_SETS: struct.pack('<B', 1),
+      HciOpcode.LE_READ_MAX_DATA_LEN: struct.pack(
+          '<HHHH', 251, 2120, 251, 2120
+      ),
+      HciOpcode.LE_READ_MAX_ADV_DATA_LEN: struct.pack(
+          '<H', MAX_EXTENDED_ADV_DATA_LEN
+      ),
+      HciOpcode.LE_READ_NUM_SUPPORTED_ADV_SETS: struct.pack(
+          '<B', MAX_SUPPORTED_ADV_SETS
+      ),
       HciOpcode.LE_READ_TRANSMIT_POWER: struct.pack('<bb', -20, 10),
       # Vol 4 Part E 7.8.2: LE_ACL_Data_Packet_Length (2B),
       # Total_Num_LE_ACL_Data_Packets (1B), ISO_Data_Packet_Length (2B),
       # Total_Num_ISO_Data_Packets (1B) -> 6 octets.
       HciOpcode.LE_READ_BUFFER_SIZE_V2: struct.pack('<HBHB', 251, 16, 0, 0),
       HciOpcode.LE_RAND: os.urandom(8),
-      # Vol 4 Part E 7.4.8: Num_Supported_Standard_Codecs = 0,
+      # Vol 4 Part E 7.4.8 / 7.4.11: Num_Supported_Standard_Codecs = 0,
       # Num_Supported_Vendor_Specific_Codecs = 0 (LE-only, no SCO/ISO codecs).
+      HciOpcode.READ_LOCAL_SUPPORTED_CODECS_V1: struct.pack('<BB', 0, 0),
       HciOpcode.READ_LOCAL_SUPPORTED_CODECS: struct.pack('<BB', 0, 0),
       # Vol 4 Part E 7.5.11: Num_Transports = 0 (no MWS coexistence
       # transport layers on a virtual controller).
