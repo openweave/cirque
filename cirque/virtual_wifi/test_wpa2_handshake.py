@@ -33,6 +33,7 @@ import socket
 import struct
 import time
 import unittest
+from unittest import mock
 
 from cirque.virtual_wifi.eapol import (
     DESC_TYPE_RSN_WPA2,
@@ -906,19 +907,43 @@ class TestWpa2CryptoEdgeCases(unittest.TestCase):
   """Verifies edge cases and error handling for WPA2 crypto primitives."""
 
   def test_crypto_unsupported_exception_paths(self):
-    """Verifies RuntimeError when _HAS_CRYPTOGRAPHY is False."""
+    """Verifies RuntimeError when cryptography and libcrypto are absent."""
     from cirque.virtual_wifi import wpa2_crypto
 
     orig_has_crypto = wpa2_crypto._HAS_CRYPTOGRAPHY
     try:
       wpa2_crypto._HAS_CRYPTOGRAPHY = False
-      with self.assertRaises(RuntimeError) as ctx:
-        wpa2_crypto._aes_ecb_encrypt_block(b'\x00' * 16, b'\x00' * 16)
-      self.assertIn('AES key wrap requires cryptography', str(ctx.exception))
+      with mock.patch.object(wpa2_crypto, '_get_libcrypto', return_value=None):
+        with self.assertRaises(RuntimeError) as ctx:
+          wpa2_crypto._aes_ecb_encrypt_block(b'\x00' * 16, b'\x00' * 16)
+        self.assertIn(
+            'AES key wrap requires cryptography package or libcrypto',
+            str(ctx.exception),
+        )
 
-      with self.assertRaises(RuntimeError) as ctx:
-        wpa2_crypto._aes_ecb_decrypt_block(b'\x00' * 16, b'\x00' * 16)
-      self.assertIn('AES key unwrap requires cryptography', str(ctx.exception))
+        with self.assertRaises(RuntimeError) as ctx:
+          wpa2_crypto._aes_ecb_decrypt_block(b'\x00' * 16, b'\x00' * 16)
+        self.assertIn(
+            'AES key unwrap requires cryptography package or libcrypto',
+            str(ctx.exception),
+        )
+    finally:
+      wpa2_crypto._HAS_CRYPTOGRAPHY = orig_has_crypto
+
+  def test_libcrypto_fallback_round_trip(self):
+    """Verifies AES key wrap/unwrap via libcrypto when cryptography is False."""
+    from cirque.virtual_wifi import wpa2_crypto
+
+    if wpa2_crypto._get_libcrypto() is None:
+      self.skipTest('System libcrypto unavailable')
+    orig_has_crypto = wpa2_crypto._HAS_CRYPTOGRAPHY
+    kek = bytes.fromhex('000102030405060708090a0b0c0d0e0f')
+    plaintext = bytes.fromhex('00112233445566778899aabbccddeeff')
+    try:
+      wpa2_crypto._HAS_CRYPTOGRAPHY = False
+      wrapped = aes_key_wrap(kek, plaintext)
+      unwrapped = aes_key_unwrap(kek, wrapped)
+      self.assertEqual(unwrapped, plaintext)
     finally:
       wpa2_crypto._HAS_CRYPTOGRAPHY = orig_has_crypto
 

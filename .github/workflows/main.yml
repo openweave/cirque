@@ -84,10 +84,12 @@ jobs:
           .venv/bin/python -m coverage run \
             --source=cirque/virtual_wifi,cirque/home,cirque/common,cirque/mcp \
             -m unittest -v \
+            cirque/virtual_wifi/test_ap_bridge.py \
             cirque/virtual_wifi/test_virtual_wifi_server.py \
             cirque/virtual_wifi/test_virtual_wifi_server_edges.py \
             cirque/virtual_wifi/test_docker_wifi_bridge.py \
             cirque/virtual_wifi/test_wpa2_handshake.py \
+            cirque/virtual_wifi/test_wpa_ctrl_socket.py \
             cirque/virtual_wifi/test_wpa_dbus_daemon_edges.py \
             cirque/virtual_wifi/test_virtual_wifi_pcap.py \
             cirque/virtual_wifi/test_lease.py \

@@ -13,14 +13,14 @@
 # limitations under the License.
 """Host-side AF_UNIX SOCK_DGRAM wpa_supplicant ctrl_iface server."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import os
 import selectors
 import socket
 import stat
 import threading
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Set
 
 from cirque.common.docker_transport import (
     CONTAINER_RUNTIME_DIR_MODE,
@@ -28,6 +28,25 @@ from cirque.common.docker_transport import (
 )
 
 logger = logging.getLogger('VirtualWiFiWpaCtrl')
+
+
+def decode_wpa_ssid(raw_value: str) -> Optional[str]:
+  """Decodes a wpa_supplicant SET_NETWORK ssid value (quoted ASCII or hex)."""
+  value = raw_value.strip()
+  if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+    return value[1:-1]
+  if not value or len(value) % 2 != 0:
+    return None
+  try:
+    return bytes.fromhex(value).decode('utf-8', errors='surrogateescape')
+  except ValueError:
+    return None
+
+
+def is_raw_hex_pmk(raw_value: str) -> bool:
+  """Returns True for an unquoted 64-hex-character raw WPA PMK."""
+  value = raw_value.strip()
+  return len(value) == 64 and all(c in '0123456789abcdefABCDEF' for c in value)
 
 
 @dataclass
@@ -39,6 +58,7 @@ class _CtrlEndpoint:
   ifname: str
   sock_path: str
   sock: socket.socket
+  event_clients: Set[str] = field(default_factory=set)
 
 
 def _contained_socket_path(path: str, host_wpa_dir: str) -> Optional[str]:
@@ -247,23 +267,66 @@ class WpaCtrlIfaceServer:
             continue
           self._handle_readable_endpoint(key.data)
 
+  def broadcast_event(self, station_id: str, event_line: str) -> None:
+    """Broadcasts an unsolicited CTRL-EVENT-* line to attached monitors."""
+    with self._lock:
+      ep = self._endpoints.get(station_id)
+      if ep is None or not ep.event_clients:
+        return
+      sock = ep.sock
+      targets = list(ep.event_clients)
+    payload = event_line.rstrip('\r\n').encode(
+        'utf-8', errors='surrogateescape'
+    )
+    stale = []
+    for peer in targets:
+      try:
+        sock.sendto(payload, peer)
+      except OSError:
+        stale.append(peer)
+    if stale:
+      with self._lock:
+        ep_now = self._endpoints.get(station_id)
+        if ep_now is not None:
+          for peer in stale:
+            ep_now.event_clients.discard(peer)
+
   def _handle_readable_endpoint(self, ep: _CtrlEndpoint) -> None:
     try:
       data, peer_addr = ep.sock.recvfrom(4096)
     except OSError:
       return
-    cmd_line = data.decode('utf-8', errors='replace').rstrip('\x00\r\n')
-    try:
-      reply = self._command_handler(ep.station_id, cmd_line)
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-      logger.warning(
-          'ctrl_iface command error for %s (%s): %s',
-          ep.station_id,
-          cmd_line,
-          exc,
-      )
-      reply = 'FAIL\n'
+    cmd_line = data.decode('utf-8', errors='surrogateescape').rstrip('\x00\r\n')
     reply_addr = resolve_ctrl_reply_path(peer_addr, ep.host_wpa_dir, ep.ifname)
+    upper_cmd = cmd_line.strip().upper()
+    if upper_cmd == 'ATTACH':
+      if reply_addr is None:
+        logger.debug(
+            'Ignoring ATTACH from uncontained ctrl_iface peer for %s (peer=%r)',
+            ep.station_id,
+            peer_addr,
+        )
+        return
+      with self._lock:
+        ep.event_clients.add(reply_addr)
+      reply = 'OK\n'
+    elif upper_cmd == 'DETACH':
+      if reply_addr is None:
+        return
+      with self._lock:
+        ep.event_clients.discard(reply_addr)
+      reply = 'OK\n'
+    else:
+      try:
+        reply = self._command_handler(ep.station_id, cmd_line)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            'ctrl_iface command error for %s (%s): %s',
+            ep.station_id,
+            cmd_line,
+            exc,
+        )
+        reply = 'FAIL\n'
     if reply_addr is None:
       logger.debug(
           'No host-reachable ctrl_iface reply path for %s (peer=%r)',
@@ -272,6 +335,8 @@ class WpaCtrlIfaceServer:
       )
       return
     try:
-      ep.sock.sendto(reply.encode('utf-8'), reply_addr)
+      ep.sock.sendto(
+          reply.encode('utf-8', errors='surrogateescape'), reply_addr
+      )
     except OSError as exc:
       logger.debug('ctrl_iface sendto(%s) ignored: %s', reply_addr, exc)

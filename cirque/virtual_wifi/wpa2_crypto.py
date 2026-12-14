@@ -26,17 +26,78 @@ Implements:
   4. AES Key Wrap / Unwrap (RFC 3394 / NIST Key Wrap): wraps GTK KDE with KEK.
 """
 
+import ctypes
+import ctypes.util
 from dataclasses import dataclass
 import hashlib
 import hmac
 import struct
-from typing import Tuple
+from typing import Optional
 
 try:
   from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+  # Probe backend initialization eagerly: a source-only cryptography package on
+  # PYTHONPATH may shadow a compiled site-packages install and only fail when
+  # instantiating Cipher().
+  Cipher(algorithms.AES(b'\x00' * 16), modes.ECB())
   _HAS_CRYPTOGRAPHY = True
-except ImportError:
+except Exception:  # pylint: disable=broad-exception-caught
   _HAS_CRYPTOGRAPHY = False
+
+_LIBCRYPTO: Optional[ctypes.CDLL] = None
+
+
+def _get_libcrypto() -> Optional[ctypes.CDLL]:
+  """Loads system OpenSSL libcrypto for AES-128-ECB fallback."""
+  global _LIBCRYPTO
+  if _LIBCRYPTO is not None:
+    return _LIBCRYPTO
+  for candidate in (
+      ctypes.util.find_library('crypto'),
+      'libcrypto.so.3',
+      'libcrypto.so.1.1',
+  ):
+    if not candidate:
+      continue
+    try:
+      lib = ctypes.CDLL(candidate)
+      lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+      lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+      lib.EVP_aes_128_ecb.restype = ctypes.c_void_p
+      lib.EVP_EncryptInit_ex.argtypes = [
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          ctypes.c_char_p,
+          ctypes.c_char_p,
+      ]
+      lib.EVP_DecryptInit_ex.argtypes = [
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          ctypes.c_void_p,
+          ctypes.c_char_p,
+          ctypes.c_char_p,
+      ]
+      lib.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+      lib.EVP_EncryptUpdate.argtypes = [
+          ctypes.c_void_p,
+          ctypes.c_char_p,
+          ctypes.POINTER(ctypes.c_int),
+          ctypes.c_char_p,
+          ctypes.c_int,
+      ]
+      lib.EVP_DecryptUpdate.argtypes = [
+          ctypes.c_void_p,
+          ctypes.c_char_p,
+          ctypes.POINTER(ctypes.c_int),
+          ctypes.c_char_p,
+          ctypes.c_int,
+      ]
+      _LIBCRYPTO = lib
+      return _LIBCRYPTO
+    except OSError:
+      continue
+  return None
 
 
 @dataclass(frozen=True)
@@ -126,7 +187,29 @@ def _aes_ecb_encrypt_block(key: bytes, block16: bytes) -> bytes:
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     encryptor = cipher.encryptor()
     return encryptor.update(block16) + encryptor.finalize()
-  raise RuntimeError('AES key wrap requires cryptography package')
+  lib = _get_libcrypto()
+  if lib is not None:
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+      raise RuntimeError('EVP_CIPHER_CTX_new failed')
+    try:
+      if (
+          lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_128_ecb(), None, key, None)
+          != 1
+      ):
+        raise RuntimeError('EVP_EncryptInit_ex failed')
+      lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
+      out = ctypes.create_string_buffer(32)
+      outlen = ctypes.c_int(0)
+      if (
+          lib.EVP_EncryptUpdate(ctx, out, ctypes.byref(outlen), block16, 16)
+          != 1
+      ):
+        raise RuntimeError('EVP_EncryptUpdate failed')
+      return out.raw[: outlen.value]
+    finally:
+      lib.EVP_CIPHER_CTX_free(ctx)
+  raise RuntimeError('AES key wrap requires cryptography package or libcrypto')
 
 
 def _aes_ecb_decrypt_block(key: bytes, block16: bytes) -> bytes:
@@ -135,7 +218,31 @@ def _aes_ecb_decrypt_block(key: bytes, block16: bytes) -> bytes:
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     decryptor = cipher.decryptor()
     return decryptor.update(block16) + decryptor.finalize()
-  raise RuntimeError('AES key unwrap requires cryptography package')
+  lib = _get_libcrypto()
+  if lib is not None:
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+      raise RuntimeError('EVP_CIPHER_CTX_new failed')
+    try:
+      if (
+          lib.EVP_DecryptInit_ex(ctx, lib.EVP_aes_128_ecb(), None, key, None)
+          != 1
+      ):
+        raise RuntimeError('EVP_DecryptInit_ex failed')
+      lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
+      out = ctypes.create_string_buffer(32)
+      outlen = ctypes.c_int(0)
+      if (
+          lib.EVP_DecryptUpdate(ctx, out, ctypes.byref(outlen), block16, 16)
+          != 1
+      ):
+        raise RuntimeError('EVP_DecryptUpdate failed')
+      return out.raw[: outlen.value]
+    finally:
+      lib.EVP_CIPHER_CTX_free(ctx)
+  raise RuntimeError(
+      'AES key unwrap requires cryptography package or libcrypto'
+  )
 
 
 def aes_key_wrap(

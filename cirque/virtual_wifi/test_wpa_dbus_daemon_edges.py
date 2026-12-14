@@ -448,6 +448,88 @@ class TestWpaDbusDaemonSaveConfigAndErrorGuard(unittest.TestCase):
     # stop() remains safe after no-op start().
     self.service.stop()
 
+  def test_connect_station_to_ap_android_wifi_succeeds_after_manager_register(
+      self,
+  ):
+    """Verifies standalone wpa_dbus_daemon registration connects AndroidWifi."""
+    server = VirtualWiFiServer(
+        host='127.0.0.1', control_port=0, mgmt_port=0, data_port=0
+    )
+    server.start()
+    try:
+      server.register_ap(ssid='AndroidWifi', psk='', ap_id='ap_android')
+      manager = DockerVirtualWiFiManager(
+          server=server, runtime_dir=self.temp_dir
+      )
+      try:
+        mac, ipv4, _ = manager.register_station(
+            'test-sta', idx=0, is_ap=False, mac_addr='02:00:00:00:03:01'
+        )
+        self.assertEqual(mac, '02:00:00:00:03:01')
+        self.assertEqual(ipv4, '10.0.1.10')
+        states = []
+        res = manager.connect_station_to_ap(
+            'test-sta', 'AndroidWifi', '', on_state_change=states.append
+        )
+        self.assertTrue(res.get('ok'), f'Expected ok=True, got {res}')
+        self.assertEqual(res.get('status'), 'completed')
+        self.assertIn('completed', states)
+
+        # Also verify _complete_network_selection transitions to completed.
+        service = WpaSupplicantDbusService(docker_manager=manager)
+        try:
+          st = service._get_or_create_station_dict('test-sta')
+          net_path = '/fi/w1/wpa_supplicant1/Interfaces/0/Networks/0'
+          st['networks'][net_path] = {'ssid': 'AndroidWifi', 'psk': ''}
+          mock_conn = mock.MagicMock()
+          with (
+              mock.patch.object(service, '_export_obj'),
+              mock.patch.object(service, '_emit_iface_props_changed'),
+          ):
+            service._complete_network_selection(
+                mock_conn, 'test-sta', st, net_path
+            )
+          self.assertEqual(st['state'], 'completed')
+          self.assertEqual(st['disconnect_reason'], 0)
+        finally:
+          service.stop()
+      finally:
+        manager.stop_all()
+    finally:
+      server.stop()
+
+  def test_connect_station_recovers_server_only_and_rejects_missing(self):
+    """Recovers _station_ips from server registry; still rejects unknown IDs."""
+    server = VirtualWiFiServer(
+        host='127.0.0.1', control_port=0, mgmt_port=0, data_port=0
+    )
+    server.start()
+    try:
+      server.register_ap(ssid='AndroidWifi', psk='', ap_id='ap_android')
+      server.register_station('server-only-sta', mac_addr='02:00:00:00:03:09')
+      manager = DockerVirtualWiFiManager(
+          server=server, runtime_dir=self.temp_dir
+      )
+      try:
+        res_ok = manager.connect_station_to_ap(
+            'server-only-sta', 'AndroidWifi', ''
+        )
+        self.assertTrue(res_ok.get('ok'), f'Expected ok=True, got {res_ok}')
+        self.assertIn('server-only-sta', manager._station_ips)
+
+        res_missing = manager.connect_station_to_ap(
+            'truly-missing-sta', 'AndroidWifi', ''
+        )
+        self.assertFalse(res_missing.get('ok'))
+        self.assertEqual(
+            res_missing.get('reason'),
+            'station_truly-missing-sta_not_registered',
+        )
+      finally:
+        manager.stop_all()
+    finally:
+      server.stop()
+
 
 if __name__ == '__main__':
   unittest.main()
