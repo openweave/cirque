@@ -20,6 +20,7 @@ looks for and advertises is described by a BleGattProfile
 (cirque.virtual_bt.gatt_profile).
 """
 
+import collections
 from dataclasses import dataclass, field
 import inspect
 import logging
@@ -247,6 +248,7 @@ class VirtualBluezAdapterBridge:
     ] = None
     self.on_cccd_callback: Optional[Callable[[int, int], None]] = None
     self.on_connection_callback: Optional[Callable[[int, str], None]] = None
+    self.on_disconnection_callback: Optional[Callable[[int, str], None]] = None
 
     # ATT Server holding genuine dynamic database for peripheral roles
     self.att_server = AttServer(AttDatabase())
@@ -279,6 +281,10 @@ class VirtualBluezAdapterBridge:
     # Reentrant because ATT server callbacks run inside the apply step.
     self._sync_lock = threading.RLock()
     self._deferred_att_callbacks: Optional[List[Tuple[str, tuple]]] = None
+    # Leaf lock for ordered callback dispatch outside bridge locks.
+    self._callback_lock = threading.Lock()
+    self._pending_callbacks: collections.deque = collections.deque()
+    self._draining_callbacks = False
     self._running = False
     self._poll_thread: Optional[threading.Thread] = None
 
@@ -383,6 +389,8 @@ class VirtualBluezAdapterBridge:
             self._pending_att_responses.clear()
             self._pending_att_response_gens.clear()
             self._att_timed_out_bearers.clear()
+          with self._callback_lock:
+            self._pending_callbacks.clear()
           self.att_server.reset_connection_state()
 
   def _h4_conn_state(
@@ -1267,65 +1275,123 @@ class VirtualBluezAdapterBridge:
 
     return new_writes, new_inds, new_cfms
 
-  def _dispatch_bridge_callbacks(
-      self,
-      new_discoveries,
-      new_writes: List[bytes],
-      new_inds: List[bytes],
-      new_cfms: int = 0,
-      new_conns: Optional[List[Tuple[int, str]]] = None,
-      att_callbacks: Optional[List[Tuple[str, tuple]]] = None,
-  ) -> None:
-    """Invokes registered callbacks without swallowing unexpected failures."""
-    if self.on_connection_callback is not None and new_conns:
-      for conn_handle, peer_bd in new_conns:
+  @staticmethod
+  def _build_callback_batch(
+      pre_att_callbacks: List[Tuple[str, tuple]],
+      pre_writes: List[bytes],
+      pre_inds: List[bytes],
+      pre_cfms: int,
+      disconnected_conns: List[Tuple[int, str]],
+      readvertise_params: Optional[Tuple[bytes, bytes, Optional[str]]],
+      new_conns: List[Tuple[int, str]],
+      new_discoveries: List[Tuple[str, Dict[str, object]]],
+      post_att_callbacks: List[Tuple[str, tuple]],
+      post_writes: List[bytes],
+      post_inds: List[bytes],
+      post_cfms: int,
+  ) -> List[Tuple[str, tuple]]:
+    """Builds ordered callback events for a single H4 sync tick."""
+    batch: List[Tuple[str, tuple]] = []
+    batch.extend(pre_att_callbacks)
+    for val in pre_writes:
+      batch.append(('write', (val,)))
+    for val in pre_inds:
+      batch.append(('indication', (val,)))
+    for _ in range(pre_cfms):
+      batch.append(('confirm', ()))
+    for conn_handle, peer_bd in disconnected_conns:
+      batch.append(('disc', (conn_handle, peer_bd)))
+    if readvertise_params is not None:
+      batch.append(('readvertise', readvertise_params))
+    for conn_handle, peer_bd in new_conns:
+      batch.append(('conn', (conn_handle, peer_bd)))
+    for addr, info in new_discoveries:
+      batch.append(('discovery', (addr, info)))
+    batch.extend(post_att_callbacks)
+    for val in post_writes:
+      batch.append(('write', (val,)))
+    for val in post_inds:
+      batch.append(('indication', (val,)))
+    for _ in range(post_cfms):
+      batch.append(('confirm', ()))
+    return batch
+
+  def _invoke_callback_item(self, kind: str, args: tuple) -> None:
+    """Dispatches one queued callback outside all bridge locks."""
+    if kind == 'disc':
+      if self.on_disconnection_callback is not None:
         try:
-          self.on_connection_callback(conn_handle, peer_bd)
-        except Exception as exc:
+          self.on_disconnection_callback(*args)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.warning('on_disconnection_callback error: %s', exc)
+    elif kind == 'readvertise':
+      try:
+        self.start_custom_advertising(*args)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning('Auto-readvertise after disconnect failed: %s', exc)
+    elif kind == 'conn':
+      if self.on_connection_callback is not None:
+        try:
+          self.on_connection_callback(*args)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
           logger.warning('on_connection_callback error: %s', exc)
-    if self.on_discovery_callback is not None:
-      for addr, info in new_discoveries:
+    elif kind == 'discovery':
+      if self.on_discovery_callback is not None:
         try:
-          self.on_discovery_callback(addr, info)
-        except Exception as exc:
+          self.on_discovery_callback(*args)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
           logger.warning('on_discovery_callback error: %s', exc)
-    if att_callbacks:
-      for kind, args in att_callbacks:
-        if kind == 'write' and self.on_write_callback is not None:
-          try:
-            self.on_write_callback(*args)
-          except Exception as exc:
-            logger.warning('on_write_callback exception: %s', exc)
-        elif kind == 'cccd' and self.on_cccd_callback is not None:
-          try:
-            self.on_cccd_callback(*args)
-          except Exception as exc:
-            logger.warning('on_cccd_callback exception: %s', exc)
-    if self.on_write_callback is not None:
-      for val in new_writes:
+    elif kind == 'write':
+      if self.on_write_callback is not None:
         try:
-          self.on_write_callback(val)
-        except Exception as exc:
+          self.on_write_callback(*args)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
           logger.warning('on_write_callback error: %s', exc)
-    if self.on_indication_callback is not None:
-      for val in new_inds:
+    elif kind == 'cccd':
+      if self.on_cccd_callback is not None:
         try:
-          self.on_indication_callback(val)
-        except Exception as exc:
+          self.on_cccd_callback(*args)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          logger.warning('on_cccd_callback exception: %s', exc)
+    elif kind == 'indication':
+      if self.on_indication_callback is not None:
+        try:
+          self.on_indication_callback(*args)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
           logger.warning('on_indication_callback error: %s', exc)
-    if self.on_indication_confirm_callback is not None:
-      for _ in range(new_cfms):
+    elif kind == 'confirm':
+      if self.on_indication_confirm_callback is not None:
         try:
           self.on_indication_confirm_callback()
-        except Exception as exc:
+        except Exception as exc:  # pylint: disable=broad-exception-caught
           logger.warning('on_indication_confirm_callback error: %s', exc)
+
+  def _drain_pending_callbacks(self) -> None:
+    """Drains queued callbacks in strict FIFO order outside bridge locks."""
+    with self._callback_lock:
+      if self._draining_callbacks:
+        return
+      self._draining_callbacks = True
+    try:
+      while True:
+        with self._callback_lock:
+          if not self._pending_callbacks:
+            self._draining_callbacks = False
+            return
+          kind, args = self._pending_callbacks.popleft()
+        self._invoke_callback_item(kind, args)
+    except BaseException:
+      with self._callback_lock:
+        self._draining_callbacks = False
+      raise
 
   def _sync_from_h4_client(self) -> None:
     if self.h4_client is None:
       return
     # Snapshots must be applied in the order taken; see _sync_lock.
     readvertise_params = None
-    deferred_att_callbacks: List[Tuple[str, tuple]] = []
+    pre_att_callbacks: List[Tuple[str, tuple]] = []
+    post_att_callbacks: List[Tuple[str, tuple]] = []
     with self._sync_lock:
       h4 = self.h4_client
       if h4 is None:
@@ -1338,6 +1404,14 @@ class VirtualBluezAdapterBridge:
         h4._acl_packets.clear()
 
       new_discoveries = []
+      disconnected_conns: List[Tuple[int, str]] = []
+      new_conns: List[Tuple[int, str]] = []
+      pre_writes: List[bytes] = []
+      pre_inds: List[bytes] = []
+      pre_cfms = 0
+      post_writes: List[bytes] = []
+      post_inds: List[bytes] = []
+      post_cfms = 0
       with self._lock:
         for rep in advs:
           addr = str(rep['bd_addr'])
@@ -1373,41 +1447,77 @@ class VirtualBluezAdapterBridge:
             )
         ]
         for h in stale_handles:
-          self.connected_handles.pop(h, None)
+          prev_addr = self.connected_handles.pop(h, None)
           self.discovered_gatt.pop(h, None)
+          if prev_addr is not None:
+            disconnected_conns.append((h, str(prev_addr)))
         if (
             stale_handles
             and self.auto_readvertise_on_disconnect
             and self._custom_adv_params is not None
         ):
           readvertise_params = self._custom_adv_params
-        new_conns = []
         for h, cinfo in conns.items():
           p_addr = str(cinfo['peer_bd_addr'])
           h4_gen = cinfo.get('generation')
+          had_prev = h in self.connected_handles
+          prev_addr = self.connected_handles.get(h)
           if self._set_connected_handle(h, p_addr, h4_gen=h4_gen):
+            if had_prev and prev_addr is not None:
+              disconnected_conns.append((h, str(prev_addr)))
             new_conns.append((h, p_addr))
         for reset_h in set(stale_handles) | {h for h, _ in new_conns}:
           self.att_server.reset_connection_state(reset_h)
-        self._deferred_att_callbacks = deferred_att_callbacks
-        try:
-          new_writes, new_inds, new_cfms = self._process_acl_att_packets(acls)
-        finally:
-          self._deferred_att_callbacks = None
+        if acls:
+          stale_handle_set = set(stale_handles)
+          pre_acls = []
+          post_acls = []
+          with self._att_cv:
+            for pkt in acls:
+              handle = pkt[0]
+              if hasattr(pkt, 'generation'):
+                is_pre = not self._acl_is_current(handle, pkt)
+              else:
+                is_pre = handle in stale_handle_set
+              if is_pre:
+                pre_acls.append(pkt)
+              else:
+                post_acls.append(pkt)
+          if pre_acls:
+            self._deferred_att_callbacks = pre_att_callbacks
+            try:
+              pre_writes, pre_inds, pre_cfms = self._process_acl_att_packets(
+                  pre_acls
+              )
+            finally:
+              self._deferred_att_callbacks = None
+          if post_acls:
+            self._deferred_att_callbacks = post_att_callbacks
+            try:
+              post_writes, post_inds, post_cfms = (
+                  self._process_acl_att_packets(post_acls)
+              )
+            finally:
+              self._deferred_att_callbacks = None
+      batch = self._build_callback_batch(
+          pre_att_callbacks,
+          pre_writes,
+          pre_inds,
+          pre_cfms,
+          disconnected_conns,
+          readvertise_params,
+          new_conns,
+          new_discoveries,
+          post_att_callbacks,
+          post_writes,
+          post_inds,
+          post_cfms,
+      )
+      if batch:
+        with self._callback_lock:
+          self._pending_callbacks.extend(batch)
 
-    if readvertise_params is not None:
-      try:
-        self.start_custom_advertising(*readvertise_params)
-      except Exception as exc:
-        logger.warning('Auto-readvertise after disconnect failed: %s', exc)
-    self._dispatch_bridge_callbacks(
-        new_discoveries,
-        new_writes,
-        new_inds,
-        new_cfms,
-        new_conns,
-        att_callbacks=deferred_att_callbacks,
-    )
+    self._drain_pending_callbacks()
 
   def _poll_events_loop(self) -> None:
     while self._running:

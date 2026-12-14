@@ -26,14 +26,17 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
+from cirque.virtual_bt.adapter_bridge import VirtualBluezAdapterBridge
 from cirque.virtual_bt.bluez_gatt_helpers import (
     acquire_gatt_characteristic_fd,
     build_managed_objects_dict,
+    is_gatt_acquire_unsupported_error,
     remove_bridge_device,
 )
-from cirque.virtual_bt.adapter_bridge import VirtualBluezAdapterBridge
 
 logger = logging.getLogger('VirtualBtBluezDbus')
+_C2_SUB_PENDING = object()
+_MAX_C2_IND_QUEUE_SIZE = 256
 
 
 class BluezGattPeripheralMixin:
@@ -283,8 +286,9 @@ class BluezGattPeripheralMixin:
     for p_cid, _ in self._snapshot_adapter_bridges():
       with self._state_lock():
         has_c1 = p_cid in self._get_c1_written_set()
+        epoch = self._get_peripheral_session_epochs().get(p_cid, 0)
       if has_c1:
-        self._acquire_peripheral_c2_notify(p_cid, bridge.bd_addr)
+        self._dispatch_c2_notify_acquire(p_cid, bridge.bd_addr, epoch)
 
   def _get_c1_written_set(self) -> set:
     """Returns the per-instance set of controllers with an active C1 write."""
@@ -361,48 +365,486 @@ class BluezGattPeripheralMixin:
       except Exception as exc:  # pylint: disable=broad-exception-caught
         logger.warning('C1 write delivery on %s failed: %s', controller_id, exc)
 
+  def _resolve_peripheral_char_path(
+      self, controller_id: str, role: str, app_path: str
+  ) -> str:
+    """Returns discovered GattCharacteristic1 path for role ('c1'/'c2')."""
+    with self._state_lock():
+      char_map = self.__dict__.get('_peripheral_char_paths', {}).get(
+          controller_id, {}
+      )
+      resolved = char_map.get(role)
+    return resolved or f'{app_path}/service/{role}'
+
+  def _get_c1_method_mode_set(self) -> set:
+    return self.__dict__.setdefault('_c1_write_value_controllers', set())
+
+  def _c2_notify_lock(self) -> threading.Lock:
+    # The mixin has no __init__; dict.setdefault is atomic under the GIL.
+    return self.__dict__.setdefault('_c2_state_lock', threading.Lock())
+
+  def _get_c2_prop_subs(self) -> dict:
+    return self.__dict__.setdefault('_peripheral_c2_prop_subs', {})
+
+  def _get_c2_ind_state(self) -> dict:
+    return self.__dict__.setdefault('_peripheral_c2_ind_state', {})
+
+  def _get_peripheral_session_epochs(self) -> Dict[str, int]:
+    return self.__dict__.setdefault('_peripheral_session_epochs', {})
+
+  def _get_c2_confirm_unsupported(self) -> set:
+    return self.__dict__.setdefault('_c2_confirm_unsupported', set())
+
+  def _is_peripheral_connected(self, controller_id: str) -> bool:
+    bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
+    if bridge is None:
+      return False
+    with self._bridge_lock(bridge):
+      return bool(bridge.connected_handles)
+
+  def _is_peripheral_session_current(
+      self, controller_id: str, expected_epoch: int
+  ) -> bool:
+    if not getattr(self, '_running', True):
+      return False
+    if not self._is_peripheral_connected(controller_id):
+      return False
+    with self._state_lock():
+      return (
+          getattr(self, '_running', True)
+          and self._get_peripheral_session_epochs().get(controller_id, 0)
+          == expected_epoch
+      )
+
+  def _dispatch_c2_notify_acquire(
+      self, controller_id: str, peer_addr: str, expected_epoch: int
+  ) -> None:
+    if not self._is_peripheral_session_current(controller_id, expected_epoch):
+      return
+    if (
+        type(self)._acquire_peripheral_c2_notify
+        is BluezGattPeripheralMixin._acquire_peripheral_c2_notify
+    ):
+      self._acquire_peripheral_c2_notify(
+          controller_id, peer_addr, expected_epoch=expected_epoch
+      )
+    else:
+      self._acquire_peripheral_c2_notify(controller_id, peer_addr)
+
+  @staticmethod
+  def _signal_c2_queue_stop(ind_q: 'queue.Queue') -> None:
+    """Unblocks a C2 indication worker without blocking on a full queue."""
+    while True:
+      try:
+        ind_q.put_nowait(None)
+        return
+      except queue.Full:
+        try:
+          ind_q.get_nowait()
+        except queue.Empty:
+          continue
+
+  def _invoke_c2_stop_notify(
+      self, controller_id: str, app_conn: object, sender: str, c2_path: str
+  ) -> None:
+    """Invokes best-effort GattCharacteristic1.StopNotify off-lock."""
+    if not sender or not c2_path or not hasattr(app_conn, 'call_sync'):
+      return
+
+    def _call_stop():
+      try:
+        from gi.repository import Gio  # pylint: disable=g-import-not-at-top
+
+        app_conn.call_sync(
+            sender,
+            c2_path,
+            'org.bluez.GattCharacteristic1',
+            'StopNotify',
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.debug(
+            'StopNotify on %s for %s failed: %s', c2_path, controller_id, exc
+        )
+
+    if self._on_glib_mainloop_thread():
+      threading.Thread(target=_call_stop, daemon=True).start()
+    else:
+      _call_stop()
+
+  def _stop_peripheral_c2_ind_worker(
+      self,
+      controller_id: str,
+      expected_state: Optional[tuple] = None,
+      call_stop_notify: bool = True,
+  ) -> bool:
+    with self._c2_notify_lock():
+      if (
+          expected_state is not None
+          and self._get_c2_ind_state().get(controller_id) is not expected_state
+      ):
+        return False
+      sub_entry = self._get_c2_prop_subs().pop(controller_id, None)
+      ind_entry = self._get_c2_ind_state().pop(controller_id, None)
+    if sub_entry is None and ind_entry is None:
+      return False
+    sub_conn = None
+    sender = ''
+    c2_path = ''
+    if sub_entry is not None and sub_entry is not _C2_SUB_PENDING:
+      if len(sub_entry) >= 4:
+        sub_conn, sub_id, sender, c2_path = sub_entry[:4]
+      else:
+        sub_conn, sub_id = sub_entry
+      try:
+        sub_conn.signal_unsubscribe(sub_id)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.debug(
+            'C2 signal_unsubscribe failed for %s: %s', controller_id, exc
+        )
+    if ind_entry is not None:
+      ind_q, confirm_ev, stop_ev = ind_entry
+      stop_ev.set()
+      confirm_ev.set()
+      self._signal_c2_queue_stop(ind_q)
+    if call_stop_notify and sub_conn is not None and sender and c2_path:
+      self._invoke_c2_stop_notify(controller_id, sub_conn, sender, c2_path)
+    return True
+
+  def _resolve_peripheral_mtu(self, controller_id: str) -> int:
+    bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
+    if bridge is not None:
+      with self._bridge_lock(bridge):
+        att_server = getattr(bridge, 'att_server', None)
+        mtu = getattr(att_server, 'mtu', 0) if att_server is not None else 0
+      if isinstance(mtu, int) and 23 <= mtu <= 517:
+        return mtu
+    return 247
+
+  def _call_peripheral_c1_write_value(
+      self, controller_id: str, peer_addr: str, data: bytes
+  ) -> bool:
+    """Delivers one C1 write via BlueZ GattCharacteristic1.WriteValue."""
+    with self._state_lock():
+      app_entry = self._registered_apps.get(controller_id)
+      app_conn = self._registered_app_conns.get(controller_id, self._conn)
+    if not app_entry or app_conn is None or not hasattr(app_conn, 'call_sync'):
+      return False
+    sender, app_path = app_entry
+    c1_path = self._resolve_peripheral_char_path(controller_id, 'c1', app_path)
+    periph_dev_path = (
+        f'/org/bluez/{controller_id}/dev_{peer_addr.replace(":", "_")}'
+    )
+    mtu = self._resolve_peripheral_mtu(controller_id)
+    from gi.repository import Gio, GLib  # pylint: disable=g-import-not-at-top
+
+    params = GLib.Variant(
+        '(aya{sv})',
+        (
+            list(data),
+            {
+                'device': GLib.Variant('o', periph_dev_path),
+                'mtu': GLib.Variant('q', mtu),
+            },
+        ),
+    )
+    app_conn.call_sync(
+        sender,
+        c1_path,
+        'org.bluez.GattCharacteristic1',
+        'WriteValue',
+        params,
+        None,
+        Gio.DBusCallFlags.NONE,
+        2000,
+        None,
+    )
+    return True
+
+  def _pump_peripheral_c2_ind_queue(
+      self,
+      controller_id: str,
+      ind_q: 'queue.Queue',
+      confirm_ev: threading.Event,
+      stop_ev: threading.Event,
+  ) -> None:
+    """Sends queued PropertiesChanged C2 indications strictly 1-in-flight."""
+    bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
+    while (
+        not stop_ev.is_set()
+        and getattr(self, '_running', True)
+        and bridge is not None
+    ):
+      payload = ind_q.get()
+      if payload is None or stop_ev.is_set():
+        return
+      with self._bridge_lock(bridge):
+        handle = next(iter(bridge.connected_handles.keys()), None)
+      if handle is None:
+        continue
+      h4_client = getattr(bridge, 'h4_client', None)
+      if h4_client is not None:
+        with h4_client._cv:  # pylint: disable=protected-access
+          # pylint: disable=protected-access
+          if h4_client._connections and handle not in h4_client._connections:
+            handle = next(iter(h4_client._connections.keys()))
+      confirm_ev.clear()
+      if stop_ev.is_set():
+        return
+      try:
+        bridge.send_indication(handle, payload)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            'Queued C2 indication failed for %s: %s', controller_id, exc
+        )
+        continue
+      confirm_ev.wait(timeout=2.0)
+
+  def _start_peripheral_c2_notify_method(
+      self,
+      periph_cid: str,
+      app_conn: object,
+      sender: str,
+      c2_path: str,
+      expected_epoch: Optional[int] = None,
+  ) -> None:
+    """Subscribes to C2 PropertiesChanged before invoking StartNotify."""
+    if not hasattr(app_conn, 'signal_subscribe') or not hasattr(
+        app_conn, 'call_sync'
+    ):
+      return
+    if not self._is_peripheral_connected(periph_cid):
+      return
+    from gi.repository import Gio  # pylint: disable=g-import-not-at-top
+
+    ind_q: 'queue.Queue' = queue.Queue(maxsize=_MAX_C2_IND_QUEUE_SIZE)
+    confirm_ev = threading.Event()
+    stop_ev = threading.Event()
+    state_entry = (ind_q, confirm_ev, stop_ev)
+    with self._state_lock():
+      cur_epoch = self._get_peripheral_session_epochs().get(periph_cid, 0)
+      if not getattr(self, '_running', True) or (
+          expected_epoch is not None and cur_epoch != expected_epoch
+      ):
+        return
+      session_epoch = cur_epoch
+      with self._c2_notify_lock():
+        subs = self._get_c2_prop_subs()
+        if periph_cid in subs:
+          return
+        subs[periph_cid] = _C2_SUB_PENDING
+        self._get_c2_ind_state()[periph_cid] = state_entry
+
+    def _on_c2_props_changed(
+        _conn, _sender_name, _obj_path, _iface_name, _sig_name, parameters
+    ) -> None:
+      if stop_ev.is_set():
+        return
+      try:
+        iface_name, changed, _invalidated = parameters.unpack()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.debug(
+            'Malformed C2 PropertiesChanged on %s: %s', periph_cid, exc
+        )
+        return
+      if iface_name != 'org.bluez.GattCharacteristic1' or not isinstance(
+          changed, dict
+      ):
+        return
+      raw_val = changed.get('Value')
+      if not raw_val:
+        return
+      try:
+        payload = bytes(raw_val)
+      except (TypeError, ValueError) as exc:
+        logger.debug('Malformed C2 Value payload on %s: %s', periph_cid, exc)
+        return
+      try:
+        ind_q.put_nowait(payload)
+      except queue.Full:
+        logger.warning(
+            'Dropping C2 indication on %s: queue full (maxsize=%d)',
+            periph_cid,
+            _MAX_C2_IND_QUEUE_SIZE,
+        )
+
+    try:
+      sub_id = app_conn.signal_subscribe(
+          sender,
+          'org.freedesktop.DBus.Properties',
+          'PropertiesChanged',
+          c2_path,
+          'org.bluez.GattCharacteristic1',
+          Gio.DBusSignalFlags.NONE,
+          _on_c2_props_changed,
+      )
+    except BaseException as exc:
+      with self._c2_notify_lock():
+        if self._get_c2_ind_state().get(periph_cid) is state_entry:
+          self._get_c2_prop_subs().pop(periph_cid, None)
+          self._get_c2_ind_state().pop(periph_cid, None)
+      stop_ev.set()
+      confirm_ev.set()
+      if not isinstance(exc, Exception):
+        raise
+      logger.warning(
+          'C2 signal_subscribe on %s for %s failed: %s',
+          c2_path,
+          periph_cid,
+          exc,
+      )
+      return
+
+    connected = self._is_peripheral_connected(periph_cid)
+    pump_thread = None
+    with self._state_lock():
+      epoch_ok = (
+          self._get_peripheral_session_epochs().get(periph_cid, 0)
+          == session_epoch
+      )
+      with self._c2_notify_lock():
+        canceled = (
+            not getattr(self, '_running', True)
+            or not connected
+            or not epoch_ok
+            or self._get_c2_prop_subs().get(periph_cid) is not _C2_SUB_PENDING
+            or self._get_c2_ind_state().get(periph_cid) is not state_entry
+        )
+        if not canceled:
+          self._get_c2_prop_subs()[periph_cid] = (
+              app_conn,
+              sub_id,
+              sender,
+              c2_path,
+          )
+          pump_thread = threading.Thread(
+              target=self._pump_peripheral_c2_ind_queue,
+              args=(periph_cid, ind_q, confirm_ev, stop_ev),
+              name=f'BluezC2Ind-{periph_cid}',
+              daemon=True,
+          )
+        elif self._get_c2_ind_state().get(periph_cid) is state_entry:
+          self._get_c2_prop_subs().pop(periph_cid, None)
+          self._get_c2_ind_state().pop(periph_cid, None)
+    if canceled:
+      try:
+        app_conn.signal_unsubscribe(sub_id)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.debug(
+            'Canceled C2 signal_unsubscribe failed for %s: %s', periph_cid, exc
+        )
+      stop_ev.set()
+      confirm_ev.set()
+      self._signal_c2_queue_stop(ind_q)
+      return
+
+    try:
+      if pump_thread is not None:
+        pump_thread.start()
+      app_conn.call_sync(
+          sender,
+          c2_path,
+          'org.bluez.GattCharacteristic1',
+          'StartNotify',
+          None,
+          None,
+          Gio.DBusCallFlags.NONE,
+          2000,
+          None,
+      )
+    except BaseException as exc:
+      self._stop_peripheral_c2_ind_worker(
+          periph_cid, expected_state=state_entry, call_stop_notify=False
+      )
+      if not isinstance(exc, Exception):
+        raise
+      logger.warning(
+          'StartNotify on %s for %s failed: %s', c2_path, periph_cid, exc
+      )
+      return
+
+    if not self._is_peripheral_session_current(periph_cid, session_epoch):
+      stopped = self._stop_peripheral_c2_ind_worker(
+          periph_cid, expected_state=state_entry, call_stop_notify=True
+      )
+      if not stopped:
+        with self._c2_notify_lock():
+          still_inactive = periph_cid not in self._get_c2_prop_subs()
+        if still_inactive:
+          self._invoke_c2_stop_notify(periph_cid, app_conn, sender, c2_path)
+
+  def _maybe_schedule_c2_notify(
+      self, controller_id: str, peer_addr: str
+  ) -> None:
+    with self._state_lock():
+      if not getattr(self, '_running', True):
+        return
+      epoch = self._get_peripheral_session_epochs().get(controller_id, 0)
+    bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
+    if bridge is None:
+      return
+    with self._bridge_lock(bridge):
+      if not bridge.connected_handles:
+        return
+      conn_states = getattr(bridge.att_server, '_conn_states', None)
+      if conn_states is not None:
+        cccd_ready = any(
+            any(v != 0 for v in st.cccd_states.values())
+            for st in conn_states.values()
+        )
+      else:
+        cccd_ready = any(v != 0 for v in bridge.att_server.cccd_states.values())
+    with self._state_lock():
+      if (
+          not getattr(self, '_running', True)
+          or self._get_peripheral_session_epochs().get(controller_id, 0)
+          != epoch
+      ):
+        return
+      self._get_c1_written_set().add(controller_id)
+    if cccd_ready:
+
+      def _deferred_c2_notify():
+        time.sleep(0.05)
+        self._dispatch_c2_notify_acquire(controller_id, peer_addr, epoch)
+
+      threading.Thread(target=_deferred_c2_notify, daemon=True).start()
+
   def _deliver_peripheral_c1_write(
       self, controller_id: str, data: bytes
   ) -> None:
-    """Forwards one C1 ATT Write payload into the peripheral socketpair."""
+    """Forwards one C1 ATT Write payload into the peripheral socket or D-Bus."""
     peer_addr = self._resolve_peripheral_peer_addr(controller_id)
     with self._state_lock():
       has_c1 = controller_id in self._peripheral_c1_fds
-    if not has_c1:
+      method_mode = controller_id in self._get_c1_method_mode_set()
+    if not has_c1 and not method_mode:
       self._acquire_peripheral_gatt_sockets(controller_id, peer_addr)
+    with self._state_lock():
+      method_mode = controller_id in self._get_c1_method_mode_set()
+    if method_mode:
+      if self._call_peripheral_c1_write_value(controller_id, peer_addr, data):
+        self._maybe_schedule_c2_notify(controller_id, peer_addr)
+      return
     deadline = time.time() + 1.5
     while time.time() < deadline:
       with self._state_lock():
+        method_mode = controller_id in self._get_c1_method_mode_set()
         fd = self._peripheral_c1_fds.get(controller_id)
+      if method_mode:
+        if self._call_peripheral_c1_write_value(controller_id, peer_addr, data):
+          self._maybe_schedule_c2_notify(controller_id, peer_addr)
+        return
       if fd is not None:
         try:
           os.write(fd, data)
         except OSError as exc:
           logger.debug('write to c1_fd failed: %s', exc)
-        with self._state_lock():
-          self._get_c1_written_set().add(controller_id)
-        bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
-        if bridge is None:
-          cccd_ready = True
-        else:
-          with self._bridge_lock(bridge):
-            conn_states = getattr(bridge.att_server, '_conn_states', None)
-            if conn_states is not None:
-              cccd_ready = any(
-                  any(v != 0 for v in st.cccd_states.values())
-                  for st in conn_states.values()
-              )
-            else:
-              cccd_ready = any(
-                  v != 0 for v in bridge.att_server.cccd_states.values()
-              )
-        if cccd_ready:
-
-          def _deferred_c2_notify():
-            time.sleep(0.05)
-            self._acquire_peripheral_c2_notify(controller_id, peer_addr)
-
-          threading.Thread(target=_deferred_c2_notify, daemon=True).start()
+        self._maybe_schedule_c2_notify(controller_id, peer_addr)
         return
       time.sleep(0.02)
 
@@ -413,13 +855,18 @@ class BluezGattPeripheralMixin:
     del attr_handle
     with self._state_lock():
       has_c1 = controller_id in self._get_c1_written_set()
-    if cccd_val == 0 or not has_c1:
+      epoch = self._get_peripheral_session_epochs().get(controller_id, 0)
+    if (
+        cccd_val == 0
+        or not has_c1
+        or not self._is_peripheral_connected(controller_id)
+    ):
       return
     peer_addr = self._resolve_peripheral_peer_addr(controller_id)
 
     def _deferred_c2_notify():
       time.sleep(0.05)
-      self._acquire_peripheral_c2_notify(controller_id, peer_addr)
+      self._dispatch_c2_notify_acquire(controller_id, peer_addr, epoch)
 
     threading.Thread(target=_deferred_c2_notify, daemon=True).start()
 
@@ -456,7 +903,58 @@ class BluezGattPeripheralMixin:
       logger.debug('c2 indication emit notice: %s', exc)
 
   def _on_peripheral_c2_confirm(self, controller_id: str) -> None:
-    """Delivers real 1-byte ATT indication confirmation to peripheral c2_fd."""
+    """Delivers ATT indication confirmation to peripheral C2 characteristic.
+
+    Calls BlueZ's ``org.bluez.GattCharacteristic1.Confirm`` D-Bus method (which
+    all Matter Linux BlueZ versions <= 5.73 and >= 5.80 handle), releasing any
+    1-in-flight method-based indication waiter and falling back to writing a
+    1-byte confirmation to ``c2_fd`` in FD mode if D-Bus ``Confirm`` fails.
+    """
+    with self._c2_notify_lock():
+      ind_entry = self._get_c2_ind_state().get(controller_id)
+    confirmed_via_dbus = False
+    try:
+      with self._state_lock():
+        app_entry = self._registered_apps.get(controller_id)
+        app_conn = self._registered_app_conns.get(controller_id, self._conn)
+      if app_entry and app_conn is not None and hasattr(app_conn, 'call_sync'):
+        sender, app_path = app_entry
+        c2_path = self._resolve_peripheral_char_path(
+            controller_id, 'c2', app_path
+        )
+        cache_key = (controller_id, sender, c2_path)
+        with self._state_lock():
+          skip_confirm = cache_key in self._get_c2_confirm_unsupported()
+        if not skip_confirm:
+          try:
+            from gi.repository import Gio  # pylint: disable=g-import-not-at-top
+
+            app_conn.call_sync(
+                sender,
+                c2_path,
+                'org.bluez.GattCharacteristic1',
+                'Confirm',
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            confirmed_via_dbus = True
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            if is_gatt_acquire_unsupported_error(str(exc)):
+              with self._state_lock():
+                self._get_c2_confirm_unsupported().add(cache_key)
+            logger.debug(
+                'D-Bus C2 Confirm failed for %s (%s)',
+                controller_id,
+                exc,
+            )
+    finally:
+      if ind_entry is not None:
+        ind_entry[1].set()
+    if ind_entry is not None or confirmed_via_dbus:
+      return
     with self._state_lock():
       fd = self._peripheral_c2_fds.get(controller_id)
     if fd is not None:
@@ -466,7 +964,10 @@ class BluezGattPeripheralMixin:
         logger.debug('write to c2_fd confirm failed: %s', exc)
 
   def _acquire_peripheral_gatt_sockets(
-      self, periph_cid: str, central_bd_addr: str
+      self,
+      periph_cid: str,
+      central_bd_addr: str,
+      expected_epoch: Optional[int] = None,
   ) -> None:
     """Acquires C1 write SEQPACKET FD from peripheral app.
 
@@ -476,9 +977,15 @@ class BluezGattPeripheralMixin:
     BTP v4 frames into `c1_fd` delivers them directly into Matter's
     `BLEManagerImpl` event loop with sub-millisecond latency.
     """
+    if not self._is_peripheral_connected(periph_cid):
+      return
     with self._state_lock():
-      if not self._running:
+      cur_epoch = self._get_peripheral_session_epochs().get(periph_cid, 0)
+      if not self._running or (
+          expected_epoch is not None and cur_epoch != expected_epoch
+      ):
         return
+      session_epoch = cur_epoch
       app_entry = self._registered_apps.get(periph_cid)
       app_conn = self._registered_app_conns.get(periph_cid, self._conn)
     if not app_entry or app_conn is None:
@@ -516,53 +1023,114 @@ class BluezGattPeripheralMixin:
             ),
         )
       with self._state_lock():
-        need_c1 = periph_cid not in self._peripheral_c1_fds
-      if need_c1:
+        need_c1 = (
+            periph_cid not in self._peripheral_c1_fds
+            and periph_cid not in self._get_c1_method_mode_set()
+        )
+      if need_c1 and self._is_peripheral_session_current(
+          periph_cid, session_epoch
+      ):
+        c1_path = self._resolve_peripheral_char_path(periph_cid, 'c1', app_path)
+        acquire_errors: list[str] = []
         c1_fd = acquire_gatt_characteristic_fd(
             app_conn,
             sender,
-            f'{app_path}/service/c1',
+            c1_path,
             'AcquireWrite',
             periph_dev_path,
+            error_out=acquire_errors,
         )
+        connected = self._is_peripheral_connected(periph_cid)
         if c1_fd is not None:
           stale_fd = None
           with self._state_lock():
-            if periph_cid in self._peripheral_c1_fds or not self._running:
+            epoch_ok = (
+                self._get_peripheral_session_epochs().get(periph_cid, 0)
+                == session_epoch
+            )
+            if (
+                periph_cid in self._peripheral_c1_fds
+                or not self._running
+                or not connected
+                or not epoch_ok
+            ):
               stale_fd = c1_fd
             else:
               self._peripheral_c1_fds[periph_cid] = c1_fd
           if stale_fd is not None:
             self._shutdown_and_close_fd(stale_fd)
+        elif any(
+            is_gatt_acquire_unsupported_error(err) for err in acquire_errors
+        ):
+          with self._state_lock():
+            epoch_ok = (
+                self._get_peripheral_session_epochs().get(periph_cid, 0)
+                == session_epoch
+            )
+            if self._running and connected and epoch_ok:
+              self._get_c1_method_mode_set().add(periph_cid)
     except Exception as exc:  # pylint: disable=broad-exception-caught
       logger.debug('AcquireWrite skipped: %s', exc)
 
   def _acquire_peripheral_c2_notify(
-      self, periph_cid: str, central_bd_addr: str
+      self,
+      periph_cid: str,
+      central_bd_addr: str,
+      expected_epoch: Optional[int] = None,
   ) -> None:
-    """Acquires C2 notify SEQPACKET FD from peripheral app upon StartNotify."""
+    """Acquires C2 notify FD or falls back to PropertiesChanged+StartNotify."""
+    if not self._is_peripheral_connected(periph_cid):
+      return
     with self._state_lock():
-      if not self._running or periph_cid in self._peripheral_c2_fds:
+      cur_epoch = self._get_peripheral_session_epochs().get(periph_cid, 0)
+      with self._c2_notify_lock():
+        c2_sub_active = periph_cid in self._get_c2_prop_subs()
+      if (
+          not self._running
+          or periph_cid in self._peripheral_c2_fds
+          or c2_sub_active
+          or (expected_epoch is not None and cur_epoch != expected_epoch)
+      ):
         return
+      session_epoch = cur_epoch
       app_entry = self._registered_apps.get(periph_cid)
       app_conn = self._registered_app_conns.get(periph_cid, self._conn)
+      method_mode = periph_cid in self._get_c1_method_mode_set()
     if not app_entry or app_conn is None:
       return
     sender, app_path = app_entry
+    c2_path = self._resolve_peripheral_char_path(periph_cid, 'c2', app_path)
+    if method_mode:
+      self._start_peripheral_c2_notify_method(
+          periph_cid, app_conn, sender, c2_path, expected_epoch=session_epoch
+      )
+      return
     periph_dev_path = (
         f'/org/bluez/{periph_cid}/dev_{central_bd_addr.replace(":", "_")}'
     )
+    acquire_errors: list[str] = []
     c2_fd = acquire_gatt_characteristic_fd(
         app_conn,
         sender,
-        f'{app_path}/service/c2',
+        c2_path,
         'AcquireNotify',
         periph_dev_path,
+        error_out=acquire_errors,
     )
+    connected = self._is_peripheral_connected(periph_cid)
     if c2_fd is not None:
       stale_fd = None
       with self._state_lock():
-        if periph_cid in self._peripheral_c2_fds or not self._running:
+        epoch_ok = (
+            self._get_peripheral_session_epochs().get(periph_cid, 0)
+            == session_epoch
+        )
+        if (
+            periph_cid in self._peripheral_c2_fds
+            or not self._running
+            or not connected
+            or not epoch_ok
+        ):
           stale_fd = c2_fd
         else:
           self._peripheral_c2_fds[periph_cid] = c2_fd
@@ -574,6 +1142,12 @@ class BluezGattPeripheralMixin:
           args=(periph_cid, c2_fd),
           daemon=True,
       ).start()
+    elif any(is_gatt_acquire_unsupported_error(err) for err in acquire_errors):
+      if not self._is_peripheral_session_current(periph_cid, session_epoch):
+        return
+      self._start_peripheral_c2_notify_method(
+          periph_cid, app_conn, sender, c2_path, expected_epoch=session_epoch
+      )
 
   def _pump_peripheral_c2_fd(self, periph_cid: str, c2_fd: int) -> None:
     """Reads indications from peripheral C2 fd and sends over H4 TCP ACL."""
@@ -668,16 +1242,57 @@ class BluezGattPeripheralMixin:
     except Exception as exc:  # pylint: disable=broad-exception-caught
       invocation.return_dbus_error('org.bluez.Error.Failed', str(exc))
 
+  def _on_peripheral_disconnected(
+      self, controller_id: str, handle: int, peer_addr: str
+  ) -> None:
+    """Cleans up peripheral GATT state and emits Device1 Connected=False."""
+    del handle
+    if not getattr(self, '_running', True):
+      return
+    with self._state_lock():
+      is_registered = controller_id in getattr(self, '_registered_apps', ())
+    if is_registered:
+      self._close_peripheral_fds(controller_id)
+    if not peer_addr:
+      return
+    periph_dev = f'/org/bluez/{controller_id}/dev_{peer_addr.replace(":", "_")}'
+    try:
+      from gi.repository import GLib  # pylint: disable=g-import-not-at-top
+
+      self._emit_all(
+          periph_dev,
+          'org.freedesktop.DBus.Properties',
+          'PropertiesChanged',
+          GLib.Variant(
+              '(sa{sv}as)',
+              (
+                  'org.bluez.Device1',
+                  {'Connected': GLib.Variant('b', False)},
+                  [],
+              ),
+          ),
+      )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.debug(
+          'Peripheral disconnect signal emit notice for %s: %s',
+          periph_dev,
+          exc,
+      )
+
   def _close_peripheral_fds(self, p_cid: str) -> None:
-    """Closes and removes any open C1/C2 FDs for p_cid."""
+    """Closes and removes open C1/C2 FDs and D-Bus notify state for p_cid."""
     self._stop_c1_writer(p_cid)
     fds_to_close = []
     with self._state_lock():
+      epochs = self._get_peripheral_session_epochs()
+      epochs[p_cid] = epochs.get(p_cid, 0) + 1
       self._get_c1_written_set().discard(p_cid)
+      self._get_c1_method_mode_set().discard(p_cid)
       for fd_map in (self._peripheral_c1_fds, self._peripheral_c2_fds):
         fd = fd_map.pop(p_cid, None)
         if fd is not None:
           fds_to_close.append(fd)
+    self._stop_peripheral_c2_ind_worker(p_cid)
     for fd in fds_to_close:
       self._shutdown_and_close_fd(fd)
 
@@ -740,6 +1355,14 @@ class BluezGattPeripheralMixin:
       if invocation is not None:
         invocation.return_value(None)
       return
+    with self._state_lock():
+      is_registered_app = bridge.controller_id in getattr(
+          self, '_registered_apps', ()
+      )
+    with self._bridge_lock(bridge):
+      has_conns = bool(bridge.connected_handles)
+    if is_registered_app and not has_conns:
+      self._close_peripheral_fds(bridge.controller_id)
     disconnected_props = GLib.Variant(
         '(sa{sv}as)',
         ('org.bluez.Device1', {'Connected': GLib.Variant('b', False)}, []),

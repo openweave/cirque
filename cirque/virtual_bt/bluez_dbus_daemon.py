@@ -16,29 +16,53 @@
 Backed by TCP VirtualBluetoothServer and H4 bridges.
 """
 
+import argparse
+import json
 import logging
 import os
 import shutil
+import signal
+import stat
+import struct
 import subprocess
+import sys
+import tempfile
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 from cirque.virtual_bt.bluez_gatt_helpers import (
     BLUEZ_INTROSPECT_XML,
     build_dbus_bus_conf_xml,
     clear_bridge_unconnected_discoveries,
+    extract_peripheral_char_paths,
     handle_bluez_adapter_method,
     query_advertisement_discriminator,
+    query_advertisement_service_data,
     query_app_managed_objects,
 )
 from cirque.virtual_bt.bluez_gatt_mixin import BluezGattPeripheralMixin
+from cirque.virtual_bt.client import VirtualBtControlClient
 from cirque.virtual_bt.docker_hci_bridge import (
     DockerVirtualBtManager,
     VirtualBluezAdapterBridge,
+    validate_controller_id,
 )
+from cirque.virtual_bt.server import VirtualBluetoothServer
 
 logger = logging.getLogger('VirtualBtBluezDbus')
+
+
+def _extract_unix_socket_path(dbus_address: str) -> Optional[str]:
+  """Extracts the path component from a `unix:path=...` D-Bus address."""
+  addr = dbus_address.strip()
+  if not addr.startswith('unix:'):
+    return None
+  for part in addr[len('unix:') :].split(','):
+    if part.startswith('path='):
+      path = part[len('path=') :].strip()
+      return path or None
+  return None
 
 
 class BluezDbusVirtualService(BluezGattPeripheralMixin):
@@ -67,6 +91,7 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     self._registered_apps: Dict[str, Tuple[str, str]] = {}
     self._registered_app_conns: Dict[str, object] = {}
     self._registered_advs: Dict[str, Tuple[str, str]] = {}
+    self._peripheral_char_paths: Dict[str, Dict[str, str]] = {}
     self._peripheral_c1_fds: Dict[str, int] = {}
     self._peripheral_c2_fds: Dict[str, int] = {}
     self._c1_written_controllers: set[str] = set()
@@ -97,7 +122,11 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     try:
       deadline = time.time() + 3.0
       while time.time() < deadline:
-        if os.path.exists(self.socket_path):
+        try:
+          st = os.lstat(self.socket_path)
+        except OSError:
+          st = None
+        if st is not None and stat.S_ISSOCK(st.st_mode):
           try:
             os.chmod(self.socket_path, 0o666)
           except OSError as exc:
@@ -145,8 +174,8 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
         del self._conns['default']
         self._exported_paths_by_conn.pop(id(conn), None)
 
-  def start(self) -> bool:
-    """Starts the dedicated D-Bus daemon and registers org.bluez.
+  def start(self, dbus_address: Optional[str] = None) -> bool:
+    """Starts the D-Bus service (dedicated daemon or given bus address).
 
     Returns False when org.bluez cannot be registered. A dedicated
     dbus-daemon that did come up is kept in that case, since containers
@@ -156,16 +185,21 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     if self._running:
       return True
     try:
-      return self._start_bluez_service()
+      return self._start_bluez_service(dbus_address=dbus_address)
     except BaseException:
       self._reset_registration()
       self._stop_dbus_proc()
       raise
 
-  def _start_bluez_service(self) -> bool:
-    has_dedicated = self._ensure_dedicated_dbus_daemon()
-    if not has_dedicated and not os.path.exists(
-        '/var/run/dbus/system_bus_socket'
+  def _start_bluez_service(self, dbus_address: Optional[str] = None) -> bool:
+    explicit_addr = (dbus_address or '').strip()
+    has_dedicated = (
+        False if explicit_addr else self._ensure_dedicated_dbus_daemon()
+    )
+    if (
+        not explicit_addr
+        and not has_dedicated
+        and not os.path.exists('/var/run/dbus/system_bus_socket')
     ):
       logger.info('No D-Bus socket available; skipping org.bluez registration')
       return False
@@ -176,13 +210,23 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
       return False
 
     try:
-      if has_dedicated:
+      conn_flags = (
+          Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+          | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+      )
+      if explicit_addr:
+        sock_path = _extract_unix_socket_path(explicit_addr)
+        if sock_path and not self._wait_for_socket_file(
+            sock_path, chmod_socket=False
+        ):
+          logger.warning('D-Bus socket unavailable at %s', sock_path)
+          return False
         self._conn = Gio.DBusConnection.new_for_address_sync(
-            self.bus_address,
-            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-            None,
-            None,
+            explicit_addr, conn_flags, None, None
+        )
+      elif has_dedicated:
+        self._conn = Gio.DBusConnection.new_for_address_sync(
+            self.bus_address, conn_flags, None, None
         )
       else:
         self._conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
@@ -296,33 +340,71 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     exported.add(dev_path)
     self._exported_paths.add(dev_path)
 
-  def _wait_for_socket_file(self, socket_path: str) -> bool:
-    """Waits up to 8s for a container D-Bus socket to appear."""
-    deadline = time.time() + 8.0
-    while time.time() < deadline:
-      if os.path.exists(socket_path):
-        try:
-          os.chmod(socket_path, 0o666)
-        except OSError as exc:
-          logger.debug('Could not chmod container socket %s: %s', socket_path, exc)
+  def _wait_for_socket_file(
+      self,
+      socket_path: str,
+      chmod_socket: bool = False,
+      timeout_s: float = 8.0,
+  ) -> bool:
+    """Waits up to timeout_s for a real Unix domain socket at socket_path."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+      try:
+        st = os.lstat(socket_path)
+      except FileNotFoundError:
+        st = None
+      except OSError as exc:
+        logger.warning('Cannot stat D-Bus socket %s: %s', socket_path, exc)
+        return False
+      if st is not None:
+        if not stat.S_ISSOCK(st.st_mode):
+          logger.warning(
+              'Refusing non-socket D-Bus path %s (mode=%#o)',
+              socket_path,
+              stat.S_IFMT(st.st_mode),
+          )
+          return False
+        if chmod_socket:
+          try:
+            os.chmod(socket_path, 0o666)
+          except OSError as exc:
+            logger.debug(
+                'Could not chmod container socket %s: %s', socket_path, exc
+            )
         return True
+      if time.monotonic() >= deadline:
+        return False
       time.sleep(0.05)
-    return os.path.exists(socket_path)
 
-  def attach_container_bus(self, controller_id: str, socket_path: str) -> bool:
-    """Attaches org.bluez onto a container's /run/dbus/system_bus_socket."""
-    if not self._running or not self._wait_for_socket_file(socket_path):
+  def attach_bus_address(
+      self,
+      controller_id: str,
+      dbus_address: str,
+      *,
+      chmod_socket: bool = False,
+  ) -> bool:
+    """Attaches org.bluez onto the specified D-Bus address."""
+    if not self._running:
+      logger.warning(
+          'BluezDbusVirtualService not running; cannot attach %s',
+          controller_id,
+      )
+      return False
+    sock_path = _extract_unix_socket_path(dbus_address)
+    if sock_path and not self._wait_for_socket_file(
+        sock_path, chmod_socket=chmod_socket
+    ):
       logger.warning(
           'Container D-Bus socket unavailable for %s at %s',
           controller_id,
-          socket_path,
+          sock_path,
       )
       return False
     try:
       from gi.repository import Gio  # pylint: disable=g-import-not-at-top
 
       conn = Gio.DBusConnection.new_for_address_sync(
-          f'unix:path={socket_path}',
+          dbus_address,
           Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
           | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
           None,
@@ -337,8 +419,14 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
           self._register_device_on_conn(conn, path)
       return True
     except Exception as exc:  # pylint: disable=broad-exception-caught
-      logger.warning('Attach container bus failed (%s): %s', controller_id, exc)
+      logger.warning('Attach bus failed (%s): %s', controller_id, exc)
       return False
+
+  def attach_container_bus(self, controller_id: str, socket_path: str) -> bool:
+    """Attaches org.bluez onto a container's /run/dbus/system_bus_socket."""
+    return self.attach_bus_address(
+        controller_id, f'unix:path={socket_path}', chmod_socket=True
+    )
 
   def detach_container_bus(self, controller_id: str) -> None:
     """Detaches and closes the container D-Bus connection for controller_id."""
@@ -374,14 +462,17 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
           lambda cid=controller_id: self._on_peripheral_c2_confirm(cid)
       )
       bridge.on_connection_callback = (
-          lambda handle, peer_addr, cid=controller_id: self._acquire_peripheral_gatt_sockets(
-              cid, peer_addr
+          lambda handle, peer_addr, cid=controller_id: (
+              self._acquire_peripheral_gatt_sockets(cid, peer_addr)
           )
       )
-      bridge.on_cccd_callback = (
-          lambda handle, cccd_val, cid=controller_id: (
-              self._on_peripheral_cccd_write(cid, handle, cccd_val)
+      bridge.on_disconnection_callback = (
+          lambda handle, peer_addr, cid=controller_id: (
+              self._on_peripheral_disconnected(cid, handle, peer_addr)
           )
+      )
+      bridge.on_cccd_callback = lambda handle, cccd_val, cid=controller_id: (
+          self._on_peripheral_cccd_write(cid, handle, cccd_val)
       )
     if not self._running:
       return
@@ -459,21 +550,35 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
     """Builds the dynamic ATT DB for RegisterApplication and replies on D-Bus."""
     try:
       self._close_peripheral_fds(cid)
+      with self._lock:
+        self._peripheral_char_paths.pop(cid, None)
+        confirm_unsupported = self.__dict__.get('_c2_confirm_unsupported')
+        if confirm_unsupported:
+          confirm_unsupported.difference_update(
+              {k for k in confirm_unsupported if k[0] == cid}
+          )
       if bridge is not None:
         objs = query_app_managed_objects(connection, sender, app_path)
         # pylint: disable=g-import-not-at-top
         from cirque.virtual_bt.att_db import (
             build_att_database_from_gatt_objects,
         )
-        bridge.set_att_database(
-            build_att_database_from_gatt_objects(objs)
+
+        bridge.set_att_database(build_att_database_from_gatt_objects(objs))
+        char_paths = extract_peripheral_char_paths(
+            objs,
+            bridge.profile.write_char_uuid,
+            bridge.profile.indicate_char_uuid,
         )
+        with self._lock:
+          self._peripheral_char_paths[cid] = char_paths
         logger.info(
             'Built dynamic ATT database for %s from registered app %s'
-            ' (%d objects)',
+            ' (%d objects, char_paths=%s)',
             cid,
             app_path,
             len(objs),
+            char_paths,
         )
       with self._lock:
         self._registered_apps[cid] = (sender, app_path)
@@ -531,10 +636,41 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
 
       def _register_adv_worker():
         try:
-          disc = query_advertisement_discriminator(
+          raw_svc = query_advertisement_service_data(
               connection, sender, adv_path, bridge.profile
           )
-          bridge.start_profile_advertising(discriminator=disc)
+          disc = (
+              bridge.profile.discriminator_from_service_data(raw_svc)
+              if raw_svc
+              else None
+          )
+          if disc is None:
+            disc = query_advertisement_discriminator(
+                connection, sender, adv_path, bridge.profile
+            )
+          adv_kwargs = {}
+          if (
+              raw_svc
+              and bridge.profile.name == 'Matter BTP'
+              and len(raw_svc) >= 7
+          ):
+            vid, pid = struct.unpack('<HH', raw_svc[3:7])
+            if vid is not None:
+              adv_kwargs['vendor_id'] = vid
+            if pid is not None:
+              adv_kwargs['product_id'] = pid
+            if len(raw_svc) >= 8:
+              flags = raw_svc[7]
+              adv_kwargs['additional_data'] = bool(flags & 0x01)
+              adv_kwargs['extended_announcement'] = bool(flags & 0x02)
+          logger.info(
+              'RegisterAdvertisement for %s path=%s disc=%s extra=%s',
+              cid,
+              adv_path,
+              disc,
+              adv_kwargs,
+          )
+          bridge.start_profile_advertising(discriminator=disc, **adv_kwargs)
           invocation.return_value(None)
         except Exception as exc:  # pylint: disable=broad-exception-caught
           logger.warning(
@@ -646,9 +782,13 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
   def reset_connections(self) -> None:
     """Closes all acquired peripheral FDs and clears connection tracking."""
     with self._lock:
+      with self._c2_notify_lock():
+        c2_sub_cids = set(self._get_c2_prop_subs().keys())
       cids = list(
           set(self._peripheral_c1_fds.keys())
           | set(self._peripheral_c2_fds.keys())
+          | set(self._get_c1_method_mode_set())
+          | c2_sub_cids
       )
       self._discovered_dev_paths.clear()
       self._forget_announced_devices()
@@ -664,9 +804,13 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
   def stop(self) -> None:
     self._running = False
     with self._lock:
+      with self._c2_notify_lock():
+        c2_sub_cids = set(self._get_c2_prop_subs().keys())
       cids = list(
           set(self._peripheral_c1_fds.keys())
           | set(self._peripheral_c2_fds.keys())
+          | set(self._get_c1_method_mode_set())
+          | c2_sub_cids
       )
       self._exported_paths_by_conn.clear()
     for cid in cids:
@@ -680,3 +824,234 @@ class BluezDbusVirtualService(BluezGattPeripheralMixin):
         logger.debug('Quitting GLib main loop failed: %s', exc)
       self._loop = None
     self._stop_dbus_proc()
+
+
+def _controller_id_arg(value: str) -> str:
+  """Argparse type validator for `--controller-id`."""
+  try:
+    return validate_controller_id(value)
+  except ValueError as exc:
+    raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+  """Parses CLI arguments for the standalone org.bluez D-Bus service."""
+  parser = argparse.ArgumentParser(
+      description=(
+          'Standalone Cirque virtual org.bluez D-Bus daemon backed by'
+          ' VirtualBluetoothServer.'
+      )
+  )
+  parser.add_argument(
+      '--dbus-address',
+      default='',
+      help=(
+          'Target D-Bus address (defaults to DBUS_SYSTEM_BUS_ADDRESS or'
+          ' unix:path=/var/run/dbus/system_bus_socket).'
+      ),
+  )
+  parser.add_argument(
+      '--controller-id',
+      type=_controller_id_arg,
+      default='hci0',
+      help='BlueZ adapter controller ID to export (default: hci0).',
+  )
+  parser.add_argument(
+      '--bd-addr',
+      default='02:00:00:00:01:01',
+      help='Virtual Bluetooth adapter BD_ADDR (default: 02:00:00:00:01:01).',
+  )
+  parser.add_argument(
+      '--bt-host',
+      default='127.0.0.1',
+      help='VirtualBluetoothServer host (default: 127.0.0.1).',
+  )
+  parser.add_argument(
+      '--bt-control-port',
+      type=int,
+      default=0,
+      help='VirtualBluetoothServer control port (0 starts a local server).',
+  )
+  parser.add_argument(
+      '--bt-hci-port',
+      type=int,
+      default=0,
+      help='VirtualBluetoothServer H4 TCP port (0 starts a local server).',
+  )
+  parser.add_argument(
+      '--bt-phy-port',
+      type=int,
+      default=0,
+      help='VirtualBluetoothServer PHY TCP port (default: 0).',
+  )
+  parser.add_argument(
+      '--runtime-dir',
+      default='',
+      help='Optional runtime directory for sockets/PTYs.',
+  )
+  parser.add_argument(
+      '--log-level',
+      default='INFO',
+      help='Python logging level (default: INFO).',
+  )
+  return parser.parse_args(argv)
+
+
+def _wait_for_bus_name_owner(
+    conn, bus_name: str, timeout_s: float = 3.0
+) -> bool:
+  """Waits until `bus_name` has an owner on the D-Bus connection."""
+  if conn is None:
+    return False
+  try:
+    from gi.repository import GLib  # pylint: disable=g-import-not-at-top
+  except ImportError:
+    return False
+  deadline = time.monotonic() + timeout_s
+  while time.monotonic() < deadline:
+    try:
+      res = conn.call_sync(
+          'org.freedesktop.DBus',
+          '/org/freedesktop/DBus',
+          'org.freedesktop.DBus',
+          'NameHasOwner',
+          GLib.Variant('(s)', (bus_name,)),
+          GLib.VariantType('(b)'),
+          0,
+          500,
+          None,
+      )
+      if res is not None and bool(res.unpack()[0]):
+        return True
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.debug('NameHasOwner(%s) check failed: %s', bus_name, exc)
+    time.sleep(0.05)
+  return False
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+  """CLI entrypoint owning `org.bluez` on the target D-Bus system bus."""
+  args = parse_args(argv)
+  validate_controller_id(args.controller_id)
+  logging.basicConfig(
+      level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+      format='%(asctime)s %(name)s %(levelname)s %(message)s',
+  )
+  dbus_addr = (
+      args.dbus_address.strip()
+      or os.environ.get('DBUS_SYSTEM_BUS_ADDRESS', '').strip()
+      or 'unix:path=/var/run/dbus/system_bus_socket'
+  )
+
+  temp_runtime_dir = ''
+  runtime_dir = args.runtime_dir.strip()
+  if not runtime_dir:
+    temp_runtime_dir = tempfile.mkdtemp(prefix='cirque_bluez_dbus_')
+    runtime_dir = temp_runtime_dir
+
+  local_server: Optional[VirtualBluetoothServer] = None
+  manager: Optional[DockerVirtualBtManager] = None
+  service: Optional[BluezDbusVirtualService] = None
+  stop_event = threading.Event()
+
+  def _handle_signal(_signum, _frame):
+    stop_event.set()
+
+  prev_sigint = signal.getsignal(signal.SIGINT)
+  prev_sigterm = signal.getsignal(signal.SIGTERM)
+  signal.signal(signal.SIGINT, _handle_signal)
+  signal.signal(signal.SIGTERM, _handle_signal)
+
+  try:
+    bt_host = args.bt_host
+    bt_control_port = args.bt_control_port
+    bt_hci_port = args.bt_hci_port
+    bt_phy_port = args.bt_phy_port
+
+    if bt_control_port <= 0 and bt_hci_port <= 0:
+      local_server = VirtualBluetoothServer(
+          host='127.0.0.1', control_port=0, hci_port=0, phy_port=0
+      )
+      bt_control_port, bt_hci_port, bt_phy_port = local_server.start()
+      bt_host = '127.0.0.1'
+      ctrl_obj = local_server.create_controller(
+          controller_id=args.controller_id,
+          bd_addr=args.bd_addr,
+          dedicated_port=True,
+      )
+      dedicated_hci_port = ctrl_obj.dedicated_hci_port or bt_hci_port
+    elif bt_control_port > 0:
+      resp = VirtualBtControlClient(bt_host, bt_control_port).create_controller(
+          controller_id=args.controller_id,
+          bd_addr=args.bd_addr,
+          dedicated_port=True,
+      )
+      if resp.get('status') != 'ok':
+        raise RuntimeError(
+            f'VirtualBluetoothServer create_controller failed: {resp!r}'
+        )
+      ctrl_dict = resp.get('controller') or {}
+      dedicated_hci_port = int(
+          resp.get('hci_port')
+          or (
+              ctrl_dict.get('dedicated_hci_port')
+              if isinstance(ctrl_dict, dict)
+              else 0
+          )
+          or bt_hci_port
+      )
+    else:
+      dedicated_hci_port = bt_hci_port
+
+    manager = DockerVirtualBtManager(
+        host=bt_host,
+        control_port=bt_control_port,
+        hci_port=bt_hci_port,
+        phy_port=bt_phy_port,
+        runtime_dir=runtime_dir,
+    )
+    manager.register_controller(
+        args.controller_id, args.bd_addr, dedicated_hci_port
+    )
+    service = BluezDbusVirtualService(manager)
+    if not service.start(dbus_address=dbus_addr):
+      logger.error('Failed to start org.bluez service on %s', dbus_addr)
+      return 1
+    service.export_adapter(args.controller_id)
+    # pylint: disable=protected-access
+    owned = _wait_for_bus_name_owner(
+        service._conn, 'org.bluez', timeout_s=3.0
+    )
+    # pylint: enable=protected-access
+    print(
+        json.dumps({
+            'status': 'running',
+            'bus_name': 'org.bluez',
+            'owned': owned,
+            'controller_id': args.controller_id,
+            'adapter_path': f'/org/bluez/{args.controller_id}',
+            'dbus_address': dbus_addr,
+            'bt_host': bt_host,
+            'bt_control_port': bt_control_port,
+            'bt_hci_port': dedicated_hci_port,
+        }),
+        flush=True,
+    )
+    while not stop_event.is_set():
+      stop_event.wait(0.25)
+    return 0
+  finally:
+    signal.signal(signal.SIGINT, prev_sigint)
+    signal.signal(signal.SIGTERM, prev_sigterm)
+    if service is not None:
+      service.stop()
+    if manager is not None:
+      manager.stop_all()
+    if local_server is not None:
+      local_server.stop()
+    if temp_runtime_dir:
+      shutil.rmtree(temp_runtime_dir, ignore_errors=True)
+
+
+if __name__ == '__main__':
+  sys.exit(main())
