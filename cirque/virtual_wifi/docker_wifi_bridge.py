@@ -2200,21 +2200,23 @@ class DockerVirtualWiFiManager:
     # standard L2 data frames once authentication completes.
     """
     with self._lock:
-      docker_node = self._station_nodes.get(station_id)
       station_ips = self._station_ips.get(station_id)
-      if not station_ips:
-        server_st = self.server.get_station(station_id)
-        if server_st is None:
-          return {
-              'ok': False,
-              'reason': f'station_{station_id}_not_registered',
-              'status_code': 1,
-          }
-        station_ips = (
-            server_st.ipv4_addr or '10.0.1.10',
-            server_st.ipv6_addr or '',
-        )
-        self._station_ips[station_id] = station_ips
+    if not station_ips:
+      server_st = self.server.get_station(station_id)
+      if server_st is None:
+        return {
+            'ok': False,
+            'reason': f'station_{station_id}_not_registered',
+            'status_code': 1,
+        }
+      fetched_ips = (
+          server_st.ipv4_addr or '10.0.1.10',
+          server_st.ipv6_addr or '',
+      )
+      with self._lock:
+        station_ips = self._station_ips.setdefault(station_id, fetched_ips)
+    with self._lock:
+      docker_node = self._station_nodes.get(station_id)
       ipv4_addr, ipv6_addr = station_ips
       station_idx = self._station_indices.get(station_id)
       last_ap_id, last_v6_prefix = self._station_last_l3.get(

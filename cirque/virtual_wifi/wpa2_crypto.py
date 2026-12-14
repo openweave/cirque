@@ -95,7 +95,7 @@ def _get_libcrypto() -> Optional[ctypes.CDLL]:
       ]
       _LIBCRYPTO = lib
       return _LIBCRYPTO
-    except OSError:
+    except (OSError, AttributeError):
       continue
   return None
 
@@ -183,6 +183,10 @@ RFC3394_DEFAULT_IV = b'\xa6\xa6\xa6\xa6\xa6\xa6\xa6\xa6'
 
 def _aes_ecb_encrypt_block(key: bytes, block16: bytes) -> bytes:
   """Encrypts a single 16-byte block with AES-128 ECB."""
+  if len(key) != 16:
+    raise ValueError(f'AES-128 key must be 16 bytes, got {len(key)}')
+  if len(block16) != 16:
+    raise ValueError(f'AES block must be 16 bytes, got {len(block16)}')
   if _HAS_CRYPTOGRAPHY:
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     encryptor = cipher.encryptor()
@@ -193,10 +197,10 @@ def _aes_ecb_encrypt_block(key: bytes, block16: bytes) -> bytes:
     if not ctx:
       raise RuntimeError('EVP_CIPHER_CTX_new failed')
     try:
-      if (
-          lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_128_ecb(), None, key, None)
-          != 1
-      ):
+      cipher = lib.EVP_aes_128_ecb()
+      if not cipher:
+        raise RuntimeError('EVP_aes_128_ecb failed')
+      if lib.EVP_EncryptInit_ex(ctx, cipher, None, key, None) != 1:
         raise RuntimeError('EVP_EncryptInit_ex failed')
       lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
       out = ctypes.create_string_buffer(32)
@@ -206,6 +210,10 @@ def _aes_ecb_encrypt_block(key: bytes, block16: bytes) -> bytes:
           != 1
       ):
         raise RuntimeError('EVP_EncryptUpdate failed')
+      if outlen.value != 16:
+        raise RuntimeError(
+            f'EVP_EncryptUpdate returned {outlen.value} bytes, expected 16'
+        )
       return out.raw[: outlen.value]
     finally:
       lib.EVP_CIPHER_CTX_free(ctx)
@@ -214,6 +222,10 @@ def _aes_ecb_encrypt_block(key: bytes, block16: bytes) -> bytes:
 
 def _aes_ecb_decrypt_block(key: bytes, block16: bytes) -> bytes:
   """Decrypts a single 16-byte block with AES-128 ECB."""
+  if len(key) != 16:
+    raise ValueError(f'AES-128 key must be 16 bytes, got {len(key)}')
+  if len(block16) != 16:
+    raise ValueError(f'AES block must be 16 bytes, got {len(block16)}')
   if _HAS_CRYPTOGRAPHY:
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     decryptor = cipher.decryptor()
@@ -224,10 +236,10 @@ def _aes_ecb_decrypt_block(key: bytes, block16: bytes) -> bytes:
     if not ctx:
       raise RuntimeError('EVP_CIPHER_CTX_new failed')
     try:
-      if (
-          lib.EVP_DecryptInit_ex(ctx, lib.EVP_aes_128_ecb(), None, key, None)
-          != 1
-      ):
+      cipher = lib.EVP_aes_128_ecb()
+      if not cipher:
+        raise RuntimeError('EVP_aes_128_ecb failed')
+      if lib.EVP_DecryptInit_ex(ctx, cipher, None, key, None) != 1:
         raise RuntimeError('EVP_DecryptInit_ex failed')
       lib.EVP_CIPHER_CTX_set_padding(ctx, 0)
       out = ctypes.create_string_buffer(32)
@@ -237,6 +249,10 @@ def _aes_ecb_decrypt_block(key: bytes, block16: bytes) -> bytes:
           != 1
       ):
         raise RuntimeError('EVP_DecryptUpdate failed')
+      if outlen.value != 16:
+        raise RuntimeError(
+            f'EVP_DecryptUpdate returned {outlen.value} bytes, expected 16'
+        )
       return out.raw[: outlen.value]
     finally:
       lib.EVP_CIPHER_CTX_free(ctx)

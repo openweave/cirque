@@ -358,6 +358,132 @@ class WpaCtrlIfaceEventsTest(unittest.TestCase):
       self.assertIn('ssid=NetOne', status)
       self.assertEqual(self._rpc(self._cmd, f'REMOVE_NETWORK {net1}'), 'OK\n')
       self.assertTrue(remove_disc.wait(timeout=2.0))
+      disc_ev = self._evt.recv(4096).decode('utf-8')
+      self.assertIn('CTRL-EVENT-DISCONNECTED', disc_ev)
+    self.assertIn('wpa_state=DISCONNECTED', self._rpc(self._cmd, 'STATUS'))
+
+  def test_broadcast_event_blocks_symlink_swap_and_evicts_subscriber(self):
+    """Replacing an attached socket with an external symlink blocks delivery."""
+    ext_dir = tempfile.mkdtemp(prefix='wpa_ctrl_ext_', dir='/tmp')
+    ext_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+      ext_path = os.path.join(ext_dir, 'victim.sock')
+      ext_sock.bind(ext_path)
+      ext_sock.settimeout(0.3)
+
+      swapped = self._open_client('swapped')
+      swapped_path = os.path.join(self._ctrl_dir, 'swapped.sock')
+      self.assertEqual(self._rpc(swapped, 'ATTACH'), 'OK\n')
+      swapped.close()
+
+      os.unlink(swapped_path)
+      os.symlink(ext_path, swapped_path)
+
+      self._service._ctrl_server.broadcast_event(
+          'sta-ctrl', '<3>CTRL-EVENT-SCAN-RESULTS'
+      )
+      # Legitimate subscriber still receives the broadcast.
+      self.assertEqual(
+          self._evt.recv(4096).decode('utf-8'), '<3>CTRL-EVENT-SCAN-RESULTS'
+      )
+      # External symlink target must NOT receive anything.
+      with self.assertRaises(socket.timeout):
+        ext_sock.recv(4096)
+
+      ep = self._service._ctrl_server._endpoints['sta-ctrl']
+      self.assertNotIn(os.path.realpath(swapped_path), ep.event_clients)
+      self.assertNotIn(swapped_path, ep.event_clients)
+
+      # Unlinked (missing) subscriber is also evicted cleanly.
+      vanished = self._open_client('vanished')
+      vanished_path = os.path.join(self._ctrl_dir, 'vanished.sock')
+      self.assertEqual(self._rpc(vanished, 'ATTACH'), 'OK\n')
+      vanished.close()
+      os.unlink(vanished_path)
+      self._service._ctrl_server.broadcast_event(
+          'sta-ctrl', '<3>CTRL-EVENT-SCAN-RESULTS'
+      )
+      self.assertEqual(
+          self._evt.recv(4096).decode('utf-8'), '<3>CTRL-EVENT-SCAN-RESULTS'
+      )
+      self.assertNotIn(os.path.realpath(vanished_path), ep.event_clients)
+    finally:
+      ext_sock.close()
+      shutil.rmtree(ext_dir, ignore_errors=True)
+
+  def test_attach_caps_subscribers_at_64(self):
+    """ATTACH rejects a 65th unique peer with FAIL while allowing re-ATTACH."""
+    ep = self._service._ctrl_server._endpoints['sta-ctrl']
+    # Pre-populate 63 dummy peers (self._evt is already attached = 64 total).
+    with self._service._ctrl_server._lock:
+      for i in range(63):
+        ep.event_clients.add(os.path.join(self._ctrl_dir, f'dummy_{i}.sock'))
+    self.assertEqual(len(ep.event_clients), 64)
+
+    # Re-attaching an already-attached peer succeeds.
+    self.assertEqual(self._rpc(self._evt, 'ATTACH'), 'OK\n')
+
+    # A 65th unique peer is rejected with FAIL.
+    extra = self._open_client('extra65')
+    try:
+      self.assertEqual(self._rpc(extra, 'ATTACH'), 'FAIL\n')
+      self.assertEqual(len(ep.event_clients), 64)
+    finally:
+      extra.close()
+
+  def test_disable_active_network_disconnects_and_broadcasts_event(self):
+    """DISABLE_NETWORK on an active completed network disconnects & notifies."""
+    net_id = self._rpc(self._cmd, 'ADD_NETWORK').strip()
+    self.assertEqual(
+        self._rpc(self._cmd, f'SET_NETWORK {net_id} ssid "TestNet"'), 'OK\n'
+    )
+    self.assertEqual(
+        self._rpc(self._cmd, f'SET_NETWORK {net_id} psk "supersecret123"'),
+        'OK\n',
+    )
+    self.assertEqual(
+        self._rpc(self._cmd, f'SELECT_NETWORK {net_id}'), 'OK\n'
+    )
+    conn_ev = self._evt.recv(4096).decode('utf-8')
+    self.assertIn('CTRL-EVENT-CONNECTED', conn_ev)
+    self.assertIn('wpa_state=COMPLETED', self._rpc(self._cmd, 'STATUS'))
+
+    self.assertEqual(
+        self._rpc(self._cmd, f'DISABLE_NETWORK {net_id}'), 'OK\n'
+    )
+    disc_ev = self._evt.recv(4096).decode('utf-8')
+    self.assertIn('CTRL-EVENT-DISCONNECTED', disc_ev)
+    self.assertIn('wpa_state=DISCONNECTED', self._rpc(self._cmd, 'STATUS'))
+
+  def test_dbus_remove_active_network_broadcasts_disconnected(self):
+    """D-Bus RemoveNetwork on a completed network broadcasts DISCONNECTED."""
+    from cirque.virtual_wifi import wpa_dbus_daemon
+
+    self.assertIsNone(wpa_dbus_daemon._match_ap([], bssid='', ssid=''))
+    net_id = self._rpc(self._cmd, 'ADD_NETWORK').strip()
+    self.assertEqual(
+        self._rpc(self._cmd, f'SET_NETWORK {net_id} ssid "TestNet"'), 'OK\n'
+    )
+    self.assertEqual(
+        self._rpc(self._cmd, f'SET_NETWORK {net_id} psk "supersecret123"'),
+        'OK\n',
+    )
+    self.assertEqual(
+        self._rpc(self._cmd, f'SELECT_NETWORK {net_id}'), 'OK\n'
+    )
+    self.assertIn('CTRL-EVENT-CONNECTED', self._evt.recv(4096).decode('utf-8'))
+
+    net_path = f'{wpa_dbus_daemon.WPA_IFACE_PATH}/Networks/{net_id}'
+    st = self._service._get_or_create_station_dict('sta-ctrl')
+    params = mock.MagicMock()
+    params.unpack.return_value = (net_path,)
+    replied = []
+    self._service._handle_remove_network(
+        None, 'sta-ctrl', st, params, None, reply_fn=replied.append
+    )
+    self.assertEqual(len(replied), 1)
+    disc_ev = self._evt.recv(4096).decode('utf-8')
+    self.assertIn('CTRL-EVENT-DISCONNECTED', disc_ev)
     self.assertIn('wpa_state=DISCONNECTED', self._rpc(self._cmd, 'STATUS'))
 
 

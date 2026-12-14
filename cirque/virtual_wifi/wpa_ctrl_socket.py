@@ -29,6 +29,8 @@ from cirque.common.docker_transport import (
 
 logger = logging.getLogger('VirtualWiFiWpaCtrl')
 
+MAX_EVENT_CLIENTS_PER_ENDPOINT = 64
+
 
 def decode_wpa_ssid(raw_value: str) -> Optional[str]:
   """Decodes a wpa_supplicant SET_NETWORK ssid value (quoted ASCII or hex)."""
@@ -274,20 +276,29 @@ class WpaCtrlIfaceServer:
       if ep is None or not ep.event_clients:
         return
       sock = ep.sock
+      host_wpa_dir = ep.host_wpa_dir
+      ifname = ep.ifname
       targets = list(ep.event_clients)
     payload = event_line.rstrip('\r\n').encode(
         'utf-8', errors='surrogateescape'
     )
     stale = []
     for peer in targets:
+      if os.path.islink(peer):
+        stale.append(peer)
+        continue
+      safe_peer = resolve_ctrl_reply_path(peer, host_wpa_dir, ifname)
+      if safe_peer is None or os.path.islink(peer):
+        stale.append(peer)
+        continue
       try:
-        sock.sendto(payload, peer)
+        sock.sendto(payload, safe_peer)
       except OSError:
         stale.append(peer)
     if stale:
       with self._lock:
         ep_now = self._endpoints.get(station_id)
-        if ep_now is not None:
+        if ep_now is ep:
           for peer in stale:
             ep_now.event_clients.discard(peer)
 
@@ -308,8 +319,14 @@ class WpaCtrlIfaceServer:
         )
         return
       with self._lock:
-        ep.event_clients.add(reply_addr)
-      reply = 'OK\n'
+        if (
+            reply_addr not in ep.event_clients
+            and len(ep.event_clients) >= MAX_EVENT_CLIENTS_PER_ENDPOINT
+        ):
+          reply = 'FAIL\n'
+        else:
+          ep.event_clients.add(reply_addr)
+          reply = 'OK\n'
     elif upper_cmd == 'DETACH':
       if reply_addr is None:
         return

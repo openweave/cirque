@@ -255,9 +255,9 @@ class TestApBridgeServerAndManager(unittest.TestCase):
     # Verify standalone wpa_dbus_daemon.main() in server and client modes.
     ctrl_sock = os.path.join(self.tmp_dir.name, 'ctrl', 'wlan0')
 
-    def _sigint_soon():
-      time.sleep(0.1)
+    def _trigger_sigint_on_ready(*_args, **_kwargs):
       os.kill(os.getpid(), signal.SIGINT)
+      return True
 
     with (
         mock.patch.object(
@@ -269,11 +269,11 @@ class TestApBridgeServerAndManager(unittest.TestCase):
             return_value=True,
         ),
         mock.patch.object(
-            wpa_dbus_daemon, '_wait_for_bus_name_owner', return_value=True
+            wpa_dbus_daemon,
+            '_wait_for_bus_name_owner',
+            side_effect=_trigger_sigint_on_ready,
         ),
     ):
-      t1 = threading.Thread(target=_sigint_soon, daemon=True)
-      t1.start()
       rc1 = wpa_dbus_daemon.main([
           '--ssid=TestCliAp',
           '--psk=secret123',
@@ -281,19 +281,15 @@ class TestApBridgeServerAndManager(unittest.TestCase):
           f'--runtime-dir={self.tmp_dir.name}',
           f'--ctrl-socket={ctrl_sock}',
       ])
-      t1.join(timeout=2.0)
       self.assertEqual(rc1, 0)
 
       # Client mode attaches to existing server on control_port + data_port.
-      t2 = threading.Thread(target=_sigint_soon, daemon=True)
-      t2.start()
       rc2 = wpa_dbus_daemon.main([
           '--wifi-host=127.0.0.1',
           f'--wifi-control-port={self.server.control_port}',
           f'--wifi-data-port={self.server.data_port}',
           f'--runtime-dir={self.tmp_dir.name}',
       ])
-      t2.join(timeout=2.0)
       self.assertEqual(rc2, 0)
 
       # Client mode with missing data port returns 1.
@@ -436,11 +432,12 @@ class TestVirtualApL2Bridge(unittest.TestCase):
     self.assertIn('brctl addif', script)
     self.assertIn('vwifi_tap0', script)
     self.assertIn('\\x88\\x8e', script)
+    self.assertIn('settimeout(1.0)', script)
     self.assertEqual(
-        ap_bridge._pkill_exact_script_pattern('/tmp/a.py'), '[/]tmp/a.py'
+        ap_bridge._pkill_exact_script_pattern('/tmp/a.py'), r'[/]tmp/a\.py'
     )
     self.assertEqual(
-        ap_bridge._pkill_exact_script_pattern('rel/a.py'), '[r]el/a.py'
+        ap_bridge._pkill_exact_script_pattern('rel/a.py'), r'[r]el/a\.py'
     )
 
   def test_docker_container_tap_lifecycle(self):
@@ -520,22 +517,57 @@ class TestVirtualApL2Bridge(unittest.TestCase):
     with self.assertRaises(RuntimeError):
       ap_bridge.VirtualApL2Bridge(data_port=1234).send_frame(b'\x00' * 20)
 
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, ap_container='-badcontainer')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, tap_iface='-badtap')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, bridge_iface='-br0')
+    self.assertEqual(
+        ap_bridge._pkill_exact_script_pattern('/tmp/vwifi.ap+0.py'),
+        r'[/]tmp/vwifi\.ap\+0\.py',
+    )
+
     args = ap_bridge.parse_args(['--data-port=5555', '--control-port=5554'])
     self.assertEqual(args.data_port, 5555)
     self.assertEqual(args.control_port, 5554)
 
-    def _send_sigint_soon():
-      time.sleep(0.1)
+    orig_start = ap_bridge.VirtualApL2Bridge.start
+
+    def _start_then_stop(bridge_self):
+      orig_start(bridge_self)
       os.kill(os.getpid(), signal.SIGINT)
 
-    t = threading.Thread(target=_send_sigint_soon, daemon=True)
-    t.start()
-    rc = ap_bridge.main([
-        f'--control-port={self.server.control_port}',
-        f'--data-port={self.server.data_port}',
-    ])
-    t.join(timeout=2.0)
+    with mock.patch.object(
+        ap_bridge.VirtualApL2Bridge, 'start', autospec=True,
+        side_effect=_start_then_stop,
+    ):
+      rc = ap_bridge.main([
+          f'--control-port={self.server.control_port}',
+          f'--data-port={self.server.data_port}',
+      ])
     self.assertEqual(rc, 0)
+
+  def test_stream_reader_drops_oldest_when_rx_queue_full(self):
+    """Stream mode bounds _rx_queue and received_frames without blocking."""
+    bridge = ap_bridge.VirtualApL2Bridge(data_port=self.server.data_port)
+    bridge._rx_queue = ap_bridge.queue.Queue(maxsize=2)
+    bridge._running = True
+    f1 = b'\xff' * 6 + b'\x02\x00\x00\x00\x00\x01\x08\x00' + b'1111'
+    f2 = b'\xff' * 6 + b'\x02\x00\x00\x00\x00\x02\x08\x00' + b'2222'
+    f3 = b'\xff' * 6 + b'\x02\x00\x00\x00\x00\x03\x08\x00' + b'3333'
+    wire = b''.join(struct.pack('!H', len(f)) + f for f in (f1, f2, f3))
+    s1, s2 = socket.socketpair()
+    try:
+      s1.sendall(wire)
+      s1.shutdown(socket.SHUT_WR)
+      bridge._stream_reader_loop(s2)
+    finally:
+      s1.close()
+      s2.close()
+    self.assertEqual(bridge.recv_frame(timeout=0.1), f2)
+    self.assertEqual(bridge.recv_frame(timeout=0.1), f3)
+    self.assertIsNone(bridge.recv_frame(timeout=0.05))
 
 
 if __name__ == '__main__':

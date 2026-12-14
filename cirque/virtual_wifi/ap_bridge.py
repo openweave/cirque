@@ -23,6 +23,7 @@ and never leaked across the AP bridge.
 """
 
 import argparse
+import collections
 import contextlib
 import json
 import logging
@@ -49,8 +50,12 @@ DEFAULT_AP_AGENT_LOG_PATH = '/tmp/vwifi_ap_br0_agent.log'
 ETHERTYPE_EAPOL_BYTES = b'\x88\x8e'
 ETHERTYPE_VLAN_BYTES = b'\x81\x00'
 
-_IFACE_NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,15}$')
+_IFACE_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$')
 _STATION_ID_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
+_CONTAINER_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
+
+MAX_RECEIVED_FRAMES = 1024
+MAX_RX_QUEUE_SIZE = 1024
 
 
 def is_eapol_frame(frame: bytes) -> bool:
@@ -82,7 +87,7 @@ def _validate_station_id(station_id: str) -> str:
 
 def _validate_container_name(container_name: str) -> str:
   cleaned = str(container_name).strip()
-  if not cleaned or any(ch.isspace() for ch in cleaned) or '\x00' in cleaned:
+  if not _CONTAINER_NAME_RE.match(cleaned):
     raise ValueError(f'Invalid container_name: {container_name!r}')
   return cleaned
 
@@ -130,8 +135,8 @@ def _default_run(
 def _pkill_exact_script_pattern(script_path: str) -> str:
   """Returns a pkill -f regex that never matches its own shell command."""
   if script_path.startswith('/'):
-    return f'[/]{script_path[1:]}'
-  return f'[{script_path[0]}]{script_path[1:]}'
+    return f'[/]{re.escape(script_path[1:])}'
+  return f'[{re.escape(script_path[0])}]{re.escape(script_path[1:])}'
 
 
 def _build_container_br0_tap_agent_script(
@@ -240,7 +245,14 @@ def _build_container_br0_tap_agent_script(
       def _recv_exact(sock, n):
           buf = bytearray()
           while len(buf) < n:
-              chunk = sock.recv(n - len(buf))
+              if _stop_requested:
+                  return None
+              try:
+                  chunk = sock.recv(n - len(buf))
+              except socket.timeout:
+                  if _stop_requested:
+                      return None
+                  continue
               if not chunk:
                   return None
               buf.extend(chunk)
@@ -274,7 +286,7 @@ def _build_container_br0_tap_agent_script(
                                   socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
                               )
                               tcp_sock.sendall(hello)
-                              tcp_sock.settimeout(None)
+                              tcp_sock.settimeout(1.0)
                               while not _stop_requested:
                                   rlist, _, _ = select.select(
                                       [tun_fd, tcp_sock], [], [], 0.5
@@ -390,11 +402,16 @@ class VirtualApL2Bridge:
     self._on_frame = on_frame
 
     self._lock = threading.RLock()
+    self._tx_lock = threading.Lock()
     self._running = False
     self._data_sock: Optional[socket.socket] = None
     self._rx_thread: Optional[threading.Thread] = None
-    self._rx_queue: 'queue.Queue[bytes]' = queue.Queue()
-    self.received_frames: List[bytes] = []
+    self._rx_queue: 'queue.Queue[bytes]' = queue.Queue(
+        maxsize=MAX_RX_QUEUE_SIZE
+    )
+    self.received_frames: 'collections.deque[bytes]' = collections.deque(
+        maxlen=MAX_RECEIVED_FRAMES
+    )
 
   def _control_rpc(self, payload: Dict[str, Any]) -> Dict[str, Any]:
     rpc_host = '127.0.0.1' if self.vwifi_host == '0.0.0.0' else self.vwifi_host
@@ -402,7 +419,8 @@ class VirtualApL2Bridge:
         (rpc_host, self.control_port), timeout=3.0
     ) as sock:
       sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
-      resp_line = sock.makefile('r', encoding='utf-8').readline()
+      with sock.makefile('r', encoding='utf-8') as reader:
+        resp_line = reader.readline()
       if not resp_line:
         raise RuntimeError('VirtualWiFiServer control socket returned EOF.')
       return json.loads(resp_line)
@@ -456,9 +474,9 @@ class VirtualApL2Bridge:
     )
     prep_res = self._docker_exec(
         'mkdir -p /dev/net && '
-        '([ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200); '
-        'chmod 666 /dev/net/tun; '
-        f'pkill -f {pkill_pattern} >/dev/null 2>&1 || true'
+        '([ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200) && '
+        'chmod 666 /dev/net/tun && '
+        f'(pkill -f {pkill_pattern} >/dev/null 2>&1 || true)'
     )
     if prep_res.returncode != 0:
       raise RuntimeError(
@@ -498,7 +516,13 @@ class VirtualApL2Bridge:
           continue
         with self._lock:
           self.received_frames.append(frame)
-        self._rx_queue.put(frame)
+        try:
+          self._rx_queue.put_nowait(frame)
+        except queue.Full:
+          with contextlib.suppress(queue.Empty):
+            self._rx_queue.get_nowait()
+          with contextlib.suppress(queue.Full):
+            self._rx_queue.put_nowait(frame)
         if self._on_frame is not None:
           try:
             self._on_frame(frame)
@@ -529,11 +553,11 @@ class VirtualApL2Bridge:
           sock = socket.create_connection(
               (conn_host, self.data_port), timeout=3.0
           )
+          self._data_sock = sock
           sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
           sid_bytes = self.station_id.encode('utf-8')
           sock.sendall(struct.pack('!H', len(sid_bytes)) + sid_bytes)
           sock.settimeout(None)
-          self._data_sock = sock
           self._rx_thread = threading.Thread(
               target=self._stream_reader_loop,
               args=(sock,),
@@ -541,8 +565,9 @@ class VirtualApL2Bridge:
               daemon=True,
           )
           self._rx_thread.start()
-      except Exception:
+      except BaseException:
         self._running = False
+        self._rx_thread = None
         if self._data_sock is not None:
           with contextlib.suppress(OSError):
             self._data_sock.close()
@@ -559,7 +584,8 @@ class VirtualApL2Bridge:
       sock = self._data_sock
     if sock is None:
       raise RuntimeError('VirtualApL2Bridge stream socket is not connected.')
-    sock.sendall(struct.pack('!H', len(frame)) + frame)
+    with self._tx_lock:
+      sock.sendall(struct.pack('!H', len(frame)) + frame)
     return True
 
   def recv_frame(self, timeout: float = 1.0) -> Optional[bytes]:
