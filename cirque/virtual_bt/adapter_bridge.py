@@ -1275,59 +1275,6 @@ class VirtualBluezAdapterBridge:
 
     return new_writes, new_inds, new_cfms
 
-  def _dispatch_bridge_callbacks(
-      self,
-      new_discoveries,
-      new_writes: List[bytes],
-      new_inds: List[bytes],
-      new_cfms: int = 0,
-      new_conns: Optional[List[Tuple[int, str]]] = None,
-      att_callbacks: Optional[List[Tuple[str, tuple]]] = None,
-  ) -> None:
-    """Invokes registered callbacks without swallowing unexpected failures."""
-    if self.on_connection_callback is not None and new_conns:
-      for conn_handle, peer_bd in new_conns:
-        try:
-          self.on_connection_callback(conn_handle, peer_bd)
-        except Exception as exc:
-          logger.warning('on_connection_callback error: %s', exc)
-    if self.on_discovery_callback is not None:
-      for addr, info in new_discoveries:
-        try:
-          self.on_discovery_callback(addr, info)
-        except Exception as exc:
-          logger.warning('on_discovery_callback error: %s', exc)
-    if att_callbacks:
-      for kind, args in att_callbacks:
-        if kind == 'write' and self.on_write_callback is not None:
-          try:
-            self.on_write_callback(*args)
-          except Exception as exc:
-            logger.warning('on_write_callback exception: %s', exc)
-        elif kind == 'cccd' and self.on_cccd_callback is not None:
-          try:
-            self.on_cccd_callback(*args)
-          except Exception as exc:
-            logger.warning('on_cccd_callback exception: %s', exc)
-    if self.on_write_callback is not None:
-      for val in new_writes:
-        try:
-          self.on_write_callback(val)
-        except Exception as exc:
-          logger.warning('on_write_callback error: %s', exc)
-    if self.on_indication_callback is not None:
-      for val in new_inds:
-        try:
-          self.on_indication_callback(val)
-        except Exception as exc:
-          logger.warning('on_indication_callback error: %s', exc)
-    if self.on_indication_confirm_callback is not None:
-      for _ in range(new_cfms):
-        try:
-          self.on_indication_confirm_callback()
-        except Exception as exc:
-          logger.warning('on_indication_confirm_callback error: %s', exc)
-
   @staticmethod
   def _build_callback_batch(
       pre_att_callbacks: List[Tuple[str, tuple]],

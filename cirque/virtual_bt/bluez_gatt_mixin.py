@@ -781,25 +781,31 @@ class BluezGattPeripheralMixin:
       self, controller_id: str, peer_addr: str
   ) -> None:
     with self._state_lock():
-      self._get_c1_written_set().add(controller_id)
+      if not getattr(self, '_running', True):
+        return
       epoch = self._get_peripheral_session_epochs().get(controller_id, 0)
     bridge = dict(self._snapshot_adapter_bridges()).get(controller_id)
     if bridge is None:
-      cccd_ready = True
-    else:
-      with self._bridge_lock(bridge):
-        if not bridge.connected_handles:
-          return
-        conn_states = getattr(bridge.att_server, '_conn_states', None)
-        if conn_states is not None:
-          cccd_ready = any(
-              any(v != 0 for v in st.cccd_states.values())
-              for st in conn_states.values()
-          )
-        else:
-          cccd_ready = any(
-              v != 0 for v in bridge.att_server.cccd_states.values()
-          )
+      return
+    with self._bridge_lock(bridge):
+      if not bridge.connected_handles:
+        return
+      conn_states = getattr(bridge.att_server, '_conn_states', None)
+      if conn_states is not None:
+        cccd_ready = any(
+            any(v != 0 for v in st.cccd_states.values())
+            for st in conn_states.values()
+        )
+      else:
+        cccd_ready = any(v != 0 for v in bridge.att_server.cccd_states.values())
+    with self._state_lock():
+      if (
+          not getattr(self, '_running', True)
+          or self._get_peripheral_session_epochs().get(controller_id, 0)
+          != epoch
+      ):
+        return
+      self._get_c1_written_set().add(controller_id)
     if cccd_ready:
 
       def _deferred_c2_notify():

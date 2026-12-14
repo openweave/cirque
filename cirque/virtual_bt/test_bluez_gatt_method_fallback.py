@@ -973,6 +973,76 @@ class BluezGattMethodFallbackTest(unittest.TestCase):
       self.assertEqual(sub_conn.calls, [])
       self.assertNotIn('hci0', harness._get_c2_prop_subs())
 
+  def test_trailing_c1_after_disconnect_does_not_prime_next_session_cccd(self):
+    bridge = _FakeBridge()
+    conn = _FakeAppConn()
+    harness = _MethodFallbackHarness(bridge, conn)
+    spawned = []
+    real_thread = threading.Thread
+
+    def _capture_thread(*args, **kwargs):
+      t = real_thread(*args, **kwargs)
+      spawned.append(t)
+      return t
+
+    def _not_supported(*_args, error_out=None):
+      if error_out is not None:
+        error_out.append('org.bluez.Error.NotSupported')
+      return None
+
+    with _install_fake_gi():
+      with mock.patch(
+          'cirque.virtual_bt.bluez_gatt_mixin.threading.Thread',
+          side_effect=_capture_thread,
+      ), mock.patch(
+          'cirque.virtual_bt.bluez_gatt_mixin.time.sleep',
+          return_value=None,
+      ), mock.patch(
+          'cirque.virtual_bt.bluez_gatt_mixin.acquire_gatt_characteristic_fd',
+          side_effect=_not_supported,
+      ) as acquire_mock:
+        try:
+          # Session 1 disconnects before a trailing C1 write finishes.
+          bridge.connected_handles.clear()
+          harness._on_peripheral_disconnected(
+              'hci0', 0x0040, 'AA:BB:CC:DD:EE:01'
+          )
+          harness._maybe_schedule_c2_notify('hci0', 'AA:BB:CC:DD:EE:01')
+          self.assertNotIn('hci0', harness._get_c1_written_set())
+          self.assertEqual(spawned, [])
+          self.assertEqual(acquire_mock.call_count, 0)
+          self.assertEqual(conn.calls, [])
+
+          # Unregistered controller (bridge missing) must not record C1 either.
+          harness._maybe_schedule_c2_notify('hci9', 'AA:BB:CC:DD:EE:01')
+          self.assertNotIn('hci9', harness._get_c1_written_set())
+          self.assertEqual(spawned, [])
+
+          # Session 2 reconnects and writes CCCD with zero Session 2 C1 writes:
+          # must not prematurely trigger AcquireNotify or StartNotify.
+          bridge.connected_handles[0x0041] = 'AA:BB:CC:DD:EE:01'
+          harness._on_peripheral_cccd_write('hci0', 0x0005, 0x0002)
+          for t in list(spawned):
+            t.join(timeout=2.0)
+          self.assertEqual(spawned, [])
+          self.assertEqual(acquire_mock.call_count, 0)
+          self.assertEqual(conn.calls, [])
+
+          # Positive control: a Session 2 C1 write while connected records C1
+          # and triggers notify acquisition once CCCD is enabled.
+          harness._maybe_schedule_c2_notify('hci0', 'AA:BB:CC:DD:EE:01')
+          self.assertIn('hci0', harness._get_c1_written_set())
+          self.assertGreaterEqual(len(spawned), 1)
+          deferred_thread = spawned[0]
+          deferred_thread.join(timeout=2.0)
+          self.assertFalse(deferred_thread.is_alive())
+          self.assertEqual(acquire_mock.call_count, 1)
+          self.assertEqual([c[0] for c in conn.calls], ['StartNotify'])
+        finally:
+          harness._close_peripheral_fds('hci0')
+          for t in list(spawned):
+            t.join(timeout=2.0)
+
   def test_method_mode_confirm_and_stop_notify_with_unsupported_caching(self):
     bridge = _FakeBridge()
     conn = _FakeAppConn(emit_on_start_notify=b'\x01\x02')

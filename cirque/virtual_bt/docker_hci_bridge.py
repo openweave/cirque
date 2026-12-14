@@ -59,17 +59,21 @@ __all__ = [
     'validate_controller_id',
 ]
 
-_CONTROLLER_ID_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$')
+_CONTROLLER_ID_RE = re.compile(r'^[A-Za-z0-9_]{1,64}$')
 
 
 def validate_controller_id(controller_id: str) -> str:
-  """Validates a controller ID is safe for filenames and D-Bus paths."""
+  """Validates a controller ID is safe for filenames and D-Bus object paths.
+
+  D-Bus object path segments permit only ASCII letters, digits, and
+  underscores (`[A-Za-z0-9_]`), so hyphens and path separators are rejected.
+  """
   if not isinstance(controller_id, str) or not _CONTROLLER_ID_RE.fullmatch(
       controller_id
   ):
     raise ValueError(
         f'Invalid controller_id {controller_id!r}: must match'
-        f' {_CONTROLLER_ID_RE.pattern}'
+        f' {_CONTROLLER_ID_RE.pattern} (D-Bus object path chars only)'
     )
   return controller_id
 

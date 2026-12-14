@@ -177,14 +177,18 @@ class TestBluezDbusDaemonCli(unittest.TestCase):
         '../victim',
         'hci/0',
         '-bad',
+        'hci-0',
+        'bt-adapter-1',
         'hci.0',
         'a' * 65,
     ):
       with self.assertRaises(ValueError):
         validate_controller_id(bad_id)
       with mock.patch('sys.stderr', new_callable=io.StringIO):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as cm:
           bluez_dbus_daemon.parse_args([f'--controller-id={bad_id}'])
+        self.assertNotEqual(cm.exception.code, 0)
+    self.assertEqual(validate_controller_id('hci_0'), 'hci_0')
 
     td = tempfile.mkdtemp(prefix='cirque_cid_trav_')
     self.addCleanup(shutil.rmtree, td, ignore_errors=True)
