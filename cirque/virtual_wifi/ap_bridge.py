@@ -28,6 +28,7 @@ import contextlib
 from dataclasses import dataclass
 import json
 import logging
+import os
 import queue
 import re
 import shlex
@@ -39,6 +40,8 @@ import sys
 import textwrap
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from cirque.common.container_runtime import detect_runtime
 
 logger = logging.getLogger('VirtualApL2Bridge')
 
@@ -54,6 +57,7 @@ ETHERTYPE_VLAN_BYTES = b'\x81\x00'
 _IFACE_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$')
 _STATION_ID_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
 _CONTAINER_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
+_CONTAINER_CLI_RE = re.compile(r'^[a-zA-Z0-9._/-]{1,128}$')
 
 MAX_RECEIVED_FRAMES = 1024
 MAX_RX_QUEUE_SIZE = 1024
@@ -101,6 +105,19 @@ def _validate_container_name(container_name: str) -> str:
   if not _CONTAINER_NAME_RE.match(cleaned):
     raise ValueError(f'Invalid container_name: {container_name!r}')
   return cleaned
+
+
+def _resolve_container_cli(container_cli: Optional[str] = None) -> str:
+  raw = (
+      str(container_cli).strip()
+      if container_cli is not None
+      else os.environ.get('CONTAINER_CLI', '').strip()
+  )
+  if not raw:
+    raw = detect_runtime().cli
+  if not _CONTAINER_CLI_RE.match(raw) or raw.startswith('-'):
+    raise ValueError(f'Invalid container_cli: {raw!r}')
+  return raw
 
 
 def _validate_abs_path(path: str, field_name: str) -> str:
@@ -389,6 +406,7 @@ class VirtualApL2Bridge:
       tap_iface: str = DEFAULT_AP_TAP_IFACE,
       bridge_iface: str = DEFAULT_AP_BRIDGE_IFACE,
       docker_host: Optional[str] = None,
+      container_cli: Optional[str] = None,
       agent_script_path: str = DEFAULT_AP_AGENT_SCRIPT_PATH,
       agent_log_path: str = DEFAULT_AP_AGENT_LOG_PATH,
       run_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
@@ -407,6 +425,7 @@ class VirtualApL2Bridge:
     self.docker_host = (
         str(docker_host).strip() if docker_host else self.vwifi_host
     )
+    self.container_cli = _resolve_container_cli(container_cli)
     self.agent_script_path = _validate_abs_path(
         agent_script_path, 'agent_script_path'
     )
@@ -468,7 +487,7 @@ class VirtualApL2Bridge:
       detach: bool = False,
   ) -> subprocess.CompletedProcess[str]:
     assert self.ap_container is not None
-    cmd: List[str] = ['docker', 'exec']
+    cmd: List[str] = [self.container_cli, 'exec']
     if detach:
       cmd.append('-d')
     elif input_bytes is not None:
@@ -492,9 +511,10 @@ class VirtualApL2Bridge:
         _pkill_exact_script_pattern(self.agent_script_path)
     )
     prep_res = self._docker_exec(
-        'mkdir -p /dev/net && '
-        '([ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200) && '
-        'chmod 666 /dev/net/tun && '
+        '([ -c /dev/net/tun ] || (mkdir -p /dev/net &&'
+        ' mknod /dev/net/tun c 10 200)) && '
+        '([ -r /dev/net/tun ] && [ -w /dev/net/tun ] ||'
+        ' chmod 666 /dev/net/tun) && '
         f'(pkill -f {pkill_pattern} >/dev/null 2>&1 || true)'
     )
     if prep_res.returncode != 0:
@@ -669,6 +689,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
   parser.add_argument('--station-id', default=DEFAULT_AP_BRIDGE_STATION_ID)
   parser.add_argument('--ap-container', default='')
   parser.add_argument('--docker-host', default='')
+  parser.add_argument('--container-cli', default='')
   parser.add_argument('--tap-iface', default=DEFAULT_AP_TAP_IFACE)
   parser.add_argument('--bridge-iface', default=DEFAULT_AP_BRIDGE_IFACE)
   return parser.parse_args(argv)
@@ -684,6 +705,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
       station_id=args.station_id,
       ap_container=args.ap_container.strip() or None,
       docker_host=args.docker_host.strip() or None,
+      container_cli=args.container_cli.strip() or None,
       tap_iface=args.tap_iface,
       bridge_iface=args.bridge_iface,
   )
