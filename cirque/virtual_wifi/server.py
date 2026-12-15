@@ -1485,9 +1485,15 @@ class VirtualWiFiServer:
     out_pkt = struct.pack('!H', len(fixed_frame)) + fixed_frame
     target_socks: List[socket.socket] = []
 
-    # Intercept EAPOL frames (Ethertype 0x888E) at offset 12..14
-    if len(frame) >= 14 and frame[12:14] == b'\x88\x8e':
-      eapol_payload = frame[14:]
+    # Intercept EAPOL frames (Ethertype 0x888E, including 802.1Q-tagged) at
+    # offset 12..14 (or 16..18) so they never leak to peer sockets or bridges.
+    is_vlan_eapol = (
+        len(frame) >= 18
+        and frame[12:14] == b'\x81\x00'
+        and frame[16:18] == b'\x88\x8e'
+    )
+    if (len(frame) >= 14 and frame[12:14] == b'\x88\x8e') or is_vlan_eapol:
+      eapol_payload = frame[18:] if is_vlan_eapol else frame[14:]
       eapol_writers: List[Any] = []
       with self._lock:
         if self._pcap_medium_writer is not None:
@@ -1497,22 +1503,26 @@ class VirtualWiFiServer:
         sta_w = self._get_or_create_sta_pcap_writer(station_id)
         if sta_w is not None:
           eapol_writers.append(sta_w)
+        src_st = self._stations.get(station_id)
+        is_ap_bridge = src_st is not None and src_st.is_ap_bridge
       for w in eapol_writers:
         try:
           w.write_frame(frame)
         except OSError as exc:
           logger.debug('EAPOL PCAP write_frame failed: %s', exc)
-      self.process_eapol_frame(station_id, eapol_payload)
+      if not is_ap_bridge:
+        self.process_eapol_frame(station_id, eapol_payload)
       return
 
     with self._lock:
       src_st = self._stations.get(station_id)
+      is_ap_bridge = src_st is not None and src_st.is_ap_bridge
       src_ap = src_st.associated_ap_id if src_st is not None else ''
       if src_st is not None:
         src_st.tx_packets += 1
         if src_st.state != 'completed':
           return
-        if not src_ap and len(self._aps) > 1:
+        if not src_ap and len(self._aps) > 1 and not is_ap_bridge:
           return
 
       non_learning = self._is_non_learning_station(station_id, src_st)
@@ -1520,6 +1530,7 @@ class VirtualWiFiServer:
           self._rf_simulator is not None
           and self._rf_simulator.config.enabled
           and not non_learning
+          and not is_ap_bridge
       ):
         ap_obj = (
             self._aps.get(src_ap)

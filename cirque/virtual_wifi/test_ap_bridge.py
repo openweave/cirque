@@ -1,0 +1,624 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Hermetic unit tests for VirtualApL2Bridge and AP bridge flags."""
+
+import ast
+import os
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from cirque.connectivity.rf_channel_simulator import RfChannelSimulator
+from cirque.virtual_wifi import ap_bridge
+from cirque.virtual_wifi import docker_wifi_bridge
+from cirque.virtual_wifi import server as vwifi_server
+from cirque.virtual_wifi import wpa_dbus_daemon
+from cirque.virtual_wifi.wpa2_supplicant_sm import Wpa2SupplicantStateMachine
+
+
+def _recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
+  buf = bytearray()
+  while len(buf) < num_bytes:
+    chunk = sock.recv(num_bytes - len(buf))
+    if not chunk:
+      raise ConnectionError('unexpected EOF')
+    buf.extend(chunk)
+  return bytes(buf)
+
+
+def _recv_frame(sock: socket.socket) -> bytes:
+  hdr = _recv_exact(sock, 2)
+  flen = struct.unpack('!H', hdr)[0]
+  return _recv_exact(sock, flen)
+
+
+class _NotifyingDataClients(dict):
+  """Dict subclass notifying waiters when a station_id registers."""
+
+  def __init__(self):
+    super().__init__()
+    self._cond = threading.Condition()
+
+  def __setitem__(self, key, value):
+    with self._cond:
+      super().__setitem__(key, value)
+      self._cond.notify_all()
+
+  def wait_for_key(self, key: str, timeout: float = 2.0) -> bool:
+    with self._cond:
+      return self._cond.wait_for(lambda: key in self, timeout=timeout)
+
+
+class TestApBridgeServerAndManager(unittest.TestCase):
+  """Tests server.py, docker_wifi_bridge.py, and wpa_dbus_daemon.py updates."""
+
+  def setUp(self):
+    super().setUp()
+    self.tmp_dir = tempfile.TemporaryDirectory()
+    self.server = vwifi_server.VirtualWiFiServer(host='127.0.0.1')
+    self.server.start()
+
+  def tearDown(self):
+    self.server.stop()
+    self.tmp_dir.cleanup()
+    super().tearDown()
+
+  def test_ap_bridge_starts_completed_bypasses_rf_drops_and_learns_lan_macs(
+      self,
+  ):
+    rf = RfChannelSimulator(
+        seed=42, thread_conf_path=os.path.join(self.tmp_dir.name, 'rf.conf')
+    )
+    rf.update_config({'enabled': True, 'max_per_cap': 1.0})
+    rf.set_node_position('wifi_ap', 0.0, 0.0, 1.0, walls=0)
+    rf.set_node_position('virtual_ap_br0', 500.0, 0.0, 1.0, walls=10)
+    rf.set_node_position('sta_far', 500.0, 0.0, 1.0, walls=10)
+    self.server._rf_simulator = rf
+
+    bridge_st = self.server.register_station(
+        'virtual_ap_br0', is_ap_bridge=True
+    )
+    self.assertEqual(bridge_st.state, 'completed')
+    self.assertTrue(bridge_st.connected)
+
+    sta_far = self.server.register_station(
+        'sta_far', mac_addr='02:00:00:00:02:11'
+    )
+    sta_far.state = 'completed'
+
+    sta_other = self.server.register_station(
+        'sta_other', mac_addr='02:00:00:00:02:22'
+    )
+    sta_other.state = 'completed'
+
+    # Pseudo-stations must still never learn/rebind MACs in _mac_to_station.
+    self.server.register_station('dhcp_server', is_ap_bridge=True)
+    self.server.register_station('ra_server', is_ap_bridge=True)
+
+    br_r, br_w = socket.socketpair()
+    far_r, far_w = socket.socketpair()
+    other_r, other_w = socket.socketpair()
+    try:
+      br_r.settimeout(1.0)
+      far_r.settimeout(1.0)
+      other_r.settimeout(0.2)
+      self.server._data_clients['virtual_ap_br0'] = br_w
+      self.server._data_clients['sta_far'] = far_w
+      self.server._data_clients['sta_other'] = other_w
+
+      # Non-bridge far station non-ARP IPv4 frame is dropped by RF simulator.
+      far_ip_frame = (
+          b'\xff' * 6
+          + b'\x02\x00\x00\x00\x02\x11'
+          + b'\x08\x00'
+          + b'\x45'
+          + b'\x00' * 39
+      )
+      self.server._relay_l2_frame('sta_far', far_ip_frame)
+      self.assertGreater(sta_far.dropped_rf_frames, 0)
+
+      # virtual_ap_br0 bypasses RF drops and learns real downstream LAN MAC.
+      lan_mac = b'\xaa\xbb\xcc\xdd\xee\x01'
+      bridge_bcast = (
+          b'\xff' * 6 + lan_mac + b'\x08\x00' + b'\x45' + b'\x00' * 39
+      )
+      self.server._relay_l2_frame('virtual_ap_br0', bridge_bcast)
+      self.assertEqual(bridge_st.dropped_rf_frames, 0)
+      self.assertFalse(bridge_st.rf_sampled)
+      self.assertEqual(self.server._mac_to_station[lan_mac], 'virtual_ap_br0')
+      self.assertEqual(_recv_frame(far_r)[6:12], lan_mac)
+
+      # dhcp_server must NOT overwrite the learned LAN MAC in _mac_to_station.
+      spoof_dhcp_frame = b'\xff' * 6 + lan_mac + b'\x08\x00' + b'\x00' * 20
+      self.server._relay_l2_frame('dhcp_server', spoof_dhcp_frame)
+      self.assertEqual(self.server._mac_to_station[lan_mac], 'virtual_ap_br0')
+      self.assertEqual(_recv_frame(br_r), spoof_dhcp_frame)
+      self.assertEqual(_recv_frame(far_r), spoof_dhcp_frame)
+
+      # Unicast from sta_other to learned LAN MAC routes solely to
+      # virtual_ap_br0.
+      unicast_to_lan = (
+          lan_mac + b'\x02\x00\x00\x00\x02\x22' + b'\x08\x00' + b'\x00' * 20
+      )
+      self.server._relay_l2_frame('sta_other', unicast_to_lan)
+      self.assertEqual(_recv_frame(br_r)[:6], lan_mac)
+      with self.assertRaises(socket.timeout):
+        far_r.recv(1024)
+    finally:
+      for s in (br_r, br_w, far_r, far_w, other_r, other_w):
+        s.close()
+
+  def test_relay_l2_frame_never_leaks_eapol_to_peers_or_ap_bridge(self):
+    self.server.register_ap('AndroidWifi', '', ap_id='ap0')
+    self.server.register_station('virtual_ap_br0', is_ap_bridge=True)
+    self.server.register_station('sta1', mac_addr='02:00:00:00:02:10')
+    self.server.register_station('sta2', mac_addr='02:00:00:00:02:20')
+    self.server.get_station('sta1').state = 'completed'
+    self.server.get_station('sta2').state = 'completed'
+
+    br_r, br_w = socket.socketpair()
+    sta2_r, sta2_w = socket.socketpair()
+    try:
+      br_r.settimeout(0.15)
+      sta2_r.settimeout(0.15)
+      self.server._data_clients['virtual_ap_br0'] = br_w
+      self.server._data_clients['sta2'] = sta2_w
+
+      eapol_frame = (
+          b'\xff' * 6 + b'\x02\x00\x00\x00\x02\x10' + b'\x88\x8e' + b'\x01' * 20
+      )
+      vlan_eapol_frame = (
+          b'\xff' * 6
+          + b'\x02\x00\x00\x00\x02\x10'
+          + b'\x81\x00\x00\x0a\x88\x8e'
+          + b'\x01' * 20
+      )
+      self.server._relay_l2_frame('sta1', eapol_frame)
+      self.server._relay_l2_frame('sta1', vlan_eapol_frame)
+      self.server._relay_l2_frame('virtual_ap_br0', eapol_frame)
+
+      with self.assertRaises(socket.timeout):
+        br_r.recv(1024)
+      with self.assertRaises(socket.timeout):
+        sta2_r.recv(1024)
+    finally:
+      for s in (br_r, br_w, sta2_r, sta2_w):
+        s.close()
+
+  def test_docker_wifi_manager_disable_virtual_dhcp_and_ra(self):
+    manager = docker_wifi_bridge.DockerVirtualWiFiManager(
+        server=self.server,
+        runtime_dir=self.tmp_dir.name,
+        enable_virtual_dhcp=False,
+        enable_virtual_ra=False,
+    )
+    try:
+      mac_ap, ipv4_ap, _ = manager.register_station('ap', idx=0, is_ap=True)
+      self.assertEqual(ipv4_ap, '10.0.1.1')
+      self.assertTrue(mac_ap)
+      manager.register_station('sta0', idx=1, is_ap=False)
+      self.assertFalse(manager.dhcp_server._running)
+      self.assertFalse(manager.ra_server._running)
+      self.assertEqual(manager.dhcp_server.leases, {})
+      self.assertIsNone(self.server.get_station('dhcp_server'))
+      self.assertIsNone(self.server.get_station('ra_server'))
+    finally:
+      manager.stop_all()
+
+  def test_wpa_dbus_daemon_cli_flags_and_remote_client(self):
+    defaults = wpa_dbus_daemon.parse_args([])
+    self.assertEqual(defaults.wifi_host, '127.0.0.1')
+    self.assertEqual(defaults.wifi_control_port, 0)
+    self.assertEqual(defaults.wifi_mgmt_port, 0)
+    self.assertEqual(defaults.wifi_data_port, 0)
+    self.assertFalse(defaults.disable_virtual_dhcp)
+
+    custom = wpa_dbus_daemon.parse_args([
+        '--wifi-host=0.0.0.0',
+        '--wifi-control-port=5101',
+        '--wifi-mgmt-port=5102',
+        '--wifi-data-port=5103',
+        '--disable-virtual-dhcp',
+    ])
+    self.assertEqual(custom.wifi_host, '0.0.0.0')
+    self.assertEqual(custom.wifi_control_port, 5101)
+    self.assertEqual(custom.wifi_mgmt_port, 5102)
+    self.assertEqual(custom.wifi_data_port, 5103)
+    self.assertTrue(custom.disable_virtual_dhcp)
+
+    self.assertTrue(
+        wpa_dbus_daemon._can_reach_control_port(
+            '127.0.0.1', self.server.control_port
+        )
+    )
+    self.assertFalse(wpa_dbus_daemon._can_reach_control_port('127.0.0.1', 0))
+    client = wpa_dbus_daemon._RemoteVirtualWiFiClient(
+        host='127.0.0.1',
+        control_port=self.server.control_port,
+        mgmt_port=self.server.mgmt_port,
+        data_port=self.server.data_port,
+    )
+    client.register_ap('AndroidWifi', '')
+    aps = client.list_aps()
+    self.assertEqual(len(aps), 1)
+    self.assertEqual(aps[0].ssid, 'AndroidWifi')
+    self.assertEqual(client.scan_signal_dbm('sta-remote', aps[0]), -40)
+
+    st = client.register_station('sta-remote', mac_addr='02:00:00:00:09:01')
+    self.assertEqual(st.station_id, 'sta-remote')
+    fetched = client.get_station('sta-remote')
+    self.assertIsNotNone(fetched)
+    self.assertEqual(fetched.mac_addr, '02:00:00:00:09:01')
+    self.assertIsNone(client.get_station('missing-sta'))
+    client.unregister_station('sta-remote')
+
+    # Verify standalone wpa_dbus_daemon.main() in server and client modes.
+    ctrl_sock = os.path.join(self.tmp_dir.name, 'ctrl', 'wlan0')
+
+    def _trigger_sigint_on_ready(*_args, **_kwargs):
+      os.kill(os.getpid(), signal.SIGINT)
+      return True
+
+    with (
+        mock.patch.object(
+            wpa_dbus_daemon.WpaSupplicantDbusService, 'start', return_value=True
+        ),
+        mock.patch.object(
+            wpa_dbus_daemon.WpaSupplicantDbusService,
+            'attach_bus_address',
+            return_value=True,
+        ),
+        mock.patch.object(
+            wpa_dbus_daemon,
+            '_wait_for_bus_name_owner',
+            side_effect=_trigger_sigint_on_ready,
+        ),
+    ):
+      rc1 = wpa_dbus_daemon.main([
+          '--ssid=TestCliAp',
+          '--psk=secret123',
+          '--disable-virtual-dhcp',
+          f'--runtime-dir={self.tmp_dir.name}',
+          f'--ctrl-socket={ctrl_sock}',
+      ])
+      self.assertEqual(rc1, 0)
+
+      # Client mode attaches to existing server on control_port + data_port.
+      rc2 = wpa_dbus_daemon.main([
+          '--wifi-host=127.0.0.1',
+          f'--wifi-control-port={self.server.control_port}',
+          f'--wifi-data-port={self.server.data_port}',
+          f'--runtime-dir={self.tmp_dir.name}',
+      ])
+      self.assertEqual(rc2, 0)
+
+      # Client mode with missing data port returns 1.
+      rc3 = wpa_dbus_daemon.main([
+          '--wifi-host=127.0.0.1',
+          f'--wifi-control-port={self.server.control_port}',
+          '--wifi-data-port=0',
+          f'--runtime-dir={self.tmp_dir.name}',
+      ])
+      self.assertEqual(rc3, 1)
+
+
+class TestVirtualApL2Bridge(unittest.TestCase):
+  """Tests VirtualApL2Bridge loopback forwarding, EAPOL filter, and Docker."""
+
+  def setUp(self):
+    super().setUp()
+    self.server = vwifi_server.VirtualWiFiServer(host='127.0.0.1')
+    self._data_clients = _NotifyingDataClients()
+    self.server._data_clients = self._data_clients
+    self.server.start()
+    self.server.register_ap('AndroidWifi', '', ap_id='ap0')
+
+  def tearDown(self):
+    self.server.stop()
+    super().tearDown()
+
+  def _connect_authenticated_station(
+      self, station_id: str, mac_addr: str
+  ) -> socket.socket:
+    self.server.register_station(station_id, mac_addr=mac_addr)
+    sock = socket.create_connection(
+        ('127.0.0.1', self.server.data_port), timeout=2.0
+    )
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sid_bytes = station_id.encode('utf-8')
+    sock.sendall(struct.pack('!H', len(sid_bytes)) + sid_bytes)
+
+    # Wait deterministically for server _handle_data_client to register socket.
+    self.assertTrue(
+        self._data_clients.wait_for_key(station_id, timeout=2.0),
+        f'Timed out waiting for {station_id} registration in _data_clients',
+    )
+
+    # Complete genuine WPA2 4-way handshake with PSK='' for AndroidWifi.
+    sent_frames = []
+    ap_state = self.server.list_aps()[0]
+    supp = Wpa2SupplicantStateMachine(
+        station_mac=mac_addr, on_send_frame=sent_frames.append
+    )
+    supp.start_association('AndroidWifi', '', ap_state.bssid)
+    msg1 = self.server.initiate_eapol_handshake(
+        station_id, ap_state.ap_id, send_data_client=False
+    )
+    self.assertIsNotNone(msg1)
+    self.assertTrue(supp.handle_eapol_frame(msg1))
+    ok2, msg3 = self.server.process_eapol_frame(
+        station_id, sent_frames.pop(0), send_data_client=False
+    )
+    self.assertTrue(ok2)
+    self.assertIsNotNone(msg3)
+    self.assertTrue(supp.handle_eapol_frame(msg3))
+    ok4, _ = self.server.process_eapol_frame(
+        station_id, sent_frames.pop(0), send_data_client=False
+    )
+    self.assertTrue(ok4)
+    return sock
+
+  def test_loopback_forwarding_and_eapol_filtering(self):
+    seen_frames = []
+    bridge = ap_bridge.VirtualApL2Bridge(
+        vwifi_host='127.0.0.1',
+        control_port=self.server.control_port,
+        data_port=self.server.data_port,
+        station_id='virtual_ap_br0',
+        mac_addr='02:aa:bb:cc:dd:01',
+        on_frame=seen_frames.append,
+    )
+    sta_sock = self._connect_authenticated_station(
+        'test-sta-1', '02:00:00:00:04:01'
+    )
+    try:
+      bridge.start()
+      # Second start() is a no-op.
+      bridge.start()
+      bridge_st = self.server.get_station('virtual_ap_br0')
+      self.assertIsNotNone(bridge_st)
+      self.assertTrue(bridge_st.is_ap_bridge)
+      self.assertEqual(bridge_st.state, 'completed')
+
+      # Wait deterministically until bridge socket is registered on server.
+      self.assertTrue(
+          self._data_clients.wait_for_key('virtual_ap_br0', timeout=2.0),
+          'Timed out waiting for virtual_ap_br0 registration in _data_clients',
+      )
+
+      # Station -> AP bridge broadcast ARP.
+      sta_mac = b'\x02\x00\x00\x00\x04\x01'
+      arp_req = b'\xff' * 6 + sta_mac + b'\x08\x06' + b'\x00' * 28
+      sta_sock.sendall(struct.pack('!H', len(arp_req)) + arp_req)
+      got = bridge.recv_frame(timeout=2.0)
+      self.assertEqual(got, arp_req)
+      self.assertEqual(seen_frames, [arp_req])
+
+      # AP bridge -> Station unicast reply.
+      br0_mac = b'\x02\xaa\xbb\xcc\xdd\x01'
+      arp_rep = sta_mac + br0_mac + b'\x08\x06' + b'\x00' * 28
+      self.assertTrue(bridge.send_frame(arp_rep))
+      sta_sock.settimeout(2.0)
+      self.assertEqual(_recv_frame(sta_sock), arp_rep)
+
+      # EAPOL (untagged and 802.1Q VLAN-tagged) and undersized frames rejected.
+      eapol_pkt = b'\xff' * 6 + sta_mac + b'\x88\x8e' + b'\x02' * 24
+      vlan_eapol = (
+          b'\xff' * 6 + sta_mac + b'\x81\x00\x00\x0a\x88\x8e' + b'\x02' * 24
+      )
+      self.assertTrue(ap_bridge.is_eapol_frame(eapol_pkt))
+      self.assertTrue(ap_bridge.is_eapol_frame(vlan_eapol))
+      self.assertFalse(ap_bridge.is_eapol_frame(arp_req))
+      self.assertFalse(bridge.send_frame(b'\x00' * 10))
+      self.assertFalse(bridge.send_frame(eapol_pkt))
+      self.assertFalse(bridge.send_frame(vlan_eapol))
+      self.assertFalse(bridge.send_raw_frame(b'\x00' * 10))
+      # send_raw_frame bypasses client-side EAPOL filter (server still drops).
+      self.assertTrue(bridge.send_raw_frame(eapol_pkt))
+      sta_sock.sendall(struct.pack('!H', len(eapol_pkt)) + eapol_pkt)
+      self.assertIsNone(bridge.recv_frame(timeout=0.2))
+    finally:
+      bridge.stop()
+      sta_sock.close()
+
+  def test_build_container_br0_tap_agent_script_syntax_and_invariants(self):
+    script = ap_bridge._build_container_br0_tap_agent_script(
+        vwifi_host='172.17.0.1',
+        data_port=55123,
+        station_id='virtual_ap_br0',
+        tap_iface='vwifi_tap0',
+        bridge_iface='br0',
+    )
+    tree = ast.parse(script)
+    func_names = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+    }
+    self.assertTrue(
+        {
+            '_forward_tun_to_tcp',
+            '_forward_tcp_to_tun',
+            '_run_bridge_session',
+        }.issubset(func_names)
+    )
+    self.assertIn('/dev/net/tun', script)
+    self.assertIn('IFF_TAP | IFF_NO_PI', script)
+    self.assertIn('brctl addif', script)
+    self.assertIn('vwifi_tap0', script)
+    self.assertIn('\\x88\\x8e', script)
+    self.assertIn('settimeout(1.0)', script)
+    self.assertEqual(
+        ap_bridge._pkill_exact_script_pattern('/tmp/a.py'), r'[/]tmp/a\.py'
+    )
+    self.assertEqual(
+        ap_bridge._pkill_exact_script_pattern('rel/a.py'), r'[r]el/a\.py'
+    )
+
+  def test_docker_container_tap_lifecycle(self):
+    calls = []
+
+    def fake_run(cmd, *, input_bytes=None, timeout=15.0):
+      del timeout
+      calls.append((list(cmd), input_bytes))
+      return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+    bridge = ap_bridge.VirtualApL2Bridge(
+        vwifi_host='127.0.0.1',
+        control_port=self.server.control_port,
+        data_port=self.server.data_port,
+        ap_container='virtual-ap-1',
+        docker_host='172.17.0.1',
+        run_fn=fake_run,
+    )
+    bridge.start()
+    self.assertGreaterEqual(len(calls), 3)
+    self.assertEqual(calls[0][0][:3], ['docker', 'exec', 'virtual-ap-1'])
+    self.assertIn('/dev/net/tun', calls[0][0][-1])
+    self.assertIsNotNone(calls[1][1])
+    self.assertIn(b'172.17.0.1', calls[1][1])
+    self.assertEqual(calls[2][0][:4], ['docker', 'exec', '-d', 'virtual-ap-1'])
+
+    bridge.stop()
+    cleanup_cmd = calls[-1][0][-1]
+    self.assertIn('nomaster', cleanup_cmd)
+    self.assertIn('vwifi_tap0', cleanup_cmd)
+
+    # Stop is idempotent.
+    count_after_stop = len(calls)
+    bridge.stop()
+    self.assertEqual(len(calls), count_after_stop)
+
+  def test_docker_runner_failure_paths(self):
+    for fail_step in (0, 1, 2):
+      step = [0]
+
+      def fake_fail(cmd, *, input_bytes=None, timeout=15.0, target=fail_step):
+        del input_bytes, timeout
+        rc = 1 if step[0] == target else 0
+        step[0] += 1
+        return subprocess.CompletedProcess(cmd, rc, stdout='', stderr='boom')
+
+      bridge = ap_bridge.VirtualApL2Bridge(
+          vwifi_host='127.0.0.1',
+          control_port=0,
+          data_port=self.server.data_port,
+          ap_container='virtual-ap-1',
+          run_fn=fake_fail,
+      )
+      with self.assertRaises(RuntimeError):
+        bridge.start()
+      self.assertFalse(bridge._running)
+
+  def test_invalid_inputs_and_cli_main(self):
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, station_id='bad station;id')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, tap_iface='bad iface!')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, ap_container='bad container')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, agent_script_path='rel/path')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=0).start()
+    with self.assertRaises(ValueError):
+      ap_bridge._build_container_br0_tap_agent_script(
+          vwifi_host='bad host', data_port=1234
+      )
+    with self.assertRaises(ValueError):
+      ap_bridge._build_container_br0_tap_agent_script(
+          vwifi_host='127.0.0.1', data_port=70000
+      )
+    with self.assertRaises(RuntimeError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234).send_frame(b'\x00' * 20)
+    with self.assertRaises(RuntimeError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234).send_raw_frame(b'\x00' * 20)
+
+    # Verify register_bridge_station returns a frozen BridgeStationRegistration.
+    reg_bridge = ap_bridge.VirtualApL2Bridge(
+        vwifi_host='127.0.0.1',
+        control_port=self.server.control_port,
+        data_port=self.server.data_port,
+        station_id='typed_ap_br0',
+        mac_addr='02:aa:bb:cc:dd:99',
+    )
+    reg = reg_bridge.register_bridge_station()
+    self.assertIsInstance(reg, ap_bridge.BridgeStationRegistration)
+    self.assertEqual(reg.station_id, 'typed_ap_br0')
+    self.assertEqual(reg.mac_addr, '02:aa:bb:cc:dd:99')
+    self.assertEqual(reg.state, 'completed')
+    self.assertTrue(reg.is_ap_bridge)
+    with self.assertRaises(AttributeError):
+      reg.station_id = 'mutated'  # type: ignore[misc]
+
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, ap_container='-badcontainer')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, tap_iface='-badtap')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, bridge_iface='-br0')
+    self.assertEqual(
+        ap_bridge._pkill_exact_script_pattern('/tmp/vwifi.ap+0.py'),
+        r'[/]tmp/vwifi\.ap\+0\.py',
+    )
+
+    args = ap_bridge.parse_args(['--data-port=5555', '--control-port=5554'])
+    self.assertEqual(args.data_port, 5555)
+    self.assertEqual(args.control_port, 5554)
+
+    orig_start = ap_bridge.VirtualApL2Bridge.start
+
+    def _start_then_stop(bridge_self):
+      orig_start(bridge_self)
+      os.kill(os.getpid(), signal.SIGINT)
+
+    with mock.patch.object(
+        ap_bridge.VirtualApL2Bridge, 'start', autospec=True,
+        side_effect=_start_then_stop,
+    ):
+      rc = ap_bridge.main([
+          f'--control-port={self.server.control_port}',
+          f'--data-port={self.server.data_port}',
+      ])
+    self.assertEqual(rc, 0)
+
+  def test_stream_reader_drops_oldest_when_rx_queue_full(self):
+    """Stream mode bounds _rx_queue and received_frames without blocking."""
+    bridge = ap_bridge.VirtualApL2Bridge(data_port=self.server.data_port)
+    bridge._rx_queue = ap_bridge.queue.Queue(maxsize=2)
+    bridge._running = True
+    f1 = b'\xff' * 6 + b'\x02\x00\x00\x00\x00\x01\x08\x00' + b'1111'
+    f2 = b'\xff' * 6 + b'\x02\x00\x00\x00\x00\x02\x08\x00' + b'2222'
+    f3 = b'\xff' * 6 + b'\x02\x00\x00\x00\x00\x03\x08\x00' + b'3333'
+    wire = b''.join(struct.pack('!H', len(f)) + f for f in (f1, f2, f3))
+    s1, s2 = socket.socketpair()
+    try:
+      s1.sendall(wire)
+      s1.shutdown(socket.SHUT_WR)
+      bridge._stream_reader_loop(s2)
+    finally:
+      s1.close()
+      s2.close()
+    self.assertEqual(bridge.recv_frame(timeout=0.1), f2)
+    self.assertEqual(bridge.recv_frame(timeout=0.1), f3)
+    self.assertIsNone(bridge.recv_frame(timeout=0.05))
+
+
+if __name__ == '__main__':
+  unittest.main()

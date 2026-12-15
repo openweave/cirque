@@ -1172,7 +1172,12 @@ class DockerVirtualWiFiManager:
       self,
       server: VirtualWiFiServer,
       runtime_dir: Optional[str] = None,
+      *,
+      enable_virtual_dhcp: bool = True,
+      enable_virtual_ra: bool = True,
   ):
+    self.enable_virtual_dhcp = bool(enable_virtual_dhcp)
+    self.enable_virtual_ra = bool(enable_virtual_ra)
     self._owns_runtime_dir = False
     if not runtime_dir:
       env_dir = os.environ.get('CIRQUE_VIRTUAL_WIFI_RUNTIME_DIR', '').strip()
@@ -1629,8 +1634,9 @@ class DockerVirtualWiFiManager:
     if start_if_running and getattr(self.server, '_running', False):
       self._start_ap_services(dhcp, ra, start_ra=start_ra)
       if wait_ready:
-        dhcp.wait_ready(timeout=2.0)
-        if start_ra:
+        if self.enable_virtual_dhcp:
+          dhcp.wait_ready(timeout=2.0)
+        if start_ra and self.enable_virtual_ra:
           ra.wait_ready(timeout=2.0)
     return dhcp, ra
 
@@ -1643,13 +1649,14 @@ class DockerVirtualWiFiManager:
   ) -> None:
     """Starts an AP's DHCP and RA servers; stops DHCP again if RA fails."""
     dhcp_was_running = getattr(dhcp, '_running', False)
-    dhcp.start()
-    if not start_ra:
+    if self.enable_virtual_dhcp:
+      dhcp.start()
+    if not start_ra or not self.enable_virtual_ra:
       return
     try:
       ra.start()
     except BaseException:
-      if not dhcp_was_running:
+      if self.enable_virtual_dhcp and not dhcp_was_running:
         try:
           dhcp.stop()
         except Exception as exc:  # pylint: disable=broad-except
@@ -1705,6 +1712,7 @@ class DockerVirtualWiFiManager:
       station_id: str,
       idx: int,
       is_ap: bool = False,
+      mac_addr: str = '',
   ) -> Tuple[str, str, str]:
     """Allocates MAC, IPv4, and IPv6 addresses for a virtual Wi-Fi interface."""
     with self._lock:
@@ -1719,24 +1727,30 @@ class DockerVirtualWiFiManager:
       ]
       self._station_indices[station_id] = idx
       if is_ap:
-        mac = f'02:00:00:00:01:{idx + 1:02x}'
+        mac = mac_addr or f'02:00:00:00:01:{idx + 1:02x}'
         ipv4 = '10.0.1.1'
         ipv6 = 'fd11:22::1'
       else:
         host_num = 10 + idx
-        mac = f'02:00:00:00:02:{host_num:02x}'
+        mac = mac_addr or f'02:00:00:00:02:{host_num:02x}'
         ipv4 = f'10.0.1.{host_num}'
         ipv6 = ''
       self._station_ips[station_id] = (ipv4, ipv6)
       self._station_is_ap[station_id] = is_ap
     dhcp_was_running = getattr(self.dhcp_server, '_running', False)
     ra_was_running = getattr(self.ra_server, '_running', False)
-    prev_lease = None if is_ap else self.dhcp_server.get_lease(mac)
+    prev_lease = (
+        None
+        if (is_ap or not self.enable_virtual_dhcp)
+        else self.dhcp_server.get_lease(mac)
+    )
     try:
       if is_ap:
-        self.dhcp_server.start()
-        self.ra_server.start()
-      else:
+        if self.enable_virtual_dhcp:
+          self.dhcp_server.start()
+        if self.enable_virtual_ra:
+          self.ra_server.start()
+      elif self.enable_virtual_dhcp:
         self.dhcp_server.reserve_lease(mac, ipv4)
       self.server.register_station(
           station_id=station_id,
@@ -1749,11 +1763,11 @@ class DockerVirtualWiFiManager:
     except BaseException:
       if is_ap:
         # Stop only the shared services this call started.
-        for svc, was_running in (
-            (self.ra_server, ra_was_running),
-            (self.dhcp_server, dhcp_was_running),
+        for svc, was_running, enabled in (
+            (self.ra_server, ra_was_running, self.enable_virtual_ra),
+            (self.dhcp_server, dhcp_was_running, self.enable_virtual_dhcp),
         ):
-          if was_running:
+          if not enabled or was_running:
             continue
           try:
             svc.stop()
@@ -1775,7 +1789,7 @@ class DockerVirtualWiFiManager:
       is_ap: bool,
   ) -> None:
     """Restores station tables and, for a client, the lease of `mac`."""
-    if not is_ap:
+    if not is_ap and self.enable_virtual_dhcp:
       try:
         if prev_lease is None:
           self.dhcp_server.release_lease(mac)
@@ -2186,14 +2200,23 @@ class DockerVirtualWiFiManager:
     # standard L2 data frames once authentication completes.
     """
     with self._lock:
-      docker_node = self._station_nodes.get(station_id)
       station_ips = self._station_ips.get(station_id)
-      if not station_ips:
+    if not station_ips:
+      server_st = self.server.get_station(station_id)
+      if server_st is None:
         return {
             'ok': False,
             'reason': f'station_{station_id}_not_registered',
             'status_code': 1,
         }
+      fetched_ips = (
+          server_st.ipv4_addr or '10.0.1.10',
+          server_st.ipv6_addr or '',
+      )
+      with self._lock:
+        station_ips = self._station_ips.setdefault(station_id, fetched_ips)
+    with self._lock:
+      docker_node = self._station_nodes.get(station_id)
       ipv4_addr, ipv6_addr = station_ips
       station_idx = self._station_indices.get(station_id)
       last_ap_id, last_v6_prefix = self._station_last_l3.get(
@@ -2488,7 +2511,7 @@ class DockerVirtualWiFiManager:
       if target_dhcp is None:
         target_dhcp = self.dhcp_server
     reserved_v4 = ''
-    if target_dhcp is not None:
+    if target_dhcp is not None and self.enable_virtual_dhcp:
       existing_v4 = target_dhcp.get_lease(station_mac, ap_id=target_ap_id)
       if existing_v4:
         reserved_v4 = existing_v4
