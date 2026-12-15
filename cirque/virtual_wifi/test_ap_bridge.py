@@ -532,6 +532,23 @@ class TestVirtualApL2Bridge(unittest.TestCase):
       os.environ.pop('CONTAINER_CLI', None)
       self.assertEqual(ap_bridge._resolve_container_cli(), 'podman')
 
+    # Auto mode without DOCKER_HOST or /var/run/docker.sock resolves 'podman'
+    # when the user Podman socket exists.
+    from cirque.common import container_runtime as cr
+
+    cr.clear_runtime_cache()
+    self.addCleanup(cr.clear_runtime_cache)
+    with (
+        mock.patch.dict(
+            os.environ, {'XDG_RUNTIME_DIR': '/run/user/777'}, clear=True
+        ),
+        mock.patch(
+            'os.path.exists',
+            side_effect=lambda p: p == '/run/user/777/podman/podman.sock',
+        ),
+    ):
+      self.assertEqual(ap_bridge._resolve_container_cli(), 'podman')
+
     with mock.patch.dict(os.environ, {'CONTAINER_CLI': 'podman'}, clear=False):
       self.assertEqual(ap_bridge._resolve_container_cli(), 'podman')
 

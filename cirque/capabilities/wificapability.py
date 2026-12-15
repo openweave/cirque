@@ -202,6 +202,7 @@ class WiFiCapability(BaseCapability):
       ipv6_addr="",
       ipv4_subnet=None,
       ipv6_prefix=None,
+      accept_ra=True,
   ):
     """Initializes a Wi-Fi capability instance for a Cirque DockerNode."""
     self.logger = CirqueLog.get_cirque_logger(self.__class__.__name__)
@@ -210,6 +211,7 @@ class WiFiCapability(BaseCapability):
     self.ap_id = ap_id
     self.ipv4_subnet = ipv4_subnet
     self.ipv6_prefix = ipv6_prefix
+    self.accept_ra = bool(accept_ra)
     self.phy_device = None
     if use_virtual_wifi_tcp is None:
       legacy_env = (
@@ -414,15 +416,16 @@ class WiFiCapability(BaseCapability):
       ])
       if hasattr(mgr, "get_container_mounts"):
         volumes.extend(mgr.get_container_mounts(self.station_id))
+    accept_ra = getattr(self, "accept_ra", True)
     run_args = {
         "cap_add": ["NET_ADMIN", "NET_RAW"],
         "sysctls": {
             "net.ipv4.conf.all.promote_secondaries": 1,
             "net.ipv4.conf.default.promote_secondaries": 1,
             "net.ipv6.conf.all.disable_ipv6": 0,
-            "net.ipv6.conf.all.accept_ra": 2,
-            "net.ipv6.conf.default.accept_ra": 2,
-            "net.ipv6.conf.default.autoconf": 1,
+            "net.ipv6.conf.all.accept_ra": 2 if accept_ra else 0,
+            "net.ipv6.conf.default.accept_ra": 2 if accept_ra else 0,
+            "net.ipv6.conf.default.autoconf": 1 if accept_ra else 0,
         },
         "environment": env,
         "volumes": volumes,

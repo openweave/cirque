@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import logging
 import os
@@ -103,10 +104,12 @@ def _get_or_create_client(cache_key: tuple, factory) -> docker.DockerClient:
   client = factory()
   with _CACHE_LOCK:
     existing = _CLIENT_CACHE.get(cache_key)
-    if existing is not None:
-      return existing  # type: ignore[return-value]
-    _CLIENT_CACHE[cache_key] = client
-  return client
+    if existing is None:
+      _CLIENT_CACHE[cache_key] = client
+      return client
+  with contextlib.suppress(Exception):
+    client.close()
+  return existing  # type: ignore[return-value]
 
 
 def create_container_client(
@@ -237,13 +240,36 @@ def detect_runtime(client: Optional[object] = None) -> ContainerRuntimeInfo:
   """Detects whether `client` is connected to Docker or (rootless) Podman."""
   configured = get_configured_runtime()
   unquoted_base_url = _extract_client_base_url(client)
-  cache_key = (configured, unquoted_base_url, os.geteuid())
+  inferred_podman = False
+  if client is None:
+    docker_host = os.environ.get('DOCKER_HOST', '').strip()
+    explicit_podman = os.environ.get(PODMAN_SOCKET_ENV_VAR, '').strip()
+    xdg_runtime_dir = os.environ.get('XDG_RUNTIME_DIR', '').strip()
+    if configured == 'auto':
+      if docker_host:
+        unquoted_base_url = urllib.parse.unquote(docker_host)
+      elif not os.path.exists('/var/run/docker.sock'):
+        podman_uri = resolve_podman_socket()
+        sock_path = _socket_path_from_uri(podman_uri)
+        if sock_path and os.path.exists(sock_path):
+          unquoted_base_url = urllib.parse.unquote(podman_uri)
+          inferred_podman = True
+    cache_key = (
+        configured,
+        unquoted_base_url,
+        docker_host,
+        explicit_podman,
+        xdg_runtime_dir,
+        os.geteuid(),
+    )
+  else:
+    cache_key = (configured, unquoted_base_url, os.geteuid())
   with _CACHE_LOCK:
     cached = _RUNTIME_CACHE.get(cache_key)
   if cached is not None:
     return cached
 
-  is_podman = configured == 'podman'
+  is_podman = configured == 'podman' or inferred_podman
   is_rootless = False
 
   if unquoted_base_url and 'podman' in unquoted_base_url.lower():
@@ -285,7 +311,7 @@ def detect_runtime(client: Optional[object] = None) -> ContainerRuntimeInfo:
     # or older Podman API payloads) and the socket is in a per-user run dir.
     if unquoted_base_url and '/run/user/' in unquoted_base_url:
       is_rootless = True
-    elif configured == 'podman' and os.geteuid() != 0 and client is None:
+    elif os.geteuid() != 0 and client is None:
       is_rootless = True
 
   runtime_name = 'podman' if is_podman else 'docker'

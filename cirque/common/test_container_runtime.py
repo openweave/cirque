@@ -411,6 +411,105 @@ class ContainerRuntimeTest(unittest.TestCase):
     self.assertIs(res, created[0])
     self.assertEqual(res.base_url, 'unix:///run/user/777/podman/podman.sock')
 
+  def test_detect_runtime_auto_mode_infers_podman_and_keys_env_vars(self):
+    # 1) DOCKER_HOST pointing to podman socket in auto mode with client=None.
+    with mock.patch.dict(
+        os.environ,
+        {'DOCKER_HOST': 'unix:///run/user/1000/podman/podman.sock'},
+        clear=True,
+    ):
+      info_podman = container_runtime.detect_runtime(None)
+    self.assertEqual(info_podman.runtime, 'podman')
+    self.assertTrue(info_podman.is_podman)
+    self.assertTrue(info_podman.is_rootless)
+    self.assertEqual(info_podman.cli, 'podman')
+    self.assertEqual(
+        info_podman.base_url, 'unix:///run/user/1000/podman/podman.sock'
+    )
+
+    # 2) Changing DOCKER_HOST without clearing cache must not return stale
+    #    cached Podman metadata.
+    with mock.patch.dict(
+        os.environ,
+        {'DOCKER_HOST': 'unix:///var/run/docker.sock'},
+        clear=True,
+    ):
+      info_docker = container_runtime.detect_runtime(None)
+    self.assertEqual(info_docker.runtime, 'docker')
+    self.assertFalse(info_docker.is_podman)
+    self.assertFalse(info_docker.is_rootless)
+    self.assertEqual(info_docker.cli, 'docker')
+
+    # 3) DOCKER_HOST unset, /var/run/docker.sock absent, podman.sock present.
+    def _exists_podman(path):
+      if path == '/var/run/docker.sock':
+        return False
+      return path == '/run/user/777/podman/podman.sock'
+
+    with (
+        mock.patch.dict(
+            os.environ, {'XDG_RUNTIME_DIR': '/run/user/777'}, clear=True
+        ),
+        mock.patch('os.path.exists', side_effect=_exists_podman),
+    ):
+      info_inferred = container_runtime.detect_runtime(None)
+    self.assertEqual(info_inferred.runtime, 'podman')
+    self.assertTrue(info_inferred.is_podman)
+    self.assertTrue(info_inferred.is_rootless)
+    self.assertEqual(info_inferred.cli, 'podman')
+    self.assertEqual(
+        info_inferred.base_url, 'unix:///run/user/777/podman/podman.sock'
+    )
+
+    # 4) Changing XDG_RUNTIME_DIR / CIRQUE_PODMAN_SOCKET without clearing cache
+    #    uses a distinct cache key.
+    with (
+        mock.patch.dict(
+            os.environ,
+            {
+                'XDG_RUNTIME_DIR': '/run/user/888',
+                'CIRQUE_PODMAN_SOCKET': '/nonexistent/podman.sock',
+            },
+            clear=True,
+        ),
+        mock.patch('os.path.exists', return_value=False),
+    ):
+      info_missing = container_runtime.detect_runtime(None)
+    self.assertEqual(info_missing.runtime, 'docker')
+    self.assertFalse(info_missing.is_podman)
+
+  def test_get_or_create_client_closes_losing_client_on_cold_cache_race(self):
+    winner = mock.MagicMock()
+    loser = mock.MagicMock()
+    key = ('race-test', 'key-1')
+
+    def _losing_factory():
+      # Simulate another thread populating the cache while factory() runs.
+      with container_runtime._CACHE_LOCK:
+        container_runtime._CLIENT_CACHE[key] = winner
+      return loser
+
+    result = container_runtime._get_or_create_client(key, _losing_factory)
+    self.assertIs(result, winner)
+    loser.close.assert_called_once_with()
+
+    # Exceptions raised by loser.close() must be suppressed.
+    winner2 = mock.MagicMock()
+    loser2 = mock.MagicMock()
+    loser2.close.side_effect = RuntimeError('close failed')
+    key2 = ('race-test', 'key-2')
+
+    def _losing_factory_close_error():
+      with container_runtime._CACHE_LOCK:
+        container_runtime._CLIENT_CACHE[key2] = winner2
+      return loser2
+
+    result2 = container_runtime._get_or_create_client(
+        key2, _losing_factory_close_error
+    )
+    self.assertIs(result2, winner2)
+    loser2.close.assert_called_once_with()
+
   def test_require_rootful_feature_fail_fast(self):
     podman_client = mock.MagicMock()
     podman_client.api.base_url = 'unix:///run/user/1000/podman/podman.sock'
@@ -456,7 +555,7 @@ class LeastPrivilegeAndPhase3Test(unittest.TestCase):
     container_runtime.clear_runtime_cache()
     self.addCleanup(container_runtime.clear_runtime_cache)
 
-  def test_dockernode_merges_cap_add_drops_sys_time_and_per_uid_so(self):
+  def test_dockernode_merges_cap_add_and_drops_sys_time(self):
     client = mock.MagicMock()
     client.containers.run.return_value = mock.MagicMock()
 
@@ -477,17 +576,7 @@ class LeastPrivilegeAndPhase3Test(unittest.TestCase):
     self.assertEqual(run_kwargs['cap_add'], ['NET_RAW', 'NET_ADMIN'])
     self.assertEqual(run_kwargs['environment'], {'BAR': '2', 'FOO': '1'})
     self.assertTrue(run_kwargs['stdin_open'])
-
-    with (
-        mock.patch.dict(
-            os.environ, {'XDG_RUNTIME_DIR': '/run/user/5555'}, clear=True
-        ),
-        mock.patch('os.getuid', return_value=5555),
-    ):
-      self.assertEqual(
-          DockerNode._ephemeral_udp_guard_so_path(),
-          '/run/user/5555/cirque_no_ephemeral_reuseport_5555.so',
-      )
+    self.assertFalse(hasattr(DockerNode, '_ephemeral_udp_guard_so_path'))
 
   def test_capabilities_least_privilege_and_deduplicated_mounts(self):
     with tempfile.TemporaryDirectory() as tmp:

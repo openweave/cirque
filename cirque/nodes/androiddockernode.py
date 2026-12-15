@@ -449,6 +449,7 @@ class AndroidDockerNode(DockerNode):
       is_tap_station: bool = True,
       pty_bridge_bin: Optional[str] = None,
       use_real_emulator: bool = True,
+      sysctls: Optional[Dict[str, Any]] = None,
   ):
     init_caps = list(capabilities) if capabilities else []
     super().__init__(
@@ -457,6 +458,7 @@ class AndroidDockerNode(DockerNode):
         capabilities=init_caps,
         base_image=base_image,
         labels=labels,
+        sysctls=sysctls,
     )
     self.avd_name = _validate_avd_name(avd_name, strict=False)
     self.adb_port = _validate_port(adb_port)
@@ -588,6 +590,11 @@ class AndroidDockerNode(DockerNode):
     merged_args = reduce(
         self._merge_docker_run_args, capability_run_args, initial_args
     )
+    node_sysctls = getattr(self, 'sysctls', None)
+    if node_sysctls:
+      merged_args = self._merge_docker_run_args(
+          merged_args, {'sysctls': node_sysctls}
+      )
     merged_args = self._merge_docker_run_args(merged_args, kwargs)
 
     image_to_use = self.image_name

@@ -252,6 +252,7 @@ class CirqueHome:
           extra_apks=device_config.get('extra_apks'),
           mac_address=device_config.get('mac_address'),
           ipv4_addr=device_config.get('ipv4_addr'),
+          sysctls=device_config.get('sysctls'),
       )
     else:
       device_node = DockerNode(
@@ -260,6 +261,7 @@ class CirqueHome:
           capabilities,
           base_image=base_image,
           labels=labels,
+          sysctls=device_config.get('sysctls'),
       )
     if 'wifi_ssid' in device_config:
       device_node.wifi_ssid = device_config['wifi_ssid']
@@ -449,6 +451,7 @@ class CirqueHome:
         ap_id=device_config.get('ap_id'),
         ipv4_subnet=device_config.get('ipv4_subnet'),
         ipv6_prefix=device_config.get('ipv6_prefix'),
+        accept_ra=device_config.get('wifi_accept_ra', True),
     )
     resolved_pcap_dir = self._resolve_pcap_dir(device_config)
     wifi_server = getattr(WiFiCapability, '_SHARED_VIRTUAL_SERVER', None)

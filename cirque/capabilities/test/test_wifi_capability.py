@@ -13,8 +13,11 @@
 # limitations under the License.
 
 import logging
-import unittest
+import os
 import re
+from types import SimpleNamespace
+import unittest
+from unittest import mock
 import docker
 
 import cirque.common.utils as utils
@@ -121,6 +124,93 @@ class TestWiFiFeature(unittest.TestCase):
   _TestWiFiFeature__check_wifi_connectivity = _check_wifi_connectivity
 
 
+class TestWiFiCapabilitySysctls(unittest.TestCase):
+  """Unit tests for WiFiCapability IPv6 RA opt-out and sysctl override merge."""
+
+  @staticmethod
+  def _make_wifi_cap(accept_ra=True):
+    cap = WiFiCapability.__new__(WiFiCapability)
+    cap.use_virtual_wifi_tcp = True
+    cap.virtual_wifi_host = '127.0.0.1'
+    cap.station_id = 'wifi0'
+    cap.mac_addr = '02:00:00:00:02:01'
+    cap.ipv4_addr = '10.0.1.11'
+    cap.ipv6_addr = ''
+    cap.control_port = 1
+    cap.mgmt_port = 2
+    cap.data_port = 3
+    cap.is_ap = False
+    cap.accept_ra = bool(accept_ra)
+    return cap
+
+  def test_default_accept_ra_preserves_ipv6_ra_sysctls(self):
+    cap = self._make_wifi_cap(accept_ra=True)
+    node = SimpleNamespace(capabilities=[cap], type='generic')
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', None),
+    ):
+      run_args = cap.get_docker_run_args(node)
+    sysctls = run_args['sysctls']
+    self.assertEqual(sysctls['net.ipv4.conf.all.promote_secondaries'], 1)
+    self.assertEqual(sysctls['net.ipv4.conf.default.promote_secondaries'], 1)
+    self.assertEqual(sysctls['net.ipv6.conf.all.disable_ipv6'], 0)
+    self.assertEqual(sysctls['net.ipv6.conf.all.accept_ra'], 2)
+    self.assertEqual(sysctls['net.ipv6.conf.default.accept_ra'], 2)
+    self.assertEqual(sysctls['net.ipv6.conf.default.autoconf'], 1)
+
+  def test_accept_ra_false_disables_ipv6_ra_and_autoconf(self):
+    cap = self._make_wifi_cap(accept_ra=False)
+    node = SimpleNamespace(capabilities=[cap], type='generic')
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', None),
+    ):
+      run_args = cap.get_docker_run_args(node)
+    sysctls = run_args['sysctls']
+    self.assertEqual(sysctls['net.ipv4.conf.all.promote_secondaries'], 1)
+    self.assertEqual(sysctls['net.ipv4.conf.default.promote_secondaries'], 1)
+    self.assertEqual(sysctls['net.ipv6.conf.all.disable_ipv6'], 0)
+    self.assertEqual(sysctls['net.ipv6.conf.all.accept_ra'], 0)
+    self.assertEqual(sysctls['net.ipv6.conf.default.accept_ra'], 0)
+    self.assertEqual(sysctls['net.ipv6.conf.default.autoconf'], 0)
+
+  def test_init_accept_ra_flag_persisted(self):
+    with mock.patch.object(
+        WiFiCapability, '_setup_virtual_wifi_station', return_value=None
+    ):
+      cap_default = WiFiCapability(use_virtual_wifi_tcp=True)
+      cap_opt_out = WiFiCapability(use_virtual_wifi_tcp=True, accept_ra=False)
+    self.assertTrue(cap_default.accept_ra)
+    self.assertFalse(cap_opt_out.accept_ra)
+
+  def test_dockernode_explicit_sysctls_override_wifi_defaults(self):
+    client = mock.MagicMock()
+    client.containers.run.return_value = mock.MagicMock()
+    cap = self._make_wifi_cap(accept_ra=True)
+    cap.enable_capability = mock.MagicMock()
+    node = DockerNode(
+        client,
+        'generic_node_image',
+        capabilities=[cap],
+        sysctls={
+            'net.ipv6.conf.all.accept_ra': 0,
+            'net.ipv6.conf.default.accept_ra': 0,
+            'net.ipv6.conf.default.autoconf': 0,
+        },
+    )
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', None),
+    ):
+      node.run()
+    sysctls = client.containers.run.call_args[1]['sysctls']
+    self.assertEqual(sysctls['net.ipv6.conf.all.accept_ra'], 0)
+    self.assertEqual(sysctls['net.ipv6.conf.default.accept_ra'], 0)
+    self.assertEqual(sysctls['net.ipv6.conf.default.autoconf'], 0)
+    self.assertEqual(sysctls['net.ipv6.conf.all.disable_ipv6'], 0)
+    self.assertEqual(sysctls['net.ipv4.conf.all.promote_secondaries'], 1)
+
+
 if __name__ == '__main__':
-  suite = unittest.TestLoader().loadTestsFromTestCase(TestWiFiFeature)
-  unittest.TextTestRunner(verbosity=2).run(suite)
+  unittest.main(verbosity=2)

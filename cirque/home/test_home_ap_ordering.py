@@ -253,6 +253,31 @@ class TestHomeApOrdering(unittest.TestCase):
           ap_id=None,
           ipv4_subnet=None,
           ipv6_prefix=None,
+          accept_ra=True,
+      )
+
+    with mock.patch('cirque.home.home.WiFiCapability') as mock_wifi:
+      mock_wifi._SHARED_VIRTUAL_SERVER = None
+      home._make_wifi_capability(
+          'WiFi',
+          {
+              'type': 'generic_node',
+              'wifi_accept_ra': False,
+          },
+      )
+      self.assertFalse(mock_wifi.call_args.kwargs['accept_ra'])
+
+    with mock.patch('cirque.home.home.DockerNode') as mock_node_cls:
+      home._create_device_node(
+          {
+              'type': 'generic_node',
+              'sysctls': {'net.ipv6.conf.all.accept_ra': 0},
+          },
+          [],
+      )
+      self.assertEqual(
+          mock_node_cls.call_args.kwargs['sysctls'],
+          {'net.ipv6.conf.all.accept_ra': 0},
       )
 
   def test_destroy_home_resilient_unregisters_atexit_and_skips_global_prune(self):

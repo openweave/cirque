@@ -84,6 +84,7 @@ class DockerNode:
       capabilities=None,
       base_image=None,
       labels=None,
+      sysctls=None,
   ):
     self._client = docker_client
     self.node_type = node_type
@@ -126,16 +127,10 @@ class DockerNode:
             self.labels[parts[0].strip()] = parts[1].strip()
     if labels:
       self.labels.update(labels)
+    self.sysctls = dict(sysctls) if sysctls else {}
     self.logger = CirqueLog.get_cirque_logger(self.__class__.__name__)
     self.logger.info(
         'Capabilites: %s', [c.name for c in self.capabilities]
-    )
-
-  @classmethod
-  def _ephemeral_udp_guard_so_path(cls):
-    runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
-    return os.path.join(
-        runtime_dir, f'cirque_no_ephemeral_reuseport_{os.getuid()}.so'
     )
 
   @classmethod
@@ -269,6 +264,11 @@ class DockerNode:
     merged_args = reduce(
         self._merge_docker_run_args, capability_run_args, initial_args
     )
+    node_sysctls = getattr(self, 'sysctls', None)
+    if node_sysctls:
+      merged_args = self._merge_docker_run_args(
+          merged_args, {'sysctls': node_sysctls}
+      )
     merged_args = self._merge_docker_run_args(merged_args, kwargs)
     self._capabilities_released = False
     self.container = self._client.containers.run(
