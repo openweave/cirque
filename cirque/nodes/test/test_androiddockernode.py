@@ -403,6 +403,13 @@ class TestAndroidDockerNode(unittest.TestCase):
       executed_cmds.append(cmd_str)
       if 'readlink' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'/dev/pts/0\n')
+      if 'pidof pty_bridge' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'123\n')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
       if 'ps -ef' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'root 123 1 pty_bridge\n')
       return SimpleNamespace(exit_code=0, output=b'ok\n')
@@ -452,7 +459,14 @@ class TestAndroidDockerNode(unittest.TestCase):
           return SimpleNamespace(exit_code=0, output=b'/dev/pts/3\n')
         return SimpleNamespace(exit_code=0, output=b'/dev/vport7p2\n')
       if 'pidof pty_bridge' in cmd_str:
+        if len(launches) >= 2:
+          return SimpleNamespace(exit_code=0, output=b'2468\n')
         return SimpleNamespace(exit_code=1, output=b'')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
       if 'pty_bridge.log' in cmd_str and 'cat ' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'')
       if 'adb shell id' in cmd_str:
@@ -473,9 +487,9 @@ class TestAndroidDockerNode(unittest.TestCase):
 
     self.assertEqual(len(launches), 2)
     # Attempt 1 polled the full window (20 readlinks) with no PTY; attempt
-    # 2 saw the PTY on its first poll.
+    # 2 saw the PTY on its first poll and re-verified liveness after HAL/BT.
     self.assertEqual(readlink_calls.count(1), 20)
-    self.assertEqual(readlink_calls.count(2), 1)
+    self.assertGreaterEqual(readlink_calls.count(2), 1)
 
   def test_start_pty_bridge_waits_for_root_before_launch(self):
     node = AndroidDockerNode(self.mock_client)
@@ -496,6 +510,13 @@ class TestAndroidDockerNode(unittest.TestCase):
         return SimpleNamespace(exit_code=0, output=b'')
       if 'readlink' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'/dev/pts/0\n')
+      if 'pidof pty_bridge' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'3141\n')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
       return SimpleNamespace(exit_code=0, output=b'ok\n')
 
     self.mock_container.exec_run = fake_exec
@@ -527,7 +548,14 @@ class TestAndroidDockerNode(unittest.TestCase):
       if 'readlink' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'/dev/vport7p2\n')
       if 'pidof pty_bridge' in cmd_str:
+        if len(launches) >= 2:
+          return SimpleNamespace(exit_code=0, output=b'2468\n')
         return SimpleNamespace(exit_code=1, output=b'')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
       if 'pty_bridge.log' in cmd_str and 'cat ' in cmd_str:
         return SimpleNamespace(
             exit_code=0, output=b'connect: Connection refused\n'
@@ -573,6 +601,11 @@ class TestAndroidDockerNode(unittest.TestCase):
         return SimpleNamespace(exit_code=0, output=b'/dev/pts/1\n')
       if 'pidof pty_bridge' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'4127\n')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
       if 'pty_bridge.log' in cmd_str and 'cat ' in cmd_str:
         return SimpleNamespace(
             exit_code=0,
@@ -683,6 +716,245 @@ class TestAndroidDockerNode(unittest.TestCase):
     )
     self.assertIn('guest pidof pty_bridge: 4127', errors[0])
     self.assertIn('guest /dev/bluetooth0 -> /dev/pts/1', errors[0])
+
+  def test_start_pty_bridge_relaunches_when_bridge_exits_after_hal_restart(
+      self,
+  ):
+    """If pty_bridge dies during HAL restart, start_pty_bridge relaunches it."""
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+    launches = []
+
+    def fake_exec(cmd, **kwargs):
+      cmd_str = str(cmd)
+      if '/dev/bluetooth0 ' in cmd_str and 'pty_bridge.log 2>&1 &' in cmd_str:
+        launches.append(cmd_str)
+        return SimpleNamespace(exit_code=0, output=b'')
+      if 'readlink' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'/dev/pts/2\n')
+      if 'pidof pty_bridge' in cmd_str:
+        # Round 1 dies after HAL restart; round 2 stays alive.
+        if len(launches) >= 2:
+          return SimpleNamespace(exit_code=0, output=b'5150\n')
+        return SimpleNamespace(exit_code=1, output=b'')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
+      if 'adb shell id' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'uid=0(root)\n')
+      return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+    self.mock_container.exec_run = fake_exec
+    bt_patch_target = (
+        'cirque.capabilities.bluetoothcapability.'
+        'BlueToothCapability.get_or_start_virtual_server'
+    )
+    with (
+        patch(bt_patch_target) as mock_get_server,
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      mock_get_server.return_value.get_controller.return_value = MagicMock()
+      self.assertTrue(node.start_pty_bridge(bt_port=23458))
+
+    self.assertEqual(len(launches), 2)
+    self.assertIn(
+        'pty_bridge exited during Bluetooth HAL restart',
+        '\n'.join(logs.output),
+    )
+
+  def test_start_pty_bridge_verifies_bluetooth_state_on_and_archives_on_fail(
+      self,
+  ):
+    """Bluetooth never reaching STATE_ON fails and archives diagnostics."""
+    import tempfile
+
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+    launches = []
+    cmds = []
+
+    def fake_exec(cmd, **kwargs):
+      cmd_str = str(cmd)
+      cmds.append(cmd_str)
+      if '/dev/bluetooth0 ' in cmd_str and 'pty_bridge.log 2>&1 &' in cmd_str:
+        launches.append(cmd_str)
+        return SimpleNamespace(exit_code=0, output=b'')
+      if 'readlink' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'/dev/pts/4\n')
+      if 'pidof pty_bridge' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'6262\n')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: false\n  state: OFF\n',
+        )
+      if 'pty_bridge.log' in cmd_str and 'cat ' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0, output=b'[pty_bridge] Forwarding loop\n'
+        )
+      if 'adb shell id' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'uid=0(root)\n')
+      return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+    self.mock_container.exec_run = fake_exec
+    bt_patch_target = (
+        'cirque.capabilities.bluetoothcapability.'
+        'BlueToothCapability.get_or_start_virtual_server'
+    )
+    with tempfile.TemporaryDirectory() as log_dir:
+      with (
+          patch.dict(os.environ, {'DEVICE_LOG_DIR': log_dir}),
+          patch(bt_patch_target) as mock_get_server,
+          patch('cirque.nodes.androiddockernode.time.sleep'),
+          self.assertLogs(level='WARNING') as logs,
+      ):
+        mock_get_server.return_value.get_controller.return_value = MagicMock()
+        self.assertFalse(node.start_pty_bridge(bt_port=23458))
+
+      self.assertEqual(len(launches), 2)
+      self.assertIn(
+          'Bluetooth did not reach STATE_ON with live pty_bridge',
+          '\n'.join(logs.output),
+      )
+      files = sorted(os.listdir(log_dir))
+      pty_logs = [f for f in files if f.endswith('-pty_bridge.log')]
+      bt_logs = [f for f in files if f.endswith('-bluetooth_manager.log')]
+      self.assertEqual(len(pty_logs), 1)
+      self.assertEqual(len(bt_logs), 1)
+      pty_path = os.path.join(log_dir, pty_logs[0])
+      bt_path = os.path.join(log_dir, bt_logs[0])
+      self.assertEqual(os.stat(pty_path).st_mode & 0o777, 0o644)
+      self.assertEqual(os.stat(bt_path).st_mode & 0o777, 0o644)
+      with open(pty_path, 'r', encoding='utf-8') as fp:
+        self.assertIn('[pty_bridge] Forwarding loop', fp.read())
+      with open(bt_path, 'r', encoding='utf-8') as fp:
+        self.assertIn('state: OFF', fp.read())
+      self.assertIn('timeout 10 adb shell pidof pty_bridge', cmds)
+      self.assertIn('timeout 10 adb shell readlink /dev/bluetooth0', cmds)
+      self.assertIn(
+          'timeout 15 adb shell dumpsys bluetooth_manager 2>/dev/null', cmds
+      )
+      self.assertIn(
+          'timeout 10 adb shell cat /data/local/tmp/pty_bridge.log 2>/dev/null',
+          cmds,
+      )
+
+  def test_ensure_pty_bridge_healthy_restarts_after_wifi_setup_exit(self):
+    """Post-WiFi health check restarts pty_bridge if it exited during Wi-Fi."""
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+
+    def fake_exec(cmd, **kwargs):
+      cmd_str = str(cmd)
+      if 'pidof pty_bridge' in cmd_str:
+        return SimpleNamespace(exit_code=1, output=b'')
+      if 'readlink' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'  state: OFF\n')
+      return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+    self.mock_container.exec_run = fake_exec
+    node.start_emulator = MagicMock(return_value=True)
+    node.install_chiptool = MagicMock(return_value=True)
+    node.setup_guest_wifi = MagicMock(return_value='10.0.1.5')
+    node.ensure_wifi_network_registered = MagicMock(return_value=True)
+    # Initial start_pty_bridge succeeds; post-WiFi retry #1 succeeds.
+    node.start_pty_bridge = MagicMock(side_effect=[True, True])
+
+    bt_patch_target = (
+        'cirque.capabilities.bluetoothcapability.'
+        'BlueToothCapability.get_or_start_virtual_server'
+    )
+    with patch(bt_patch_target, return_value=None):
+      res = node.run_android_emulator(timeout_sec=10.0, bt_port=23458)
+
+    self.assertEqual(res.get('status'), 'success')
+    self.assertEqual(node.start_pty_bridge.call_count, 2)
+
+  def test_stop_archives_bluetooth_diagnostics_before_killing_emulator(self):
+    """stop() archives pty_bridge.log and dumpsys bluetooth_manager first."""
+    import tempfile
+
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+    cmd_order = []
+
+    def fake_exec(cmd, **kwargs):
+      cmd_str = str(cmd)
+      cmd_order.append(cmd_str)
+      if 'pty_bridge.log' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0, output=b'[pty_bridge] Stats: PTY->TCP: 42\n'
+        )
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
+      return SimpleNamespace(exit_code=0, output=b'')
+
+    self.mock_container.exec_run = fake_exec
+    with tempfile.TemporaryDirectory() as log_dir:
+      with (
+          patch.dict(os.environ, {'DEVICE_LOG_DIR': log_dir}),
+          patch('cirque.nodes.dockernode.DockerNode.stop'),
+      ):
+        node.stop()
+
+      files = sorted(os.listdir(log_dir))
+      pty_logs = [f for f in files if f.endswith('-teardown-pty_bridge.log')]
+      bt_logs = [
+          f for f in files if f.endswith('-teardown-bluetooth_manager.log')
+      ]
+      self.assertEqual(len(pty_logs), 1)
+      self.assertEqual(len(bt_logs), 1)
+      self.assertEqual(
+          os.stat(os.path.join(log_dir, pty_logs[0])).st_mode & 0o777, 0o644
+      )
+      self.assertEqual(
+          os.stat(os.path.join(log_dir, bt_logs[0])).st_mode & 0o777, 0o644
+      )
+
+    pty_idx = next(i for i, c in enumerate(cmd_order) if 'pty_bridge.log' in c)
+    kill_idx = next(i for i, c in enumerate(cmd_order) if 'adb emu kill' in c)
+    self.assertLess(pty_idx, kill_idx)
+    self.assertIn(
+        'timeout 10 adb shell cat /data/local/tmp/pty_bridge.log 2>/dev/null',
+        cmd_order,
+    )
+    self.assertIn(
+        'timeout 15 adb shell dumpsys bluetooth_manager 2>/dev/null',
+        cmd_order,
+    )
+
+  def test_is_bluetooth_state_on_ignores_historical_state_on_when_off(self):
+    """Anchored state check ignores historical STATE_ON lines when OFF."""
+    dumpsys_off_with_history = (
+        'Bluetooth Status\n'
+        '  enabled: false\n'
+        '  state: OFF\n'
+        'BluetoothManagerService history:\n'
+        '  04-14 12:00:01.000 state changed STATE_TURNING_ON -> STATE_ON\n'
+        '  04-14 12:00:05.000 state changed STATE_ON -> STATE_OFF\n'
+    )
+    self.assertFalse(
+        AndroidDockerNode._is_bluetooth_state_on(dumpsys_off_with_history)
+    )
+    self.assertTrue(
+        AndroidDockerNode._is_bluetooth_state_on(
+            'Bluetooth Status\n  enabled: true\n  state: ON\n'
+        )
+    )
+    self.assertTrue(
+        AndroidDockerNode._is_bluetooth_state_on(
+            'Bluetooth Status\n  enabled: true\n  state: STATE_ON\n'
+        )
+    )
+    self.assertFalse(AndroidDockerNode._is_bluetooth_state_on(''))
 
   def test_ui_automator_helper_xml_fixture(self):
     from cirque.nodes.androiddockernode import UiAutomatorHelper
@@ -1601,6 +1873,7 @@ class TestAndroidDockerNode(unittest.TestCase):
     node.start_emulator = MagicMock(return_value=True)
     node.install_chiptool = MagicMock(return_value=True)
     node.start_pty_bridge = MagicMock(return_value=True)
+    node.ensure_pty_bridge_healthy = MagicMock(return_value=True)
     node.setup_guest_wifi = MagicMock(return_value='10.0.1.5')
 
     res = node.run_android_emulator(timeout_sec=10.0, bt_port=23458)
@@ -1642,6 +1915,7 @@ class TestAndroidDockerNode(unittest.TestCase):
     node.start_emulator = MagicMock(return_value=True)
     node.install_chiptool = MagicMock(return_value=True)
     node.start_pty_bridge = MagicMock(return_value=True)
+    node.ensure_pty_bridge_healthy = MagicMock(return_value=True)
     node.setup_guest_wifi = MagicMock(return_value=None)
     res = node.run_android_emulator(timeout_sec=5.0, bt_port=23458)
     self.assertEqual(res.get('status'), 'success')
@@ -2652,6 +2926,7 @@ class TestAndroidDockerNode(unittest.TestCase):
     node.start_emulator = MagicMock(return_value=True)
     node.install_chiptool = MagicMock(return_value=True)
     node.start_pty_bridge = MagicMock(return_value=True)
+    node.ensure_pty_bridge_healthy = MagicMock(return_value=True)
     node.setup_guest_wifi = MagicMock(return_value='10.0.1.20')
     node.ensure_wifi_network_registered = MagicMock(return_value=True)
     res = node.run_android_emulator(timeout_sec=5.0, bt_port=23458)

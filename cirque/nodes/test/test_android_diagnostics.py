@@ -27,8 +27,10 @@ from unittest.mock import patch
 from cirque.nodes.android_diagnostics import _is_adb_device_online
 from cirque.nodes.android_diagnostics import _save_android_coverage_files
 from cirque.nodes.android_diagnostics import _save_android_screen_recordings
+from cirque.nodes.android_diagnostics import CMD_BLUETOOTH_MANAGER_DUMPSYS
 from cirque.nodes.android_diagnostics import CMD_HOST_STATE
 from cirque.nodes.android_diagnostics import CMD_LOGCAT_BOUNDED
+from cirque.nodes.android_diagnostics import CMD_PTY_BRIDGE_LOG
 from cirque.nodes.android_diagnostics import save_android_emulator_diagnostics
 
 
@@ -128,6 +130,12 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     fake_inst.scripted_stream[CMD_LOGCAT_BOUNDED] = (
         b'01-01 00:00:01.000 1 1 D Test: logcat entry\n'
     )
+    fake_inst.scripted_stream[CMD_PTY_BRIDGE_LOG] = (
+        b'[pty_bridge] Connected to Cirque!\n'
+    )
+    fake_inst.scripted_stream[CMD_BLUETOOTH_MANAGER_DUMPSYS] = (
+        b'Bluetooth Status\n  enabled: true\n  state: ON\n'
+    )
     fake_inst.scripted_json['timeout 10 adb devices -l'] = (
         'emulator-5554 device product:sdk_gphone64_x86_64\n'
     )
@@ -152,15 +160,29 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     short_id = '3dc12c79'
     emu_file = f'android_emulator-{timestamp}-{short_id}-emulator.log'
     logcat_file = f'android_emulator-{timestamp}-{short_id}-logcat.log'
+    pty_file = f'android_emulator-{timestamp}-{short_id}-pty_bridge.log'
+    bt_file = f'android_emulator-{timestamp}-{short_id}-bluetooth_manager.log'
     state_file = f'android_emulator-{timestamp}-{short_id}-emulator-state.log'
 
     emu_path = os.path.join(self.test_dir, emu_file)
     logcat_path = os.path.join(self.test_dir, logcat_file)
+    pty_path = os.path.join(self.test_dir, pty_file)
+    bt_path = os.path.join(self.test_dir, bt_file)
     state_path = os.path.join(self.test_dir, state_file)
 
     self.assertTrue(os.path.exists(emu_path), f'Missing {emu_path}')
     self.assertTrue(os.path.exists(logcat_path), f'Missing {logcat_path}')
+    self.assertTrue(os.path.exists(pty_path), f'Missing {pty_path}')
+    self.assertTrue(os.path.exists(bt_path), f'Missing {bt_path}')
     self.assertTrue(os.path.exists(state_path), f'Missing {state_path}')
+
+    with open(pty_path, 'rb') as fp:
+      self.assertEqual(fp.read(), b'[pty_bridge] Connected to Cirque!\n')
+
+    with open(bt_path, 'rb') as fp:
+      self.assertEqual(
+          fp.read(), b'Bluetooth Status\n  enabled: true\n  state: ON\n'
+      )
 
     with open(emu_path, 'rb') as fp:
       self.assertEqual(fp.read(), b'emu log line 1\nemu log line 2\n')
@@ -526,6 +548,14 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
     )
     self.assertFalse(
         os.path.exists(os.path.join(self.test_dir, f'{prefix}-logcat.log'))
+    )
+    self.assertFalse(
+        os.path.exists(os.path.join(self.test_dir, f'{prefix}-pty_bridge.log'))
+    )
+    self.assertFalse(
+        os.path.exists(
+            os.path.join(self.test_dir, f'{prefix}-bluetooth_manager.log')
+        )
     )
 
     cmds = [cmd for _, cmd, _ in fake_inst.executed_cmds]

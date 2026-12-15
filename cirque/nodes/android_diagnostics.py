@@ -45,13 +45,19 @@ from cirque.common.docker_transport import (
 )
 
 __all__ = [
+    'CMD_BLUETOOTH_MANAGER_DUMPSYS',
     'CMD_HOST_STATE',
     'CMD_LOGCAT_BOUNDED',
+    'CMD_PTY_BRIDGE_LOG',
     'save_android_emulator_diagnostics',
 ]
 
 # Command to capture bounded logcat output in threadtime format.
 CMD_LOGCAT_BOUNDED = 'timeout 15 adb logcat -d -v threadtime -t 20000'
+
+# Commands to capture Android Bluetooth pty_bridge and manager diagnostics.
+CMD_PTY_BRIDGE_LOG = 'timeout 10 adb shell cat /data/local/tmp/pty_bridge.log'
+CMD_BLUETOOTH_MANAGER_DUMPSYS = 'timeout 15 adb shell dumpsys bluetooth_manager'
 
 # Command to capture system diagnostic counters and kernel load state.
 CMD_HOST_STATE = (
@@ -611,6 +617,34 @@ def save_android_emulator_diagnostics(
           test_instance.logger.warning(
               'Failed to save logcat for %s: %s', short_id, e
           )
+
+      # 2b. pty_bridge.log and dumpsys bluetooth_manager
+      for suffix, cmd, label in (
+          ('pty_bridge.log', CMD_PTY_BRIDGE_LOG, 'pty_bridge log'),
+          (
+              'bluetooth_manager.log',
+              CMD_BLUETOOTH_MANAGER_DUMPSYS,
+              'dumpsys bluetooth_manager',
+          ),
+      ):
+        bt_file = f'{dev_type}-{timestamp}-{short_id}-{suffix}'
+        bt_path = os.path.join(log_dir, bt_file)
+        try:
+          content = _fetch_file_content(test_instance, dev_id, cmd)
+          with open(bt_path, 'wb') as fp:
+            fp.write(content)
+          if hasattr(test_instance, 'logger') and test_instance.logger:
+            test_instance.logger.info(
+                'Saved Android %s (%d bytes) to %s',
+                label,
+                len(content),
+                bt_path,
+            )
+        except Exception as e:  # pylint: disable=broad-except
+          if hasattr(test_instance, 'logger') and test_instance.logger:
+            test_instance.logger.warning(
+                'Failed to save %s for %s: %s', label, short_id, e
+            )
 
     # 3. emulator-state.log: adb devices, system stats, getprop facts
     state_file = f'{dev_type}-{timestamp}-{short_id}-emulator-state.log'
