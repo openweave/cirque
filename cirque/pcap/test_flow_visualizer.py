@@ -365,6 +365,68 @@ class SequenceDiagramTest(FlowVisualizerTestBase):
     self.assertEqual(stages['connect_wifi'], 'WIFI_PROVISIONED')
     self.assertEqual(stages['connect_thread'], 'THREAD_PROVISIONED')
 
+  def test_connect_network_commissioning_step_overrides_prior_add_network(self):
+    def cmd(event_id, ts, command, step=None, stage='CLUSTER_CONTROL'):
+      extra = {'matter_command': command}
+      if step is not None:
+        extra['commissioning_step'] = step
+      return _event(event_id, ts, layer='MATTER', stage=stage, **extra)
+
+    events = [
+        cmd('add_thread', 10.0, 'AddOrUpdateThreadNetwork'),
+        cmd(
+            'ctl_wifi',
+            11.0,
+            'ConnectNetwork',
+            step='WiFiNetworkEnable',
+            stage='WIFI_PROVISIONED',
+        ),
+        cmd('dmg_wifi', 11.1, 'ConnectNetwork'),
+        cmd('add_wifi', 20.0, 'AddOrUpdateWiFiNetwork'),
+        cmd(
+            'ctl_thread',
+            21.0,
+            'ConnectNetwork',
+            step='ThreadNetworkEnable',
+            stage='THREAD_PROVISIONED',
+        ),
+        cmd('dmg_thread', 21.1, 'ConnectNetwork'),
+    ]
+    merged = fv.merge_and_sort_flow_events(events, [])
+    stages = {ev.event_id: ev.stage for ev in merged}
+    self.assertEqual(stages['ctl_wifi'], 'WIFI_PROVISIONED')
+    self.assertEqual(stages['dmg_wifi'], 'WIFI_PROVISIONED')
+    self.assertEqual(stages['ctl_thread'], 'THREAD_PROVISIONED')
+    self.assertEqual(stages['dmg_thread'], 'THREAD_PROVISIONED')
+
+  def test_matter_command_stage_honors_commissioning_step(self):
+    self.assertEqual(
+        fv.matter_command_stage(
+            'ConnectNetwork', commissioning_step='WiFiNetworkEnable'
+        ),
+        'WIFI_PROVISIONED',
+    )
+    self.assertEqual(
+        fv.matter_command_stage(
+            'ConnectNetwork', commissioning_step='ThreadNetworkEnable'
+        ),
+        'THREAD_PROVISIONED',
+    )
+    self.assertEqual(
+        fv.matter_command_stage(
+            'ConnectNetwork', current_stage='WIFI_PROVISIONED'
+        ),
+        'WIFI_PROVISIONED',
+    )
+    self.assertEqual(
+        fv.matter_command_stage('ArmFailSafe'),
+        'FAILSAFE_ARMED',
+    )
+    self.assertEqual(
+        fv.matter_command_stage('OnOff'),
+        'CLUSTER_CONTROL',
+    )
+
   def test_evidence_tiers_have_legend_and_arrow_styles(self):
     out = os.path.join(self.temp_dir, 'studio.html')
     fv.generate_flow_html([_event('hci', 1.0, pcap_file='bt_hci_hci0.pcap')],

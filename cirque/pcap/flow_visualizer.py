@@ -1194,7 +1194,7 @@ _ATT_VALUE_OPCODES = (0x1B, 0x1D)  # Handle Value Notification / Indication
 _BTP_HANDSHAKE_PREFIX = b'\x65\x6c'
 _LE_ADV_ACCESS_ADDRESS = 0x8E89BED6
 # Commissioning stage of each decrypted commissioning command.
-_MATTER_COMMAND_STAGES = {
+MATTER_COMMAND_STAGES = {
     'ArmFailSafe': 'FAILSAFE_ARMED',
     'SetRegulatoryConfig': 'FAILSAFE_ARMED',
     'AddOrUpdateWiFiNetwork': 'WIFI_PROVISIONED',
@@ -1207,6 +1207,26 @@ _MATTER_COMMAND_STAGES = {
     'AddTrustedRootCertificate': 'OPERATIONAL_CERT_ISSUED',
     'CommissioningComplete': 'CASE_CONNECT',
 }
+_MATTER_COMMAND_STAGES = MATTER_COMMAND_STAGES
+_PROVISIONED_STAGES = ('WIFI_PROVISIONED', 'THREAD_PROVISIONED')
+_CONNECT_STEP_STAGES = {
+    'WiFiNetworkEnable': 'WIFI_PROVISIONED',
+    'ThreadNetworkEnable': 'THREAD_PROVISIONED',
+}
+
+
+def matter_command_stage(
+    command: str,
+    commissioning_step: Optional[str] = None,
+    current_stage: Optional[str] = None,
+) -> str:
+  """Returns the commissioning stage for a Matter command."""
+  if command == 'ConnectNetwork':
+    if commissioning_step in _CONNECT_STEP_STAGES:
+      return _CONNECT_STEP_STAGES[commissioning_step]
+    if current_stage in _PROVISIONED_STAGES:
+      return current_stage
+  return MATTER_COMMAND_STAGES.get(command, 'CLUSTER_CONTROL')
 
 
 def _l2cap_att(
@@ -1352,8 +1372,9 @@ def _matter_wire_stage(desc: Dict[str, Any], details: Dict[str, Any]) -> str:
       return 'PASE_HANDSHAKE'
     if 'Sigma' in name:
       return 'CASE_CONNECT'
-  return _MATTER_COMMAND_STAGES.get(
-      details.get('matter_command', ''), 'CLUSTER_CONTROL'
+  return matter_command_stage(
+      details.get('matter_command', ''),
+      commissioning_step=details.get('commissioning_step'),
   )
 
 
@@ -2449,11 +2470,17 @@ def _stage_connect_network_by_added_network(events: List[FlowEvent]) -> None:
   """Re-stages ConnectNetwork events; `events` must be in timestamp order."""
   last_stage = None
   for ev in events:
-    command = (ev.details or {}).get('matter_command', '')
+    details = ev.details or {}
+    command = details.get('matter_command', '')
     if command in _ADD_NETWORK_STAGES:
       last_stage = _ADD_NETWORK_STAGES[command]
-    elif command == 'ConnectNetwork' and last_stage:
-      ev.stage = last_stage
+    elif command == 'ConnectNetwork':
+      step = details.get('commissioning_step')
+      if step in _CONNECT_STEP_STAGES:
+        last_stage = _CONNECT_STEP_STAGES[step]
+        ev.stage = last_stage
+      elif last_stage:
+        ev.stage = last_stage
 
 
 # Copies of one frame in several captures (medium, AP and per-station taps)
