@@ -372,6 +372,28 @@ class TestPcapCapability(unittest.TestCase):
       os.umask(old_umask)
     self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
 
+  def test_pcap_writer_enforces_0o644_under_restrictive_umask(self):
+    """Verifies PcapWriter enforces 0o644 even under umask 0o077."""
+    pcap_path = os.path.join(self.temp_dir, 'capture_umask_077.pcap')
+    old_umask = os.umask(0o077)
+    try:
+      writer = PcapWriter(pcap_path, dlt=DLT_EN10MB)
+      try:
+        self.assertEqual(os.stat(pcap_path).st_mode & 0o777, 0o644)
+      finally:
+        writer.close()
+
+      # Overwriting a pre-existing 0o600 capture file restores 0o644.
+      os.chmod(pcap_path, 0o600)
+      self.assertEqual(os.stat(pcap_path).st_mode & 0o777, 0o600)
+      writer2 = PcapWriter(pcap_path, dlt=DLT_EN10MB)
+      try:
+        self.assertEqual(os.stat(pcap_path).st_mode & 0o777, 0o644)
+      finally:
+        writer2.close()
+    finally:
+      os.umask(old_umask)
+
   def test_ble_crc24_known_vector(self):
     """Verifies BLE CRC-24 calculation against reference spec derivation.
 

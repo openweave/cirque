@@ -1543,6 +1543,13 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
         return SimpleNamespace(exit_code=0, output=b'uid=0(root)\n')
       if 'readlink' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'/dev/pts/0\n')
+      if 'pidof pty_bridge' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'123\n')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'Bluetooth Status\n  enabled: true\n  state: ON\n',
+        )
       if 'ps -ef' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'root 123 1 pty_bridge\n')
       return SimpleNamespace(exit_code=0, output=b'ok\n')

@@ -553,6 +553,7 @@ class PcapWriter:
       open_flags |= os.O_NOFOLLOW
     fd = os.open(self.filepath, open_flags, 0o644)
     try:
+      os.fchmod(fd, 0o644)
       self._file = os.fdopen(fd, 'wb')
     except Exception:
       os.close(fd)

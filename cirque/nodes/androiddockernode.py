@@ -69,6 +69,9 @@ EMULATOR_RADIO_FEATURE_FLAGS = (
 PTY_BRIDGE_BIND_TIMEOUT_SEC = 10.0
 PTY_BRIDGE_BIND_POLL_SEC = 0.5
 PTY_BRIDGE_BIND_ROUNDS = 2
+BT_STATE_ON_TIMEOUT_SEC = 15.0
+BT_STATE_ON_POLL_SEC = 0.5
+PTY_BRIDGE_POST_WIFI_RETRIES = 2
 
 # Explicit intent handled by CHIPToolActivity.onCommissionBleWifiIntent. It
 # opens DeviceProvisioningFragment directly with the Wi-Fi credentials, so
@@ -756,6 +759,17 @@ class AndroidDockerNode(DockerNode):
       self.ensure_wifi_network_registered(
           'wlan0', expected_ip=target_ip, timeout_sec=25.0
       )
+      bridge_ok = self.ensure_pty_bridge_healthy(
+          bt_port=bt_port,
+          host_ip=host_ip,
+          bind_id='android_hci0',
+          max_retries=PTY_BRIDGE_POST_WIFI_RETRIES,
+      )
+      if not bridge_ok:
+        return {
+            'status': 'failed',
+            'error': 'pty_bridge unhealthy after wifi setup',
+        }
 
     return {
         'status': 'success',
@@ -1398,28 +1412,58 @@ class AndroidDockerNode(DockerNode):
       pts_verified, rl_out = self._launch_pty_bridge_until_pty(run_cmd)
       if not pts_verified:
         logging.error('/dev/bluetooth0 does not point to a PTY: %s', rl_out)
+        self.archive_bluetooth_diagnostics(reason='pty_bridge_launch_failed')
         return False
       self._restart_bluetooth_hal_onto_pty()
+
+      last_round = bind_round == PTY_BRIDGE_BIND_ROUNDS
+      bt_server = BlueToothCapability.get_or_start_virtual_server()
+
+      if not self._is_pty_bridge_alive():
+        (logging.error if last_round else logging.warning)(
+            'pty_bridge exited during Bluetooth HAL restart '
+            '(pty_bridge round %d of %d%s)%s',
+            bind_round,
+            PTY_BRIDGE_BIND_ROUNDS,
+            '' if last_round else ', relaunching the bridge',
+            self._pty_bridge_diagnostics(bt_server, bt_port, target_host),
+        )
+        continue
 
       # Verify: the Virtual Bluetooth Server has <bind_id> bound. The HAL
       # already talks to *a* controller at this point, but only the BIND
       # handshake makes it the named one that the test topology drives.
-      bt_server = BlueToothCapability.get_or_start_virtual_server()
-      if bt_server is None or self._wait_for_controller_bound(
+      if bt_server is not None and not self._wait_for_controller_bound(
           bt_server, bind_id
       ):
+        (logging.error if last_round else logging.warning)(
+            'Virtual Bluetooth Server does not have controller %s bound '
+            '(pty_bridge round %d of %d%s)%s',
+            bind_id,
+            bind_round,
+            PTY_BRIDGE_BIND_ROUNDS,
+            '' if last_round else ', relaunching the bridge',
+            self._pty_bridge_diagnostics(bt_server, bt_port, target_host),
+        )
+        continue
+
+      # Verify: Android Bluetooth reaches STATE_ON while pty_bridge stays alive.
+      bt_on, bt_dumpsys = self._wait_for_bluetooth_state_on()
+      if bt_on and self._is_pty_bridge_alive():
         break
-      last_round = bind_round == PTY_BRIDGE_BIND_ROUNDS
+      bt_summary = '\n'.join(bt_dumpsys.splitlines()[:12]) or '<empty>'
       (logging.error if last_round else logging.warning)(
-          'Virtual Bluetooth Server does not have controller %s bound '
-          '(pty_bridge round %d of %d%s)%s',
-          bind_id,
+          'Bluetooth did not reach STATE_ON with live pty_bridge '
+          '(pty_bridge round %d of %d%s)%s\n  dumpsys bluetooth_manager '
+          '(head):\n%s',
           bind_round,
           PTY_BRIDGE_BIND_ROUNDS,
           '' if last_round else ', relaunching the bridge',
           self._pty_bridge_diagnostics(bt_server, bt_port, target_host),
+          bt_summary,
       )
     else:
+      self.archive_bluetooth_diagnostics(reason='pty_bridge_init_failed')
       return False
 
     self.dismiss_system_dialogs()
@@ -1594,6 +1638,161 @@ class AndroidDockerNode(DockerNode):
             or '<empty>'
         )
     )
+
+  def _is_pty_bridge_alive(self) -> bool:
+    """Returns True when pty_bridge is running and /dev/bluetooth0 is a PTY."""
+    if self.container is None:
+      return False
+    pid_out = self._adb_text('timeout 10 adb shell pidof pty_bridge')
+    if not any(tok.isdigit() for tok in pid_out.split()):
+      return False
+    rl_out = self._adb_text('timeout 10 adb shell readlink /dev/bluetooth0')
+    return 'pts' in rl_out
+
+  def _get_bluetooth_manager_dumpsys(self) -> str:
+    """Captures `dumpsys bluetooth_manager` from the Android guest."""
+    if self.container is None:
+      return ''
+    return self._adb_text(
+        'timeout 15 adb shell dumpsys bluetooth_manager 2>/dev/null'
+    )
+
+  @staticmethod
+  def _is_bluetooth_state_on(dumpsys_output: str) -> bool:
+    """Returns True when `dumpsys bluetooth_manager` reports STATE_ON."""
+    if not dumpsys_output:
+      return False
+    return bool(
+        re.search(
+            r'^\s*state:\s*(?:STATE_)?ON\b', dumpsys_output, re.MULTILINE
+        )
+    )
+
+  def _wait_for_bluetooth_state_on(
+      self,
+      timeout_sec: float = BT_STATE_ON_TIMEOUT_SEC,
+      poll_sec: float = BT_STATE_ON_POLL_SEC,
+  ) -> Tuple[bool, str]:
+    """Polls until Android Bluetooth reaches STATE_ON or pty_bridge exits."""
+    attempts = max(1, int(timeout_sec / max(poll_sec, 0.05)))
+    dumpsys_out = ''
+    for attempt in range(attempts):
+      if not self._is_pty_bridge_alive():
+        return False, dumpsys_out
+      dumpsys_out = self._get_bluetooth_manager_dumpsys()
+      if self._is_bluetooth_state_on(dumpsys_out):
+        return True, dumpsys_out
+      if attempt == attempts // 2 and self.container is not None:
+        self.container.exec_run(
+            'adb shell "cmd bluetooth_manager enable 2>/dev/null || true; '
+            'svc bluetooth enable 2>/dev/null || true"'
+        )
+      if attempt + 1 < attempts:
+        time.sleep(poll_sec)
+    return False, dumpsys_out
+
+  def ensure_pty_bridge_healthy(
+      self,
+      bt_port: int,
+      host_ip: str = '10.0.2.2',
+      bind_id: str = 'android_hci0',
+      max_retries: int = PTY_BRIDGE_POST_WIFI_RETRIES,
+  ) -> bool:
+    """Verifies pty_bridge and Bluetooth STATE_ON, restarting if needed."""
+    if self.container is None:
+      return False
+    from cirque.capabilities.bluetoothcapability import BlueToothCapability
+
+    bt_server = BlueToothCapability.get_or_start_virtual_server()
+    controller_ok = (
+        bt_server is None or bt_server.get_controller(bind_id) is not None
+    )
+    if (
+        self._is_pty_bridge_alive()
+        and controller_ok
+        and self._is_bluetooth_state_on(self._get_bluetooth_manager_dumpsys())
+    ):
+      return True
+
+    for retry in range(1, max(1, max_retries) + 1):
+      logging.warning(
+          'pty_bridge or Bluetooth STATE_ON degraded after setup; '
+          'restarting pty_bridge (retry %d/%d)',
+          retry,
+          max(1, max_retries),
+      )
+      if self.start_pty_bridge(
+          bt_port=bt_port, host_ip=host_ip, bind_id=bind_id
+      ):
+        return True
+    self.archive_bluetooth_diagnostics(reason='post_wifi_pty_bridge_failed')
+    return False
+
+  def archive_bluetooth_diagnostics(
+      self,
+      log_dir: Optional[str] = None,
+      reason: str = 'teardown',
+  ) -> Dict[str, str]:
+    """Archives /data/local/tmp/pty_bridge.log and dumpsys bluetooth_manager.
+
+    Files are written into `log_dir` (defaulting to `DEVICE_LOG_DIR`) with
+    mode 0o644 and O_NOFOLLOW so non-root CI artifact collectors can read them.
+    """
+    target_dir = log_dir or os.environ.get('DEVICE_LOG_DIR')
+    if not target_dir or self.container is None:
+      return {}
+    try:
+      os.makedirs(target_dir, exist_ok=True)
+    except OSError as exc:
+      logging.warning(
+          'Failed to create DEVICE_LOG_DIR %s for BT diagnostics: %s',
+          target_dir,
+          exc,
+      )
+      return {}
+
+    raw_id = str(getattr(self, 'id', '') or 'node')[:8]
+    safe_id = re.sub(r'[^A-Za-z0-9._-]', '_', raw_id) or 'node'
+    safe_reason = re.sub(r'[^A-Za-z0-9._-]', '_', reason or 'teardown')
+    prefix = f'android_emulator-{int(time.time())}-{safe_id}-{safe_reason}'
+
+    artifacts = [
+        (
+            'pty_bridge_log',
+            f'{prefix}-pty_bridge.log',
+            'timeout 10 adb shell cat /data/local/tmp/pty_bridge.log'
+            ' 2>/dev/null',
+        ),
+        (
+            'bluetooth_manager',
+            f'{prefix}-bluetooth_manager.log',
+            'timeout 15 adb shell dumpsys bluetooth_manager 2>/dev/null',
+        ),
+    ]
+    saved: Dict[str, str] = {}
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, 'O_NOFOLLOW'):
+      open_flags |= os.O_NOFOLLOW
+
+    for key, filename, cmd in artifacts:
+      out_path = os.path.join(target_dir, filename)
+      try:
+        content = self._adb_text(cmd)
+        fd = os.open(out_path, open_flags, 0o644)
+        try:
+          os.fchmod(fd, 0o644)
+          fp = os.fdopen(fd, 'wb')
+        except Exception:
+          os.close(fd)
+          raise
+        with fp:
+          fp.write((content + '\n').encode('utf-8') if content else b'')
+        saved[key] = out_path
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        logging.warning(
+            'Failed to archive %s to %s: %s', key, out_path, exc
+        )
+    return saved
 
   def get_wifi_station_id(self) -> str:
     """Returns associated WiFiCapability station_id if present, else self.id."""
@@ -3228,8 +3427,14 @@ class AndroidDockerNode(DockerNode):
     self._clean_avd_locks_and_runtime()
 
   def stop(self) -> None:
-    """Stops container, cleaning emulator runtime locks before shutdown."""
+    """Stops container, archiving diagnostics and cleaning emulator locks."""
     if hasattr(self, 'container') and self.container:
+      try:
+        self.archive_bluetooth_diagnostics(reason='teardown')
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.debug(
+            'Bluetooth diagnostics archive on stop encountered error: %s', e
+        )
       try:
         self.stop_emulator()
       except Exception as e:  # pylint: disable=broad-exception-caught
