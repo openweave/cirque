@@ -25,6 +25,7 @@ and never leaked across the AP bridge.
 import argparse
 import collections
 import contextlib
+from dataclasses import dataclass
 import json
 import logging
 import queue
@@ -56,6 +57,16 @@ _CONTAINER_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
 
 MAX_RECEIVED_FRAMES = 1024
 MAX_RX_QUEUE_SIZE = 1024
+
+
+@dataclass(frozen=True)
+class BridgeStationRegistration:
+  """Typed result returned by `VirtualApL2Bridge.register_bridge_station()`."""
+
+  station_id: str
+  mac_addr: str = ''
+  state: str = ''
+  is_ap_bridge: bool = True
 
 
 def is_eapol_frame(frame: bytes) -> bool:
@@ -259,6 +270,49 @@ def _build_container_br0_tap_agent_script(
           return bytes(buf)
 
 
+      def _forward_tun_to_tcp(tun_fd, tcp_sock):
+          try:
+              frame = os.read(tun_fd, 65535)
+          except BlockingIOError:
+              return
+          if len(frame) < 14 or len(frame) > 65535 or _is_eapol(frame):
+              return
+          tcp_sock.sendall(struct.pack('!H', len(frame)) + frame)
+
+
+      def _forward_tcp_to_tun(tun_fd, tcp_sock):
+          hdr = _recv_exact(tcp_sock, 2)
+          if not hdr:
+              raise ConnectionError('EOF')
+          flen = struct.unpack('!H', hdr)[0]
+          if flen == 0:
+              return
+          frame = _recv_exact(tcp_sock, flen)
+          if not frame:
+              raise ConnectionError('EOF')
+          if len(frame) < 14 or _is_eapol(frame):
+              return
+          try:
+              os.write(tun_fd, frame)
+          except BlockingIOError:
+              return
+
+
+      def _run_bridge_session(tun_fd, hello):
+          with socket.create_connection(
+              (VWIFI_HOST, DATA_PORT), timeout=3.0
+          ) as tcp_sock:
+              tcp_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+              tcp_sock.sendall(hello)
+              tcp_sock.settimeout(1.0)
+              while not _stop_requested:
+                  rlist, _, _ = select.select([tun_fd, tcp_sock], [], [], 0.5)
+                  if tun_fd in rlist:
+                      _forward_tun_to_tcp(tun_fd, tcp_sock)
+                  if tcp_sock in rlist:
+                      _forward_tcp_to_tun(tun_fd, tcp_sock)
+
+
       def main():
           signal.signal(signal.SIGTERM, _handle_sig)
           signal.signal(signal.SIGINT, _handle_sig)
@@ -279,48 +333,7 @@ def _build_container_br0_tap_agent_script(
                   hello = struct.pack('!H', len(sid_bytes)) + sid_bytes
                   while not _stop_requested:
                       try:
-                          with socket.create_connection(
-                              (VWIFI_HOST, DATA_PORT), timeout=3.0
-                          ) as tcp_sock:
-                              tcp_sock.setsockopt(
-                                  socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
-                              )
-                              tcp_sock.sendall(hello)
-                              tcp_sock.settimeout(1.0)
-                              while not _stop_requested:
-                                  rlist, _, _ = select.select(
-                                      [tun_fd, tcp_sock], [], [], 0.5
-                                  )
-                                  if tun_fd in rlist:
-                                      try:
-                                          frame = os.read(tun_fd, 65535)
-                                      except BlockingIOError:
-                                          frame = b''
-                                      if (
-                                          len(frame) >= 14
-                                          and len(frame) <= 65535
-                                          and not _is_eapol(frame)
-                                      ):
-                                          tcp_sock.sendall(
-                                              struct.pack('!H', len(frame))
-                                              + frame
-                                          )
-                                  if tcp_sock in rlist:
-                                      hdr = _recv_exact(tcp_sock, 2)
-                                      if not hdr:
-                                          raise ConnectionError('EOF')
-                                      flen = struct.unpack('!H', hdr)[0]
-                                      if flen == 0:
-                                          continue
-                                      frame = _recv_exact(tcp_sock, flen)
-                                      if not frame:
-                                          raise ConnectionError('EOF')
-                                      if len(frame) < 14 or _is_eapol(frame):
-                                          continue
-                                      try:
-                                          os.write(tun_fd, frame)
-                                      except BlockingIOError:
-                                          continue
+                          _run_bridge_session(tun_fd, hello)
                       except Exception as exc:
                           if _stop_requested:
                               break
@@ -425,7 +438,7 @@ class VirtualApL2Bridge:
         raise RuntimeError('VirtualWiFiServer control socket returned EOF.')
       return json.loads(resp_line)
 
-  def register_bridge_station(self) -> Dict[str, Any]:
+  def register_bridge_station(self) -> BridgeStationRegistration:
     """Registers `self.station_id` with `is_ap_bridge=True` via control RPC."""
     req: Dict[str, Any] = {
         'cmd': 'register_station',
@@ -439,7 +452,13 @@ class VirtualApL2Bridge:
       raise RuntimeError(
           f'Failed to register AP bridge station {self.station_id!r}: {resp!r}'
       )
-    return resp
+    station_info = resp.get('station') or {}
+    return BridgeStationRegistration(
+        station_id=str(station_info.get('station_id', self.station_id)),
+        mac_addr=str(station_info.get('mac_addr', self.mac_addr or '')),
+        state=str(station_info.get('state', '')),
+        is_ap_bridge=bool(station_info.get('is_ap_bridge', True)),
+    )
 
   def _docker_exec(
       self,
@@ -574,11 +593,9 @@ class VirtualApL2Bridge:
           self._data_sock = None
         raise
 
-  def send_frame(self, frame: bytes, *, filter_eapol: bool = True) -> bool:
-    """Sends an L2 Ethernet frame from the AP bridge stream to data_port."""
+  def send_raw_frame(self, frame: bytes) -> bool:
+    """Sends a raw L2 Ethernet frame from the AP bridge stream to data_port."""
     if len(frame) < 14 or len(frame) > 65535:
-      return False
-    if filter_eapol and is_eapol_frame(frame):
       return False
     with self._lock:
       sock = self._data_sock
@@ -587,6 +604,12 @@ class VirtualApL2Bridge:
     with self._tx_lock:
       sock.sendall(struct.pack('!H', len(frame)) + frame)
     return True
+
+  def send_frame(self, frame: bytes) -> bool:
+    """Sends a non-EAPOL L2 Ethernet frame from the AP bridge stream."""
+    if is_eapol_frame(frame):
+      return False
+    return self.send_raw_frame(frame)
 
   def recv_frame(self, timeout: float = 1.0) -> Optional[bytes]:
     """Waits up to `timeout` seconds for the next non-EAPOL frame."""

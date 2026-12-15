@@ -530,6 +530,34 @@ class TestWpaDbusDaemonSaveConfigAndErrorGuard(unittest.TestCase):
     finally:
       server.stop()
 
+  def test_wait_for_bus_name_owner_retries_glib_and_oserror_propagates_other(
+      self,
+  ):
+    """Retries transient GLib.Error/OSError; propagates unexpected errors."""
+    mock_conn = mock.MagicMock()
+    mock_conn.call_sync.side_effect = [
+        GLib.Error('bus not ready'),
+        OSError('transient socket error'),
+        GLib.Variant('(b)', (True,)),
+    ]
+    with mock.patch.object(wpa_dbus_daemon.time, 'sleep'):
+      self.assertTrue(
+          wpa_dbus_daemon._wait_for_bus_name_owner(
+              mock_conn, 'fi.w1.wpa_supplicant1', timeout_s=1.0
+          )
+      )
+    self.assertEqual(mock_conn.call_sync.call_count, 3)
+
+    bad_conn = mock.MagicMock()
+    bad_conn.call_sync.side_effect = RuntimeError('unexpected programming bug')
+    with (
+        mock.patch.object(wpa_dbus_daemon.time, 'sleep'),
+        self.assertRaisesRegex(RuntimeError, 'unexpected programming bug'),
+    ):
+      wpa_dbus_daemon._wait_for_bus_name_owner(
+          bad_conn, 'fi.w1.wpa_supplicant1', timeout_s=1.0
+      )
+
 
 if __name__ == '__main__':
   unittest.main()

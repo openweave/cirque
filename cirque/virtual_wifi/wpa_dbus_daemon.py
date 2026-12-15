@@ -2388,7 +2388,7 @@ def _wait_for_bus_name_owner(
       )
       if res is not None and bool(res.unpack()[0]):
         return True
-    except Exception as exc:  # pylint: disable=broad-exception-caught
+    except (getattr(GLib, 'Error', OSError), OSError) as exc:
       logger.debug('NameHasOwner(%s) check failed: %s', bus_name, exc)
     time.sleep(0.05)
   return False

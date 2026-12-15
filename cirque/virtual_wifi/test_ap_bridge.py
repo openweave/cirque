@@ -21,7 +21,6 @@ import struct
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from unittest import mock
 
@@ -47,6 +46,23 @@ def _recv_frame(sock: socket.socket) -> bytes:
   hdr = _recv_exact(sock, 2)
   flen = struct.unpack('!H', hdr)[0]
   return _recv_exact(sock, flen)
+
+
+class _NotifyingDataClients(dict):
+  """Dict subclass notifying waiters when a station_id registers."""
+
+  def __init__(self):
+    super().__init__()
+    self._cond = threading.Condition()
+
+  def __setitem__(self, key, value):
+    with self._cond:
+      super().__setitem__(key, value)
+      self._cond.notify_all()
+
+  def wait_for_key(self, key: str, timeout: float = 2.0) -> bool:
+    with self._cond:
+      return self._cond.wait_for(lambda: key in self, timeout=timeout)
 
 
 class TestApBridgeServerAndManager(unittest.TestCase):
@@ -308,6 +324,8 @@ class TestVirtualApL2Bridge(unittest.TestCase):
   def setUp(self):
     super().setUp()
     self.server = vwifi_server.VirtualWiFiServer(host='127.0.0.1')
+    self._data_clients = _NotifyingDataClients()
+    self.server._data_clients = self._data_clients
     self.server.start()
     self.server.register_ap('AndroidWifi', '', ap_id='ap0')
 
@@ -326,12 +344,11 @@ class TestVirtualApL2Bridge(unittest.TestCase):
     sid_bytes = station_id.encode('utf-8')
     sock.sendall(struct.pack('!H', len(sid_bytes)) + sid_bytes)
 
-    # Wait briefly for server _handle_data_client to register socket.
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-      if station_id in self.server._data_clients:
-        break
-      time.sleep(0.01)
+    # Wait deterministically for server _handle_data_client to register socket.
+    self.assertTrue(
+        self._data_clients.wait_for_key(station_id, timeout=2.0),
+        f'Timed out waiting for {station_id} registration in _data_clients',
+    )
 
     # Complete genuine WPA2 4-way handshake with PSK='' for AndroidWifi.
     sent_frames = []
@@ -379,12 +396,11 @@ class TestVirtualApL2Bridge(unittest.TestCase):
       self.assertTrue(bridge_st.is_ap_bridge)
       self.assertEqual(bridge_st.state, 'completed')
 
-      # Wait until bridge socket is registered on server.
-      deadline = time.monotonic() + 2.0
-      while time.monotonic() < deadline:
-        if 'virtual_ap_br0' in self.server._data_clients:
-          break
-        time.sleep(0.01)
+      # Wait deterministically until bridge socket is registered on server.
+      self.assertTrue(
+          self._data_clients.wait_for_key('virtual_ap_br0', timeout=2.0),
+          'Timed out waiting for virtual_ap_br0 registration in _data_clients',
+      )
 
       # Station -> AP bridge broadcast ARP.
       sta_mac = b'\x02\x00\x00\x00\x04\x01'
@@ -412,6 +428,9 @@ class TestVirtualApL2Bridge(unittest.TestCase):
       self.assertFalse(bridge.send_frame(b'\x00' * 10))
       self.assertFalse(bridge.send_frame(eapol_pkt))
       self.assertFalse(bridge.send_frame(vlan_eapol))
+      self.assertFalse(bridge.send_raw_frame(b'\x00' * 10))
+      # send_raw_frame bypasses client-side EAPOL filter (server still drops).
+      self.assertTrue(bridge.send_raw_frame(eapol_pkt))
       sta_sock.sendall(struct.pack('!H', len(eapol_pkt)) + eapol_pkt)
       self.assertIsNone(bridge.recv_frame(timeout=0.2))
     finally:
@@ -426,7 +445,19 @@ class TestVirtualApL2Bridge(unittest.TestCase):
         tap_iface='vwifi_tap0',
         bridge_iface='br0',
     )
-    ast.parse(script)
+    tree = ast.parse(script)
+    func_names = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+    }
+    self.assertTrue(
+        {
+            '_forward_tun_to_tcp',
+            '_forward_tcp_to_tun',
+            '_run_bridge_session',
+        }.issubset(func_names)
+    )
     self.assertIn('/dev/net/tun', script)
     self.assertIn('IFF_TAP | IFF_NO_PI', script)
     self.assertIn('brctl addif', script)
@@ -516,6 +547,25 @@ class TestVirtualApL2Bridge(unittest.TestCase):
       )
     with self.assertRaises(RuntimeError):
       ap_bridge.VirtualApL2Bridge(data_port=1234).send_frame(b'\x00' * 20)
+    with self.assertRaises(RuntimeError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234).send_raw_frame(b'\x00' * 20)
+
+    # Verify register_bridge_station returns a frozen BridgeStationRegistration.
+    reg_bridge = ap_bridge.VirtualApL2Bridge(
+        vwifi_host='127.0.0.1',
+        control_port=self.server.control_port,
+        data_port=self.server.data_port,
+        station_id='typed_ap_br0',
+        mac_addr='02:aa:bb:cc:dd:99',
+    )
+    reg = reg_bridge.register_bridge_station()
+    self.assertIsInstance(reg, ap_bridge.BridgeStationRegistration)
+    self.assertEqual(reg.station_id, 'typed_ap_br0')
+    self.assertEqual(reg.mac_addr, '02:aa:bb:cc:dd:99')
+    self.assertEqual(reg.state, 'completed')
+    self.assertTrue(reg.is_ap_bridge)
+    with self.assertRaises(AttributeError):
+      reg.station_id = 'mutated'  # type: ignore[misc]
 
     with self.assertRaises(ValueError):
       ap_bridge.VirtualApL2Bridge(data_port=1234, ap_container='-badcontainer')
