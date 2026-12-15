@@ -3065,6 +3065,24 @@ class TestAndroidDockerNode(unittest.TestCase):
     self.assertEqual(res_bare_ok['status'], 'success')
     self.assertEqual(res_bare_ok['commissioned_node_id'], 1)
 
+    # Non-zero error code on onCommissioningComplete -> must fail with None
+    raw_nonzero_cb = 'D CHIP: onCommissioningComplete for nodeId 1: 50\n'
+    self.mock_container.exec_run = make_grep_exec(raw_nonzero_cb)
+    res_nonzero_cb = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_nonzero_cb['status'], 'failed')
+    self.assertIsNone(res_nonzero_cb['commissioned_node_id'])
+
+    # Benign CHIP Error 0x0000006C followed by onCommissioningComplete : 0
+    raw_benign_with_cb = (
+        'E CHIP: [DL] GetClock_RealTimeMS() failed: '
+        'CHIP Error 0x0000006C: Unsupported CHIP Feature\n'
+        'D CHIP: onCommissioningComplete for nodeId 1: 0\n'
+    )
+    self.mock_container.exec_run = make_grep_exec(raw_benign_with_cb)
+    res_benign_cb = node._wait_for_chiptool_commissioning(timeout_sec=1.0)
+    self.assertEqual(res_benign_cb['status'], 'success')
+    self.assertEqual(res_benign_cb['commissioned_node_id'], 1)
+
   def test_identifier_validation_and_shell_safety(self):
     """Validates structured identifiers and shell quoting across helpers."""
     # __init__ rejects malformed identifiers
