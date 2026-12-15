@@ -18,6 +18,7 @@ import re
 from cirque.capabilities.basecapability import BaseCapability
 from cirque.capabilities.pcapcapability import PcapCapability
 from cirque.common.cirquelog import CirqueLog
+from cirque.common.container_runtime import use_privileged_containers
 from cirque.connectivity.threadsimpipe import ThreadSimPipe
 from cirque.pcap.thread_keys import (
     DEFAULT_OT_DATASET_TLVS_HEX,
@@ -60,21 +61,22 @@ class ThreadCapability(BaseCapability):
     return 'Thread'
 
   def get_docker_run_args(self, dockernode):
-    return {
-        'devices': [
-            '{}:/dev/ttyUSB0'.format(self.thread_endpoint.pipe_path_for_user)
-        ],
+    args = {
+        'devices': ['/dev/net/tun:/dev/net/tun'],
         'volumes': [
             '{}:/dev/ttyUSB0'.format(self.thread_endpoint.pipe_path_for_user)
         ],
+        'cap_add': ['NET_ADMIN', 'NET_RAW'],
         'sysctls': {
             'net.ipv6.conf.all.disable_ipv6': 0,
             'net.ipv4.conf.all.forwarding': 1,
             'net.ipv6.conf.all.forwarding': 1,
         },
-        'privileged': True,
         'tty': True,
     }
+    if use_privileged_containers():
+      args['privileged'] = True
+    return args
 
   def _export_thread_keys(self, docker_node):
     pcap_dir = PcapCapability.get_active_pcap_dir()

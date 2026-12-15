@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from cirque.common import container_runtime
 from cirque.home.home import CirqueHome
 from cirque.nodes.dockernode import DockerNode
 from cirque.nodes.wifiapnode import WiFiAPNode
@@ -53,6 +54,8 @@ class TestAddDeviceRollback(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
+    container_runtime.clear_runtime_cache()
+    self.addCleanup(container_runtime.clear_runtime_cache)
     self.events = []
     self.client = mock.MagicMock()
     self.container = mock.MagicMock()
@@ -168,6 +171,8 @@ class TestWiFiAPNodeRollback(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
+    container_runtime.clear_runtime_cache()
+    self.addCleanup(container_runtime.clear_runtime_cache)
     self.events = []
     self.created = []
     self.client = mock.MagicMock()

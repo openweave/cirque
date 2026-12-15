@@ -23,7 +23,14 @@ set -e
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 OPEN_THREAD_DIR="${SRC_DIR}"/openthread
-IMAGES=`docker images --filter=reference='*:latest' | awk '{print $1}'`
+if [ -z "${CONTAINER_CLI:-}" ]; then
+  if [ "${CIRQUE_CONTAINER_RUNTIME:-auto}" = "podman" ]; then
+    CONTAINER_CLI="podman"
+  else
+    CONTAINER_CLI="docker"
+  fi
+fi
+IMAGES=$("${CONTAINER_CLI}" images --filter=reference='*:latest' | awk '{print $1}')
 BLUEZ_PACKAGE="bluez-5.56"
 BLUEZ_DEPENS=(udev \
               libdbus-1-dev \
@@ -77,7 +84,7 @@ function build_wifiap_docker_image() {
   pushd .
   cd "cirque/resources"
   if [[ "${IMAGES}" != *mac80211_ap_image* ]]; then
-    docker build -t mac80211_ap_image -f Dockerfile.wifiap .
+    "${CONTAINER_CLI}" build -t mac80211_ap_image -f Dockerfile.wifiap .
   fi
   popd
 }
@@ -86,7 +93,7 @@ function build_generic_node_docker_image() {
   pushd .
   cd "cirque/resources"
   if [[ "${IMAGES}" != *generic_node_image* ]]; then
-    docker build -t generic_node_image  -f Dockerfile.generic_node .
+    "${CONTAINER_CLI}" build -t generic_node_image -f Dockerfile.generic_node .
   fi
   popd
 }
@@ -97,7 +104,7 @@ function build_virtual_rf_node_docker_image() {
   if [[ "${IMAGES}" != *cirque-device-base* && "${IMAGES}" != *cirque-virtual-rf-node* ]]; then
     # Builds cirque-device-base:latest and cirque-virtual-rf-node:latest.
     # For full OpenThread Border Router node support, use Dockerfile.device_base with INSTALL_OTBR=1.
-    docker build -t cirque-device-base:latest \
+    "${CONTAINER_CLI}" build -t cirque-device-base:latest \
       -t cirque-virtual-rf-node:latest \
       -f Dockerfile.virtual_rf_node .
   fi

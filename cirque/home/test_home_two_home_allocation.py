@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from cirque.capabilities.bluetoothcapability import BlueToothCapability
 from cirque.capabilities.wificapability import WiFiCapability
+from cirque.common import container_runtime
 from cirque.common.isolated_runtime_dirs import isolate_virtual_runtime_dirs
 from cirque.home.home import CirqueHome
 
@@ -31,6 +32,8 @@ class TestTwoHomeAllocation(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
+    container_runtime.clear_runtime_cache()
+    self.addCleanup(container_runtime.clear_runtime_cache)
     BlueToothCapability.stop_virtual_server()
     WiFiCapability.stop_virtual_server()
     getattr(CirqueHome, '_ACTIVE_HOMES', set()).clear()

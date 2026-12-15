@@ -551,7 +551,7 @@ class PcapWriter:
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, 'O_NOFOLLOW'):
       open_flags |= os.O_NOFOLLOW
-    fd = os.open(self.filepath, open_flags, 0o600)
+    fd = os.open(self.filepath, open_flags, 0o644)
     try:
       self._file = os.fdopen(fd, 'wb')
     except Exception:

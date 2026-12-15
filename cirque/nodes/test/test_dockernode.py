@@ -190,7 +190,7 @@ class TestDockerNode(unittest.TestCase):
     self.assertTrue(run_kwargs['stdin_open'])
     self.assertTrue(run_kwargs['privileged'])
     self.assertEqual(
-        run_kwargs['cap_add'], ['SYS_TIME', 'NET_RAW', 'NET_ADMIN']
+        run_kwargs['cap_add'], ['NET_RAW', 'NET_ADMIN', 'SYS_TIME']
     )
     self.assertEqual(
         run_kwargs['volumes'],
@@ -219,6 +219,50 @@ class TestDockerNode(unittest.TestCase):
     self.assertEqual(caller_caps, ['NET_ADMIN', 'SYS_TIME'])
     cap1.enable_capability.assert_called_once_with(node)
     cap2.enable_capability.assert_called_once_with(node)
+
+  def test_run_merges_device_and_caller_sysctls_over_capability_defaults(self):
+    cap_sysctls = {
+        'net.ipv4.conf.all.promote_secondaries': 1,
+        'net.ipv6.conf.all.accept_ra': 2,
+        'net.ipv6.conf.default.accept_ra': 2,
+        'net.ipv6.conf.default.autoconf': 1,
+    }
+    cap = SimpleNamespace(
+        name='WiFiLike',
+        get_docker_run_args=lambda n: {'sysctls': cap_sysctls},
+        enable_capability=MagicMock(),
+        disable_capability=MagicMock(),
+    )
+    node_sysctls = {
+        'net.ipv6.conf.all.accept_ra': 0,
+        'net.ipv6.conf.default.accept_ra': 0,
+    }
+    node = DockerNode(
+        self.mock_client,
+        'default_node',
+        capabilities=[cap],
+        sysctls=node_sysctls,
+    )
+    node.run(sysctls={'net.ipv6.conf.default.autoconf': 0})
+
+    run_kwargs = self.mock_client.containers.run.call_args[1]
+    self.assertEqual(
+        run_kwargs['sysctls'],
+        {
+            'net.ipv4.conf.all.promote_secondaries': 1,
+            'net.ipv6.conf.all.accept_ra': 0,
+            'net.ipv6.conf.default.accept_ra': 0,
+            'net.ipv6.conf.default.autoconf': 0,
+        },
+    )
+    self.assertEqual(cap_sysctls['net.ipv6.conf.all.accept_ra'], 2)
+    self.assertEqual(
+        node_sysctls,
+        {
+            'net.ipv6.conf.all.accept_ra': 0,
+            'net.ipv6.conf.default.accept_ra': 0,
+        },
+    )
 
   def test_run_returns_early_when_container_is_none(self):
     self.mock_client.containers.run.return_value = None
@@ -336,7 +380,13 @@ class TestWiFiAPNodeHardening(unittest.TestCase):
     self.assertIn(f'wpa_passphrase={nasty_psk}', lines)
 
   def test_run_preserves_both_sys_time_and_net_admin_cap_add(self):
-    ap, mock_container, _ = self._make_legacy_ap()
+    extra_cap = SimpleNamespace(
+        name='ExtraCap',
+        get_docker_run_args=lambda n: {'cap_add': ['SYS_TIME']},
+        enable_capability=MagicMock(),
+        disable_capability=MagicMock(),
+    )
+    ap, mock_container, _ = self._make_legacy_ap(caps=[extra_cap])
     ap.container = None
     ap._client.containers.run.return_value = mock_container
     with (
@@ -494,7 +544,7 @@ class TestAndroidDockerNodeHardening(unittest.TestCase):
     )
     self.assertEqual(
         run_kwargs['cap_add'],
-        ['SYS_TIME', 'NET_ADMIN', 'NET_RAW', 'SYS_PTRACE'],
+        ['NET_ADMIN', 'NET_RAW', 'SYS_PTRACE'],
     )
     self.assertEqual(
         run_kwargs['labels'],

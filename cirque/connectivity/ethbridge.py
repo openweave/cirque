@@ -19,6 +19,8 @@ import ipaddress
 
 from pyroute2 import IPRoute
 
+from cirque.common.container_runtime import require_rootful_feature
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -43,9 +45,14 @@ class EthBridge:
     self.ipv4_addr, self.ipv6_addr = self.get_new_device_addr()
     self.bridge_name = bridge_name
     self.bridge_id = bridge_id
+    self.bridge_link_id = None
     self.ns_id = 0
 
   def open(self):
+    require_rootful_feature(
+        'EthBridge',
+        alternative='Use container bridge networks (HomeLan) in rootless mode.',
+    )
     link_added = False
     nat_added = []
     try:
@@ -102,17 +109,17 @@ class EthBridge:
     return self.ns_id
 
   def close(self):
-    if self.bridge_name is not None:
+    if self.bridge_link_id is not None and self.bridge_name is not None:
       with IPRoute() as ipr:
         ipr.link('delete', ifname=self.bridge_name)
       self.bridge_name = None
       self.bridge_id = None
       self.bridge_link_id = None
-    if self.ipv4_network is not None:
-      EthBridge.manage_nat_rule(self.ipv4_network, action='del')
+      if self.ipv4_network is not None:
+        EthBridge.manage_nat_rule(self.ipv4_network, action='del')
+      if self.ipv6_network is not None:
+        EthBridge.manage_nat_rule(self.ipv6_network, action='del')
     self.ipv4_network = None
-    if self.ipv6_network is not None:
-      EthBridge.manage_nat_rule(self.ipv6_network, action='del')
     self.ipv6_network = None
 
   def __del__(self):

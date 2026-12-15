@@ -167,9 +167,22 @@ def netns_run(logger,
   return host_run(logger, command, namespace, stdin, stdout, stderr)
 
 
-def manipulate_iptable_src_dst_rule(logger, src, dst, action, add=True):
-  chain = 'DOCKER-USER'
+def manipulate_iptable_src_dst_rule(
+    logger, src, dst, action, add=True, rootless_netns=False
+):
   manipulate_action = '-I' if add else '-D'
+  if rootless_netns:
+    cmd = [
+        'podman', 'unshare', '--rootless-netns',
+        'iptables', manipulate_action, 'FORWARD',
+        '-s', src, '-d', dst, '-j', action,
+    ]
+    ret = host_run(logger, cmd)
+    if ret.returncode != 0:
+      logger.debug('Failed to update rootless-netns iptables rule %s',
+                   ' '.join(cmd))
+    return
+  chain = 'DOCKER-USER'
   ret = host_run(logger, ['iptables', '-L', 'DOCKER-USER'])
   if b'No chain/target/match by that name' in ret.stderr:
     chain = 'INPUT'

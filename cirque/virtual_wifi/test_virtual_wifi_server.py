@@ -1256,6 +1256,10 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
         get_next_petition=staticmethod(lambda: 10),
     )
 
+    from cirque.common import container_runtime
+
+    container_runtime.clear_runtime_cache()
+    self.addCleanup(container_runtime.clear_runtime_cache)
     with (
         patch('docker.from_env', return_value=mock_client),
         patch(

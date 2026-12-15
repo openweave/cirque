@@ -214,8 +214,12 @@ class TestWeaveCertPathHardening(unittest.TestCase):
     cap = WeaveCapability(link, '/mnt/config')
     args = cap.get_docker_run_args(None)
     self.assertEqual(args['volumes'], [f'{self.cert}:/mnt/config'])
-    self.assertTrue(args['privileged'])
+    self.assertEqual(args['cap_add'], ['NET_ADMIN'])
+    self.assertNotIn('privileged', args)
     self.assertEqual(cap.description['config'], self.cert)
+
+    priv_cap = WeaveCapability(link, '/mnt/config', privileged=True)
+    self.assertTrue(priv_cap.get_docker_run_args(None)['privileged'])
 
 
 if __name__ == '__main__':

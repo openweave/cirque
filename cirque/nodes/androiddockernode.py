@@ -205,6 +205,91 @@ def _validate_extra_key(key: str) -> str:
   return key
 
 
+_CPP_COMMISSION_COMPLETE_RE = re.compile(
+    r'Commissioning complete for node ID\s+'
+    r'(0x[0-9a-fA-F]+|\d+)\s*:\s*([^\r\n]+)',
+    re.IGNORECASE,
+)
+_ON_COMMISSIONING_COMPLETE_CODE_RE = re.compile(
+    r'\bonCommissioningComplete\b'
+    r'(?:[^\r\n]*?\berrorCode\s*[:=]\s*|\s+for\s+nodeId\s+\S+\s*:\s*)'
+    r'(-?(?:0x[0-9a-fA-F]+|\d+))\b',
+    re.IGNORECASE,
+)
+_COMMISSION_COMPLETED_CODE_RE = re.compile(
+    r'\bCommissioning\s+completed\s+with\s+(?:code|result)\s*[:=]?\s*'
+    r'(-?(?:0x[0-9a-fA-F]+|\d+))\b',
+    re.IGNORECASE,
+)
+_COMMISSION_COMPLETED_SUCCESS_RE = re.compile(
+    r'\bCommissioning\s+completed\s+(?:with\s+success|successfully)\b',
+    re.IGNORECASE,
+)
+_BENIGN_GETCLOCK_ERROR_RE = re.compile(
+    r'GetClock_RealTimeMS\(\)\s+API:.*CHIP Error\s+0x0000006[Cc]\b'
+)
+_NONZERO_CHIP_ERROR_RE = re.compile(r'CHIP Error(?!\s+0x00000000\b)')
+
+
+def _evaluate_chiptool_commissioning_logcat(
+    logcat_out: str,
+) -> Tuple[bool, Optional[int]]:
+  """Evaluates filtered logcat lines once a completion marker is present.
+
+  Explicit completion lines (e.g. ``Commissioning complete for node ID ...:
+  success`` or ``onCommissioningComplete ...: 0``) take precedence over
+  earlier non-fatal fallback errors (such as ``GetClock_RealTimeMS``
+  ``0x0000006C``) or retried CASE handshakes that recovered before completion.
+  Bare completion markers without an explicit status/code still fail when a
+  non-zero ``CHIP Error`` is present.
+  """
+  explicit_success: Optional[bool] = None
+  has_nonzero_chip_error = False
+  for line in logcat_out.splitlines():
+    cpp_match = _CPP_COMMISSION_COMPLETE_RE.search(line)
+    if cpp_match:
+      status = cpp_match.group(2).strip()
+      if status.lower() == 'success' or (
+          not _NONZERO_CHIP_ERROR_RE.search(status)
+          and status.lower() in ('0', '0x0', '0x00000000')
+      ):
+        explicit_success = True
+      else:
+        explicit_success = False
+      continue
+
+    cb_match = _ON_COMMISSIONING_COMPLETE_CODE_RE.search(line)
+    if cb_match:
+      explicit_success = int(cb_match.group(1), 0) == 0
+      continue
+
+    code_match = _COMMISSION_COMPLETED_CODE_RE.search(line)
+    if code_match:
+      explicit_success = int(code_match.group(1), 0) == 0
+      continue
+
+    if _COMMISSION_COMPLETED_SUCCESS_RE.search(line):
+      explicit_success = True
+      continue
+
+    if _NONZERO_CHIP_ERROR_RE.search(line) and not (
+        _BENIGN_GETCLOCK_ERROR_RE.search(line)
+    ):
+      has_nonzero_chip_error = True
+
+  if explicit_success is not None:
+    success = explicit_success
+  else:
+    success = not has_nonzero_chip_error
+
+  commissioned_node_id = None
+  if success:
+    node_match = re.search(
+        r'(?:nodeId|node ID)\s+(0x[0-9a-fA-F]+|\d+)', logcat_out
+    )
+    if node_match:
+      commissioned_node_id = int(node_match.group(1), 0)
+  return success, commissioned_node_id
 class UiAutomatorHelper:
   """Pure-Python parser for Android uiautomator dump XML hierarchies."""
 
@@ -364,6 +449,7 @@ class AndroidDockerNode(DockerNode):
       is_tap_station: bool = True,
       pty_bridge_bin: Optional[str] = None,
       use_real_emulator: bool = True,
+      sysctls: Optional[Dict[str, Any]] = None,
   ):
     init_caps = list(capabilities) if capabilities else []
     super().__init__(
@@ -372,6 +458,7 @@ class AndroidDockerNode(DockerNode):
         capabilities=init_caps,
         base_image=base_image,
         labels=labels,
+        sysctls=sysctls,
     )
     self.avd_name = _validate_avd_name(avd_name, strict=False)
     self.adb_port = _validate_port(adb_port)
@@ -483,12 +570,19 @@ class AndroidDockerNode(DockerNode):
       if os.path.isdir(bt_android_dir):
         volumes.append(f'{bt_android_dir}:/opt/virtual_bt_android:ro')
 
+    from cirque.common.container_runtime import use_privileged_containers  # pylint: disable=g-import-not-at-top
+
     initial_args: Dict[str, Any] = {
-        'privileged': True,
-        'cap_add': ['SYS_TIME', 'NET_ADMIN'],
+        'cap_add': ['NET_ADMIN', 'NET_RAW'],
+        'sysctls': {
+            'net.ipv4.ip_forward': 1,
+            'net.ipv6.conf.all.disable_ipv6': 0,
+        },
         'environment': self._normalize_environment(self.environment or {}),
         'volumes': volumes,
     }
+    if use_privileged_containers():
+      initial_args['privileged'] = True
     if getattr(self, 'labels', None):
       initial_args['labels'] = dict(self.labels)
     if self.devices:
@@ -496,6 +590,11 @@ class AndroidDockerNode(DockerNode):
     merged_args = reduce(
         self._merge_docker_run_args, capability_run_args, initial_args
     )
+    node_sysctls = getattr(self, 'sysctls', None)
+    if node_sysctls:
+      merged_args = self._merge_docker_run_args(
+          merged_args, {'sysctls': node_sysctls}
+      )
     merged_args = self._merge_docker_run_args(merged_args, kwargs)
 
     image_to_use = self.image_name
@@ -1056,28 +1155,16 @@ class AndroidDockerNode(DockerNode):
     if target_apk is None:
       apk_basename = os.path.basename(apk) or 'CHIPTool.apk'
       target_apk = f'/tmp/{apk_basename}'
-      container_id = getattr(self.container, 'id', None)
-      cp_success = False
-      if container_id:
-        cp_res = subprocess.run(
-            ['docker', 'cp', apk, f'{container_id}:{target_apk}'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if cp_res.returncode == 0:
-          cp_success = True
-      if not cp_success:
-        with open(apk, 'rb') as f:
-          data = f.read()
+      with open(apk, 'rb') as f:
+        data = f.read()
 
-        tar_stream = io.BytesIO()
-        with tarfile.open(fileobj=tar_stream, mode='w') as tar:
-          tarinfo = tarfile.TarInfo(name=apk_basename)
-          tarinfo.size = len(data)
-          tar.addfile(tarinfo, io.BytesIO(data))
-        tar_stream.seek(0)
-        self.container.put_archive('/tmp', tar_stream)
+      tar_stream = io.BytesIO()
+      with tarfile.open(fileobj=tar_stream, mode='w') as tar:
+        tarinfo = tarfile.TarInfo(name=apk_basename)
+        tarinfo.size = len(data)
+        tar.addfile(tarinfo, io.BytesIO(data))
+      tar_stream.seek(0)
+      self.container.put_archive('/tmp', tar_stream)
 
     success = False
     for attempt in range(3):
@@ -2142,15 +2229,9 @@ class AndroidDockerNode(DockerNode):
           or 'Commissioning complete' in logcat_out
           or 'Device commissioning completed' in logcat_out
       ):
-        if re.search(r'CHIP Error(?!\s+0x00000000\b)', logcat_out):
-          success = False
-          break
-        success = True
-        node_match = re.search(
-            r'(?:nodeId|node ID)\s+(0x[0-9a-fA-F]+|\d+)', logcat_out
+        success, commissioned_node_id = (
+            _evaluate_chiptool_commissioning_logcat(logcat_out)
         )
-        if node_match:
-          commissioned_node_id = int(node_match.group(1), 0)
         break
       crash_res = self.container.exec_run(
           'adb shell "logcat -d | grep -E '

@@ -505,6 +505,61 @@ class TestVirtualApL2Bridge(unittest.TestCase):
     bridge.stop()
     self.assertEqual(len(calls), count_after_stop)
 
+  def test_container_cli_resolution_for_podman(self):
+    calls = []
+
+    def fake_run(cmd, *, input_bytes=None, timeout=15.0):
+      del input_bytes, timeout
+      calls.append(cmd)
+      return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+    bridge = ap_bridge.VirtualApL2Bridge(
+        vwifi_host='127.0.0.1',
+        control_port=self.server.control_port,
+        data_port=self.server.data_port,
+        ap_container='virtual-ap-podman',
+        container_cli='podman',
+        run_fn=fake_run,
+    )
+    bridge.start()
+    self.assertEqual(calls[0][:3], ['podman', 'exec', 'virtual-ap-podman'])
+    self.assertIn('[ -r /dev/net/tun ] && [ -w /dev/net/tun ]', calls[0][-1])
+    bridge.stop()
+
+    with mock.patch.dict(
+        os.environ, {'CIRQUE_CONTAINER_RUNTIME': 'podman'}, clear=False
+    ):
+      os.environ.pop('CONTAINER_CLI', None)
+      self.assertEqual(ap_bridge._resolve_container_cli(), 'podman')
+
+    # Auto mode without DOCKER_HOST or /var/run/docker.sock resolves 'podman'
+    # when the user Podman socket exists.
+    from cirque.common import container_runtime as cr
+
+    cr.clear_runtime_cache()
+    self.addCleanup(cr.clear_runtime_cache)
+    with (
+        mock.patch.dict(
+            os.environ, {'XDG_RUNTIME_DIR': '/run/user/777'}, clear=True
+        ),
+        mock.patch(
+            'os.path.exists',
+            side_effect=lambda p: p == '/run/user/777/podman/podman.sock',
+        ),
+    ):
+      self.assertEqual(ap_bridge._resolve_container_cli(), 'podman')
+
+    with mock.patch.dict(os.environ, {'CONTAINER_CLI': 'podman'}, clear=False):
+      self.assertEqual(ap_bridge._resolve_container_cli(), 'podman')
+
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, container_cli='podman;rm')
+    with self.assertRaises(ValueError):
+      ap_bridge.VirtualApL2Bridge(data_port=1234, container_cli='-badcli')
+
+    args = ap_bridge.parse_args(['--data-port=5555', '--container-cli=podman'])
+    self.assertEqual(args.container_cli, 'podman')
+
   def test_docker_runner_failure_paths(self):
     for fail_step in (0, 1, 2):
       step = [0]
