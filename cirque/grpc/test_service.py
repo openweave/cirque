@@ -484,6 +484,7 @@ class TestCirqueGrpcService(unittest.TestCase):
         ap_id=None,
         ipv4_subnet=None,
         ipv6_prefix=None,
+        accept_ra=True,
     )
 
   def test_create_cirque_device_rejects_unset_proto3_specification(self):

@@ -891,6 +891,26 @@ class TestVirtualBtServer(unittest.TestCase):
     finally:
       periph.close()
 
+  def test_extended_adv_params_rejects_short_payload(self):
+    hub = LinkLayerHub()
+    periph = VirtualBluetoothController(
+        controller_id='periph-extparams-short',
+        bd_addr='AA:BB:CC:DD:EE:68',
+        phy_hub=hub,
+    )
+    try:
+      for bad_len in (0, 10, 24):
+        status, ret = self._command_complete(
+            periph,
+            HciOpcode.LE_SET_EXTENDED_ADVERTISING_PARAMETERS,
+            b'\x00' * bad_len,
+        )
+        self.assertEqual(status, 0x12)
+        self.assertEqual(ret, struct.pack('<b', 0))
+      self.assertEqual(periph.state.adv_sets, {})
+    finally:
+      periph.close()
+
 
 def _other_local_ipv4_addresses():
   """Returns local IPv4 addresses other than 127.0.0.1 that reach this host."""
