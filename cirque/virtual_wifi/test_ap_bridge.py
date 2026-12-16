@@ -834,8 +834,9 @@ class TestVirtualApL2Bridge(unittest.TestCase):
       rx_thread = bridge._rx_thread
       self.assertIsNotNone(rx_thread)
       # Force the reader thread to exit BEFORE calling stop().
-      self.server._data_clients['br_early_exit'].shutdown(socket.SHUT_RDWR)
-      self.server._data_clients['br_early_exit'].close()
+      srv_sock = self.server._data_clients['br_early_exit']
+      srv_sock.shutdown(socket.SHUT_RDWR)
+      srv_sock.close()
       deadline = time.monotonic() + 2.0
       while rx_thread.is_alive() and time.monotonic() < deadline:
         time.sleep(0.01)
