@@ -14,6 +14,8 @@
 """Hermetic unit tests for VirtualApL2Bridge and AP bridge flags."""
 
 import ast
+import contextlib
+import io
 import os
 import shutil
 import signal
@@ -859,6 +861,7 @@ class TestVirtualApL2Bridge(unittest.TestCase):
 
 
 _HAS_PROCPS = bool(shutil.which('pkill') and shutil.which('pgrep'))
+_PYTHON_BIN = sys.executable or shutil.which('python3')
 
 
 class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
@@ -970,18 +973,29 @@ class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
     )
     self.assertEqual(bridge.agent_runtime_dir, '/run/custom_dir')
 
-  def _spawn_fake_agent(self, tmpdir, body):
-    path = os.path.join(tmpdir, 'fake_ap_agent.py')
-    with open(path, 'w', encoding='utf-8') as f:
-      f.write(
-          'import signal, sys, time\n'
-          + body
-          + "print('ready', flush=True)\n"
-          + 'time.sleep(60)\n'
-      )
-    proc = subprocess.Popen(
-        [sys.executable, path], stdout=subprocess.PIPE, text=True
-    )
+  def _spawn_fake_agent(self, tmpdir, body, sh_body=''):
+    if _PYTHON_BIN:
+      path = os.path.join(tmpdir, 'fake_ap_agent.py')
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write(
+            'import signal, sys, time\n'
+            + body
+            + "print('ready', flush=True)\n"
+            + 'time.sleep(60)\n'
+        )
+      cmd = [_PYTHON_BIN, path]
+    else:
+      path = os.path.join(tmpdir, 'fake_ap_agent.sh')
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write(
+            sh_body
+            + 'echo ready\n'
+            + 'sleep 15 &\n'
+            + '_child=$!\n'
+            + 'wait "$_child"\n'
+        )
+      cmd = ['sh', path]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
     self.addCleanup(self._reap, proc)
     self.assertEqual(proc.stdout.readline().strip(), 'ready')
     proc.stdout.close()
@@ -1018,6 +1032,10 @@ class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
           '  time.sleep(0.5)\n'
           '  sys.exit(0)\n'
           'signal.signal(signal.SIGTERM, _term)\n',
+          sh_body=(
+              'trap \'kill "$_child" 2>/dev/null || true; sleep 0.5; exit 0\''
+              ' TERM\n'
+          ),
       )
       res, elapsed = self._run_kill_wait(pattern, grace=3.0, kill_wait=1.0)
       self.assertEqual(res.returncode, 0, res.stderr)
@@ -1031,7 +1049,9 @@ class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
     """An agent ignoring SIGTERM is SIGKILLed after the grace period."""
     with tempfile.TemporaryDirectory() as tmpdir:
       proc, pattern = self._spawn_fake_agent(
-          tmpdir, 'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+          tmpdir,
+          'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n',
+          sh_body="trap '' TERM\n",
       )
       res, elapsed = self._run_kill_wait(pattern, grace=0.3, kill_wait=2.0)
       self.assertEqual(res.returncode, 0, res.stderr)
@@ -1091,17 +1111,33 @@ class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
       holder = os.open(agent.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
       try:
         fcntl.flock(holder, fcntl.LOCK_EX)
-        res = subprocess.run(
-            [sys.executable, path],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        if _PYTHON_BIN:
+          res = subprocess.run(
+              [_PYTHON_BIN, path],
+              capture_output=True,
+              text=True,
+              timeout=20,
+              check=False,
+          )
+          returncode = res.returncode
+          stderr = res.stderr
+        else:
+          prev_term = signal.getsignal(signal.SIGTERM)
+          prev_int = signal.getsignal(signal.SIGINT)
+          prev_umask = os.umask(0o077)
+          stderr_buf = io.StringIO()
+          try:
+            with contextlib.redirect_stderr(stderr_buf):
+              returncode = agent.main()
+          finally:
+            os.umask(prev_umask)
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+          stderr = stderr_buf.getvalue()
       finally:
         os.close(holder)
-      self.assertEqual(res.returncode, 1, res.stderr)
-      self.assertIn('could not acquire', res.stderr)
+      self.assertEqual(returncode, 1, stderr)
+      self.assertIn('could not acquire', stderr)
 
   def test_agent_script_rejects_bad_lock_args(self):
     with self.assertRaises(ValueError):
