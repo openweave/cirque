@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+import posixpath
 import queue
 import re
 import shlex
@@ -48,8 +49,30 @@ logger = logging.getLogger('VirtualApL2Bridge')
 DEFAULT_AP_BRIDGE_STATION_ID = 'virtual_ap_br0'
 DEFAULT_AP_TAP_IFACE = 'vwifi_tap0'
 DEFAULT_AP_BRIDGE_IFACE = 'br0'
-DEFAULT_AP_AGENT_SCRIPT_PATH = '/tmp/vwifi_ap_br0_agent.py'
-DEFAULT_AP_AGENT_LOG_PATH = '/tmp/vwifi_ap_br0_agent.log'
+# The relay agent runs as root inside the AP container. Its script, log, and
+# lock live in a root-owned 0700 directory instead of world-writable /tmp so
+# another container user cannot pre-create or swap them.
+DEFAULT_AP_AGENT_RUNTIME_DIR = '/run/cirque_ap_bridge'
+DEFAULT_AP_AGENT_SCRIPT_PATH = (
+    f'{DEFAULT_AP_AGENT_RUNTIME_DIR}/vwifi_ap_br0_agent.py'
+)
+DEFAULT_AP_AGENT_LOG_PATH = (
+    f'{DEFAULT_AP_AGENT_RUNTIME_DIR}/vwifi_ap_br0_agent.log'
+)
+# Shared or world-writable directories that must never host the agent files
+# (and must never be chmod'ed to 0700 by the setup step).
+_SHARED_AGENT_DIRS = frozenset(
+    {'/', '/tmp', '/var/tmp', '/dev', '/dev/shm', '/run', '/var/run'}
+)
+
+# pkill only sends a signal; the old agent may still hold the flock and run
+# its TAP detach after a new agent starts. Wait this long for it to exit
+# after SIGTERM before escalating to SIGKILL.
+AGENT_STOP_GRACE_SECONDS = 3.0
+AGENT_KILL_WAIT_SECONDS = 2.0
+_AGENT_POLL_INTERVAL_SECONDS = 0.1
+# How long a newly launched agent retries the per-TAP flock before failing.
+AGENT_LOCK_TIMEOUT_SECONDS = 10.0
 
 ETHERTYPE_EAPOL_BYTES = b'\x88\x8e'
 ETHERTYPE_VLAN_BYTES = b'\x81\x00'
@@ -174,6 +197,65 @@ def _pkill_exact_script_pattern(script_path: str) -> str:
   return f'[{re.escape(script_path[0])}]{re.escape(script_path[1:])}'
 
 
+def _agent_runtime_dir(script_path: str, log_path: str) -> str:
+  """Returns the private directory shared by the agent script and log.
+
+  Raises:
+    ValueError: If the paths live in different directories or in a shared,
+      world-writable directory such as /tmp.
+  """
+  script_dir = posixpath.dirname(posixpath.normpath(script_path))
+  log_dir = posixpath.dirname(posixpath.normpath(log_path))
+  if script_dir != log_dir:
+    raise ValueError(
+        'agent_script_path and agent_log_path must share one directory: '
+        f'{script_path!r} vs {log_path!r}'
+    )
+  if script_dir in _SHARED_AGENT_DIRS:
+    raise ValueError(
+        f'agent files must not live in shared directory {script_dir!r}; '
+        f'use a private directory such as {DEFAULT_AP_AGENT_RUNTIME_DIR!r}'
+    )
+  return script_dir
+
+
+def _kill_agent_and_wait_shell(
+    pkill_pattern: str,
+    *,
+    grace_seconds: float = AGENT_STOP_GRACE_SECONDS,
+    kill_wait_seconds: float = AGENT_KILL_WAIT_SECONDS,
+) -> str:
+  """Returns sh code that stops matching agents and waits until they exit.
+
+  Sends SIGTERM, polls `pgrep` for up to `grace_seconds`, escalates to
+  SIGKILL, polls for up to `kill_wait_seconds` more, and finally exits the
+  snippet with status 1 if a matching process is still alive.
+
+  Args:
+    pkill_pattern: Shell-quoted `pkill -f` regex (see
+      `_pkill_exact_script_pattern`).
+    grace_seconds: Time to wait after SIGTERM before sending SIGKILL.
+    kill_wait_seconds: Time to wait after SIGKILL before giving up.
+  """
+  interval = _AGENT_POLL_INTERVAL_SECONDS
+  grace_iters = max(1, int(round(grace_seconds / interval)))
+  kill_iters = max(1, int(round(kill_wait_seconds / interval)))
+  return (
+      f'(pkill -f {pkill_pattern} >/dev/null 2>&1 || true); '
+      '_cq_i=0; '
+      f'while pgrep -f {pkill_pattern} >/dev/null 2>&1'
+      f' && [ "$_cq_i" -lt {grace_iters} ]; do'
+      f' sleep {interval}; _cq_i=$((_cq_i + 1)); done; '
+      f'if pgrep -f {pkill_pattern} >/dev/null 2>&1; then'
+      f' (pkill -9 -f {pkill_pattern} >/dev/null 2>&1 || true); _cq_i=0;'
+      f' while pgrep -f {pkill_pattern} >/dev/null 2>&1'
+      f' && [ "$_cq_i" -lt {kill_iters} ]; do'
+      f' sleep {interval}; _cq_i=$((_cq_i + 1)); done; '
+      'fi; '
+      f'! pgrep -f {pkill_pattern} >/dev/null 2>&1'
+  )
+
+
 def _build_container_br0_tap_agent_script(
     *,
     vwifi_host: str,
@@ -181,8 +263,14 @@ def _build_container_br0_tap_agent_script(
     station_id: str = DEFAULT_AP_BRIDGE_STATION_ID,
     tap_iface: str = DEFAULT_AP_TAP_IFACE,
     bridge_iface: str = DEFAULT_AP_BRIDGE_IFACE,
+    lock_dir: str = DEFAULT_AP_AGENT_RUNTIME_DIR,
+    lock_timeout: float = AGENT_LOCK_TIMEOUT_SECONDS,
 ) -> str:
   """Builds the in-container Python 3 TAP<->TCP relay for virtual_ap br0."""
+  valid_lock_dir = _validate_abs_path(lock_dir, 'lock_dir')
+  lock_timeout_s = float(lock_timeout)
+  if not 0 < lock_timeout_s <= 600:
+    raise ValueError(f'lock_timeout must be in (0, 600], got {lock_timeout}')
   valid_station = _validate_station_id(station_id)
   valid_tap = _validate_iface(tap_iface, 'tap_iface')
   valid_bridge = _validate_iface(bridge_iface, 'bridge_iface')
@@ -214,7 +302,10 @@ def _build_container_br0_tap_agent_script(
       TUNSETIFF = 0x400454CA
       IFF_TAP = 0x0002
       IFF_NO_PI = 0x1000
-      LOCK_PATH = f'/tmp/vwifi_ap_bridge_{{TAP_IFACE}}.lock'
+      LOCK_DIR = {valid_lock_dir!r}
+      LOCK_PATH = os.path.join(LOCK_DIR, f'vwifi_ap_bridge_{{TAP_IFACE}}.lock')
+      LOCK_TIMEOUT_S = {lock_timeout_s!r}
+      LOCK_RETRY_S = 0.1
 
       _stop_requested = False
 
@@ -341,14 +432,35 @@ def _build_container_br0_tap_agent_script(
                       _forward_tcp_to_tun(tun_fd, tcp_sock)
 
 
+      def _acquire_lock(lock_fd, timeout_s=LOCK_TIMEOUT_S):
+          # A previous agent may still be shutting down (pkill is async) and
+          # holding the lock; retry instead of silently giving up.
+          deadline = time.monotonic() + timeout_s
+          while True:
+              try:
+                  fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                  return True
+              except OSError:
+                  if _stop_requested or time.monotonic() >= deadline:
+                      return False
+                  time.sleep(LOCK_RETRY_S)
+
+
       def main():
           signal.signal(signal.SIGTERM, _handle_sig)
           signal.signal(signal.SIGINT, _handle_sig)
-          with open(LOCK_PATH, 'w', encoding='utf-8') as lock_fh:
-              try:
-                  fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-              except OSError:
-                  return 0
+          os.umask(0o077)
+          lock_fd = os.open(
+              LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+          )
+          with os.fdopen(lock_fd, 'w', encoding='utf-8') as lock_fh:
+              if not _acquire_lock(lock_fh):
+                  sys.stderr.write(
+                      f'vwifi_ap_bridge[{{STATION_ID}}] could not acquire'
+                      f' {{LOCK_PATH}} within {{LOCK_TIMEOUT_S}}s\\n'
+                  )
+                  sys.stderr.flush()
+                  return 1
 
               tun_fd = os.open('/dev/net/tun', os.O_RDWR | os.O_NONBLOCK)
               try:
@@ -401,7 +513,10 @@ class VirtualApL2Bridge:
     docker_host: Host IP reachable from inside `ap_container` (defaults to
       `vwifi_host`).
     agent_script_path: In-container path for the generated Python relay script.
+      Must share a private (non-/tmp) directory with `agent_log_path`; that
+      directory is created root-owned with mode 0700 and also holds the lock.
     agent_log_path: In-container path for the relay script stdout/stderr log.
+    agent_runtime_dir: Private in-container directory derived from the paths.
     received_frames: Frames received from `data_port` in stream mode (excluding
       EAPOL).
   """
@@ -445,6 +560,9 @@ class VirtualApL2Bridge:
         agent_script_path, 'agent_script_path'
     )
     self.agent_log_path = _validate_abs_path(agent_log_path, 'agent_log_path')
+    self.agent_runtime_dir = _agent_runtime_dir(
+        self.agent_script_path, self.agent_log_path
+    )
     self._run_fn = run_fn or _default_run
     self._on_frame = on_frame
 
@@ -522,9 +640,12 @@ class VirtualApL2Bridge:
         station_id=self.station_id,
         tap_iface=self.tap_iface,
         bridge_iface=self.bridge_iface,
+        lock_dir=self.agent_runtime_dir,
     )
     quoted_script = shlex.quote(self.agent_script_path)
+    quoted_tmp_script = shlex.quote(self.agent_script_path + '.tmp')
     quoted_log = shlex.quote(self.agent_log_path)
+    quoted_dir = shlex.quote(self.agent_runtime_dir)
     pkill_pattern = shlex.quote(
         _pkill_exact_script_pattern(self.agent_script_path)
     )
@@ -533,15 +654,27 @@ class VirtualApL2Bridge:
         ' mknod /dev/net/tun c 10 200)) && '
         '([ -r /dev/net/tun ] && [ -w /dev/net/tun ] ||'
         ' chmod 666 /dev/net/tun) && '
-        f'(pkill -f {pkill_pattern} >/dev/null 2>&1 || true)'
+        'umask 077 && '
+        f'(install -d -m 0700 {quoted_dir} 2>/dev/null ||'
+        f' mkdir -p {quoted_dir}) && '
+        f'[ -d {quoted_dir} ] && [ ! -L {quoted_dir} ] && '
+        f'chmod 0700 {quoted_dir} && '
+        f'{{ {_kill_agent_and_wait_shell(pkill_pattern)}; }}'
     )
     if prep_res.returncode != 0:
       raise RuntimeError(
-          f'Failed preparing /dev/net/tun in {self.ap_container}: '
+          f'Failed preparing /dev/net/tun, {self.agent_runtime_dir}, or '
+          f'stopping the previous AP bridge agent in {self.ap_container}: '
           f'{prep_res.stderr or prep_res.stdout}'
       )
+    # Write to a temp file in the private directory and rename it into place
+    # so the agent never runs a partially written or swapped script.
     write_res = self._docker_exec(
-        f'cat > {quoted_script}', input_bytes=script.encode('utf-8')
+        f'umask 077 && cat > {quoted_tmp_script} && '
+        f'chmod 0600 {quoted_tmp_script} && '
+        f'mv -f {quoted_tmp_script} {quoted_script} || '
+        f'{{ rm -f {quoted_tmp_script}; exit 1; }}',
+        input_bytes=script.encode('utf-8'),
     )
     if write_res.returncode != 0:
       raise RuntimeError(
@@ -549,7 +682,8 @@ class VirtualApL2Bridge:
           f'{write_res.stderr or write_res.stdout}'
       )
     launch_res = self._docker_exec(
-        f'python3 {quoted_script} > {quoted_log} 2>&1', detach=True
+        f'umask 077 && exec python3 {quoted_script} > {quoted_log} 2>&1',
+        detach=True,
     )
     if launch_res.returncode != 0:
       raise RuntimeError(
@@ -684,8 +818,10 @@ class VirtualApL2Bridge:
       )
       quoted_tap = shlex.quote(self.tap_iface)
       quoted_br = shlex.quote(self.bridge_iface)
+      # Wait for the agent to exit (it detaches the TAP itself) before the
+      # fallback detach below so the two never interleave.
       cleanup_cmd = (
-          f'pkill -f {pkill_pattern} >/dev/null 2>&1 || true; '
+          f'{{ {_kill_agent_and_wait_shell(pkill_pattern)}; }} || true; '
           f'ip link set dev {quoted_tap} nomaster 2>/dev/null || '
           f'brctl delif {quoted_br} {quoted_tap} 2>/dev/null || true; '
           f'ip link set dev {quoted_tap} down 2>/dev/null || true; '

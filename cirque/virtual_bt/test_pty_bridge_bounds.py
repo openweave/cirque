@@ -269,6 +269,64 @@ int main(void) {
           c.close()
         srv.close()
 
+  def test_stale_bridge_exit_keeps_replacement_symlink(self):
+    """A bridge exiting after its link was repointed must not delete it."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      bin_path = os.path.join(tmpdir, 'pty_bridge')
+      comp = subprocess.run(
+          ['gcc', '-O2', '-Wall', '-Wextra', '-Werror', self.c_file, '-o', bin_path],
+          capture_output=True,
+          text=True,
+          check=False,
+      )
+      self.assertEqual(comp.returncode, 0, f'Compilation failed: {comp.stderr}')
+
+      srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+      srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      srv.bind(('127.0.0.1', 0))
+      srv.listen(1)
+      srv.settimeout(5.0)
+      port = srv.getsockname()[1]
+
+      link_path = os.path.join(tmpdir, 'bt_link')
+      replacement_target = os.path.join(tmpdir, 'replacement_pts')
+      proc = subprocess.Popen(
+          [bin_path, link_path, '127.0.0.1', str(port), 'stale_hci0'],
+          stdout=subprocess.PIPE,
+          stderr=subprocess.PIPE,
+          text=True,
+      )
+      conn = None
+      try:
+        conn, _ = srv.accept()
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not os.path.islink(link_path):
+          time.sleep(0.05)
+        self.assertTrue(os.path.islink(link_path), 'Expected symlink')
+        own_target = os.readlink(link_path)
+        self.assertNotEqual(own_target, replacement_target)
+
+        # Simulate a replacement bridge repointing the shared path.
+        os.unlink(link_path)
+        os.symlink(replacement_target, link_path)
+
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=5.0)
+        self.assertEqual(proc.returncode, 0, f'{stdout} {stderr}')
+        self.assertTrue(
+            os.path.islink(link_path),
+            'Stale bridge deleted the replacement symlink',
+        )
+        self.assertEqual(os.readlink(link_path), replacement_target)
+        self.assertIn('leaving it', stdout)
+      finally:
+        if proc.poll() is None:
+          proc.kill()
+          proc.wait(timeout=5.0)
+        if conn is not None:
+          conn.close()
+        srv.close()
+
   def test_source_safety_invariants_and_eintr_zero_write_harness(self):
     """Verifies chmod-before-symlink, F_GETFL preservation, EINTR, and s == 0."""
     with open(self.c_file, 'r', encoding='utf-8') as f:
@@ -285,7 +343,10 @@ int main(void) {
     self.assertIn('flags | O_NONBLOCK', content)
     self.assertIn('errno == EINTR', content)
     self.assertIn('if (s == 0)', content)
-    self.assertIn('unlink(symlink_path);', content[symlink_idx:])
+    self.assertIn(
+        'unlink_symlink_if_owned(symlink_path, slave_name);',
+        content[symlink_idx:],
+    )
 
     harness_src = """
 #include <errno.h>

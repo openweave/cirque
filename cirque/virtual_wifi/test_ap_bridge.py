@@ -15,6 +15,7 @@
 
 import ast
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -854,6 +855,263 @@ class TestVirtualApL2Bridge(unittest.TestCase):
       self.assertEqual(len(join_calls), 1)
     finally:
       sta_sock.close()
+
+
+_HAS_PROCPS = bool(shutil.which('pkill') and shutil.which('pgrep'))
+
+
+class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
+  """Agent restart ordering (async pkill) and private runtime paths."""
+
+  def _make_bridge(self, run_fn, **kwargs):
+    return ap_bridge.VirtualApL2Bridge(
+        vwifi_host='127.0.0.1',
+        control_port=0,
+        data_port=5555,
+        ap_container='virtual-ap-1',
+        container_cli='docker',
+        run_fn=run_fn,
+        **kwargs,
+    )
+
+  def _record_lifecycle(self):
+    calls = []
+
+    def fake_run(cmd, *, input_bytes=None, timeout=15.0):
+      del timeout
+      calls.append((list(cmd), input_bytes))
+      return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+    bridge = self._make_bridge(fake_run)
+    bridge.start()
+    bridge.stop()
+    return calls
+
+  def test_default_agent_files_live_in_private_run_dir(self):
+    calls = self._record_lifecycle()
+    self.assertEqual(len(calls), 4)
+    prep, write, launch, cleanup = (c[0][-1] for c in calls)
+    script = calls[1][1].decode('utf-8')
+    for text in (prep, write, launch, cleanup, script):
+      self.assertNotIn('/tmp', text)
+    self.assertEqual(
+        ap_bridge.DEFAULT_AP_AGENT_RUNTIME_DIR, '/run/cirque_ap_bridge'
+    )
+    self.assertIn('install -d -m 0700 /run/cirque_ap_bridge', prep)
+    self.assertIn('[ ! -L /run/cirque_ap_bridge ]', prep)
+    self.assertIn('chmod 0700 /run/cirque_ap_bridge', prep)
+    self.assertLess(prep.index('umask 077'), prep.index('install -d'))
+    # Atomic write: temp file in the private dir, 0600, then rename.
+    tmp_path = '/run/cirque_ap_bridge/vwifi_ap_br0_agent.py.tmp'
+    self.assertTrue(write.startswith('umask 077 && cat > ' + tmp_path))
+    self.assertIn(f'chmod 0600 {tmp_path}', write)
+    self.assertIn(
+        f'mv -f {tmp_path} /run/cirque_ap_bridge/vwifi_ap_br0_agent.py', write
+    )
+    self.assertIn(f'rm -f {tmp_path}; exit 1', write)
+    self.assertTrue(launch.startswith('umask 077 && exec python3 '))
+    self.assertIn('> /run/cirque_ap_bridge/vwifi_ap_br0_agent.log', launch)
+    self.assertIn("LOCK_DIR = '/run/cirque_ap_bridge'", script)
+    self.assertIn('os.O_NOFOLLOW', script)
+    for shell in (prep, write, launch, cleanup):
+      res = subprocess.run(
+          ['sh', '-n', '-c', shell], capture_output=True, text=True, check=False
+      )
+      self.assertEqual(res.returncode, 0, res.stderr)
+
+  def test_start_and_stop_wait_for_old_agent_before_continuing(self):
+    calls = self._record_lifecycle()
+    prep = calls[0][0][-1]
+    cleanup = calls[-1][0][-1]
+    pattern = "'[/]run/cirque_ap_bridge/vwifi_ap_br0_agent\\.py'"
+    for shell in (prep, cleanup):
+      term = shell.index(f'pkill -f {pattern}')
+      wait = shell.index(f'while pgrep -f {pattern}')
+      kill = shell.index(f'pkill -9 -f {pattern}')
+      final = shell.index(f'! pgrep -f {pattern}')
+      self.assertLess(term, wait)
+      self.assertLess(wait, kill)
+      self.assertLess(kill, final)
+    # The fallback TAP detach in stop() only runs after the agent is gone.
+    self.assertLess(cleanup.index('! pgrep'), cleanup.index('nomaster'))
+    # In start() a surviving agent fails the prep step (no `|| true`).
+    self.assertTrue(prep.rstrip().endswith('>/dev/null 2>&1; }'))
+
+  def test_prep_failure_reports_surviving_agent(self):
+    def fake_run(cmd, *, input_bytes=None, timeout=15.0):
+      del input_bytes, timeout
+      return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='alive')
+
+    bridge = self._make_bridge(fake_run)
+    with self.assertRaisesRegex(RuntimeError, 'previous AP bridge agent'):
+      bridge.start()
+    self.assertFalse(bridge._running)
+
+  def test_rejects_shared_or_split_agent_directories(self):
+    for script_path, log_path in (
+        ('/tmp/agent.py', '/tmp/agent.log'),
+        ('/var/tmp/agent.py', '/var/tmp/agent.log'),
+        ('/dev/shm/agent.py', '/dev/shm/agent.log'),
+        ('/run/agent.py', '/run/agent.log'),
+        ('/agent.py', '/agent.log'),
+        ('/run/a/agent.py', '/run/b/agent.log'),
+    ):
+      with self.assertRaises(ValueError, msg=script_path):
+        ap_bridge.VirtualApL2Bridge(
+            data_port=1234,
+            agent_script_path=script_path,
+            agent_log_path=log_path,
+        )
+    bridge = ap_bridge.VirtualApL2Bridge(
+        data_port=1234,
+        agent_script_path='/run/custom_dir/a.py',
+        agent_log_path='/run/custom_dir/a.log',
+    )
+    self.assertEqual(bridge.agent_runtime_dir, '/run/custom_dir')
+
+  def _spawn_fake_agent(self, tmpdir, body):
+    path = os.path.join(tmpdir, 'fake_ap_agent.py')
+    with open(path, 'w', encoding='utf-8') as f:
+      f.write(
+          'import signal, sys, time\n'
+          + body
+          + "print('ready', flush=True)\n"
+          + 'time.sleep(60)\n'
+      )
+    proc = subprocess.Popen(
+        ['python3', path], stdout=subprocess.PIPE, text=True
+    )
+    self.addCleanup(self._reap, proc)
+    self.assertEqual(proc.stdout.readline().strip(), 'ready')
+    proc.stdout.close()
+    pattern = ap_bridge.shlex.quote(ap_bridge._pkill_exact_script_pattern(path))
+    return proc, pattern
+
+  @staticmethod
+  def _reap(proc):
+    if proc.poll() is None:
+      proc.kill()
+    proc.wait(timeout=5)
+
+  def _run_kill_wait(self, pattern, grace, kill_wait):
+    snippet = ap_bridge._kill_agent_and_wait_shell(
+        pattern, grace_seconds=grace, kill_wait_seconds=kill_wait
+    )
+    t0 = time.monotonic()
+    res = subprocess.run(
+        ['sh', '-c', snippet],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    return res, time.monotonic() - t0
+
+  @unittest.skipUnless(_HAS_PROCPS, 'requires pkill/pgrep')
+  def test_kill_wait_blocks_until_slow_agent_exits(self):
+    """A SIGTERM-handling agent that takes time to exit is waited for."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      proc, pattern = self._spawn_fake_agent(
+          tmpdir,
+          'def _term(*_):\n'
+          '  time.sleep(0.5)\n'
+          '  sys.exit(0)\n'
+          'signal.signal(signal.SIGTERM, _term)\n',
+      )
+      res, elapsed = self._run_kill_wait(pattern, grace=3.0, kill_wait=1.0)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      # The snippet returned only after the agent was gone (no SIGKILL).
+      self.assertIsNotNone(proc.poll())
+      self.assertEqual(proc.returncode, 0)
+      self.assertGreaterEqual(elapsed, 0.4)
+
+  @unittest.skipUnless(_HAS_PROCPS, 'requires pkill/pgrep')
+  def test_kill_wait_escalates_to_sigkill_after_grace(self):
+    """An agent ignoring SIGTERM is SIGKILLed after the grace period."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      proc, pattern = self._spawn_fake_agent(
+          tmpdir, 'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+      )
+      res, elapsed = self._run_kill_wait(pattern, grace=0.3, kill_wait=2.0)
+      self.assertEqual(res.returncode, 0, res.stderr)
+      self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+      self.assertGreaterEqual(elapsed, 0.25)
+      self.assertLess(elapsed, 10.0)
+
+  def _load_agent_module(self, tmpdir, lock_timeout):
+    script = ap_bridge._build_container_br0_tap_agent_script(
+        vwifi_host='127.0.0.1',
+        data_port=1,
+        lock_dir=tmpdir,
+        lock_timeout=lock_timeout,
+    )
+    path = os.path.join(tmpdir, 'agent_under_test.py')
+    with open(path, 'w', encoding='utf-8') as f:
+      f.write(script)
+    import importlib.util  # pylint: disable=g-import-not-at-top
+
+    spec = importlib.util.spec_from_file_location('agent_under_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, path
+
+  def test_agent_retries_flock_until_previous_holder_releases(self):
+    import fcntl  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      agent, _ = self._load_agent_module(tmpdir, lock_timeout=5.0)
+      self.assertEqual(
+          agent.LOCK_PATH,
+          os.path.join(tmpdir, 'vwifi_ap_bridge_vwifi_tap0.lock'),
+      )
+      holder = os.open(agent.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+      waiter = os.open(agent.LOCK_PATH, os.O_RDWR)
+      try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        t0 = time.monotonic()
+        self.assertFalse(agent._acquire_lock(waiter, timeout_s=0.3))
+        self.assertGreaterEqual(time.monotonic() - t0, 0.25)
+
+        release = threading.Timer(0.3, fcntl.flock, (holder, fcntl.LOCK_UN))
+        release.start()
+        try:
+          self.assertTrue(agent._acquire_lock(waiter, timeout_s=5.0))
+        finally:
+          release.join()
+      finally:
+        os.close(waiter)
+        os.close(holder)
+
+  def test_agent_exits_nonzero_when_lock_never_frees(self):
+    import fcntl  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      agent, path = self._load_agent_module(tmpdir, lock_timeout=0.5)
+      holder = os.open(agent.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+      try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        res = subprocess.run(
+            ['python3', path],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+      finally:
+        os.close(holder)
+      self.assertEqual(res.returncode, 1, res.stderr)
+      self.assertIn('could not acquire', res.stderr)
+
+  def test_agent_script_rejects_bad_lock_args(self):
+    with self.assertRaises(ValueError):
+      ap_bridge._build_container_br0_tap_agent_script(
+          vwifi_host='127.0.0.1', data_port=1, lock_dir='rel/dir'
+      )
+    for bad in (0, -1, 601):
+      with self.assertRaises(ValueError):
+        ap_bridge._build_container_br0_tap_agent_script(
+            vwifi_host='127.0.0.1', data_port=1, lock_timeout=bad
+        )
 
 
 if __name__ == '__main__':

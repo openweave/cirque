@@ -81,12 +81,18 @@
  *   3. Point <pty_symlink_path> at the PTY slave.
  *   4. poll() both fds and copy bytes PTY->TCP and TCP->PTY until the TCP
  *      peer closes, a fatal I/O error occurs, or SIGINT/SIGTERM arrives.
- *   5. Print byte counters for each direction and exit 0.
+ *   5. Remove <pty_symlink_path> only if it still points at this bridge's
+ *      PTY slave, print byte counters for each direction and exit 0.
  *
  * The symlink is created *after* the TCP connection succeeds so the HAL
  * never attaches to a PTY with no server behind it. EIO on the PTY master
  * is tolerated: it is what Linux returns while no process has the slave
  * open (e.g. while the HAL restarts).
+ *
+ * On exit the symlink is removed only when it still resolves to this
+ * process's own PTY slave. A replacement bridge may already have repointed
+ * the path at its own PTY; a stale bridge shutting down later must not
+ * delete the replacement's link.
  *
  * EXIT CODES
  * ----------
@@ -117,6 +123,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -230,6 +237,33 @@ static void write_all_to_pty(int master_fd, const uint8_t *buf, ssize_t n) {
     }
 }
 
+/* Removes `symlink_path` only if it is still a symlink whose target equals
+ * `slave_path` (this bridge's PTY slave). If another bridge has since
+ * replaced the link, it is left alone. There is an unavoidable window
+ * between readlink() and unlink(); it is only reachable if a replacement
+ * bridge publishes its link in that instant, which the launcher avoids by
+ * starting the replacement after stopping the old bridge. */
+static void unlink_symlink_if_owned(const char *symlink_path,
+                                    const char *slave_path) {
+    char target[PATH_MAX];
+    ssize_t len = readlink(symlink_path, target, sizeof(target) - 1);
+    if (len < 0) {
+        if (errno != ENOENT) {
+            perror("readlink");
+        }
+        return;
+    }
+    target[len] = '\0';
+    if (strcmp(target, slave_path) != 0) {
+        printf("[pty_bridge] %s now points to %s (not %s); leaving it\n",
+               symlink_path, target, slave_path);
+        return;
+    }
+    if (unlink(symlink_path) < 0 && errno != ENOENT) {
+        perror("unlink");
+    }
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 4) {
         fprintf(
@@ -302,8 +336,13 @@ int main(int argc, char *argv[]) {
         return 4;
     }
 
-    char *slave_name = ptsname(master_fd);
-    if (!slave_name) {
+    /* ptsname() returns a static buffer; keep a private copy because the
+     * exact path is compared against the symlink target at exit. */
+    const char *pts = ptsname(master_fd);
+    char slave_name[PATH_MAX];
+    if (!pts ||
+        snprintf(slave_name, sizeof(slave_name), "%s", pts) >=
+            (int)sizeof(slave_name)) {
         perror("ptsname");
         close(master_fd);
         return 5;
@@ -465,7 +504,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    unlink(symlink_path);
+    unlink_symlink_if_owned(symlink_path, slave_name);
     printf("[pty_bridge] Exiting. Stats: PTY->TCP: %ld, TCP->PTY: %ld\n",
            total_pty_to_tcp, total_tcp_to_pty);
     close(master_fd);
