@@ -2089,24 +2089,65 @@ class DockerVirtualWiFiManager:
         to_connect.append(
             (station_id, self._deferred_auto_connect.pop(station_id))
         )
-    for station_id, entry in to_connect:
-      req_psk = entry.get('psk')
-      target_psk = req_psk if req_psk is not None else ap_psk
-      logger.info(
-          'auto-connect fired for station %s (ssid: %s)',
-          station_id,
-          actual_ssid,
+    # Entries were claimed under the lock so a concurrent callback cannot fire
+    # the same station twice. If an attempt raises, the stations that have not
+    # been attempted yet are put back so a later AP registration retries them
+    # instead of silently dropping them.
+    for idx, (station_id, entry) in enumerate(to_connect):
+      try:
+        self._fire_deferred_auto_connect(
+            station_id, entry, actual_ssid, ap_psk
+        )
+      except BaseException:
+        self._restore_deferred_auto_connect(to_connect[idx + 1 :])
+        raise
+
+  def _fire_deferred_auto_connect(
+      self,
+      station_id: str,
+      entry: Dict[str, object],
+      actual_ssid: str,
+      ap_psk: str,
+  ) -> None:
+    """Connects one previously deferred station to the registered AP."""
+    req_psk = entry.get('psk')
+    target_psk = req_psk if req_psk is not None else ap_psk
+    logger.info(
+        'auto-connect fired for station %s (ssid: %s)',
+        station_id,
+        actual_ssid,
+    )
+    res = self.connect_station_to_ap(station_id, actual_ssid, target_psk)
+    container = entry.get('container')
+    if res.get('ok') and container is not None:
+      try:
+        container.exec_run(
+            '/usr/sbin/dhcpcd -1 -4 --noipv4ll --nohook resolv.conf wlan0',
+            detach=True,
+        )
+      except Exception as e:
+        logger.warning('Failed to run dhcpcd on %s: %s', station_id, e)
+
+  def _restore_deferred_auto_connect(
+      self, entries: List[Tuple[str, Dict[str, object]]]
+  ) -> None:
+    """Re-defers unattempted stations without clobbering newer entries.
+
+    Stations unregistered while the callback was running are not resurrected.
+    """
+    restored: List[str] = []
+    with self._lock:
+      for station_id, entry in entries:
+        if station_id not in self._station_indices:
+          continue
+        self._deferred_auto_connect.setdefault(station_id, entry)
+        restored.append(station_id)
+    if restored:
+      logger.warning(
+          'auto-connect aborted; re-deferred %d station(s): %s',
+          len(restored),
+          ', '.join(restored),
       )
-      res = self.connect_station_to_ap(station_id, actual_ssid, target_psk)
-      container = entry.get('container')
-      if res.get('ok') and container is not None:
-        try:
-          container.exec_run(
-              '/usr/sbin/dhcpcd -1 -4 --noipv4ll --nohook resolv.conf wlan0',
-              detach=True,
-          )
-        except Exception as e:
-          logger.warning('Failed to run dhcpcd on %s: %s', station_id, e)
 
   def register_ap(
       self,

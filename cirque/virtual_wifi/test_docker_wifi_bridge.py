@@ -329,6 +329,93 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
     ):
       manager._on_ap_registered(mock_ap_state)
 
+  def test_on_ap_registered_failure_keeps_unattempted_stations_deferred(self):
+    """A raising first attempt must not drop the other deferred stations."""
+    vwifi_server = VirtualWiFiServer(pcap_dir=None)
+    manager = DockerVirtualWiFiManager(
+        server=vwifi_server, runtime_dir=self.tmp_dir
+    )
+    self.addCleanup(manager.stop_all)
+    station_ids = ['sta_a', 'sta_b', 'sta_c']
+    for idx, sid in enumerate(station_ids, start=1):
+      manager.register_station(sid, idx=idx, is_ap=False)
+      manager._deferred_auto_connect[sid] = {
+          'ssid': 'LateAP',
+          'psk': 'LatePass123',
+          'container': None,
+      }
+    # A station waiting for a different SSID must be left untouched.
+    manager.register_station('sta_other', idx=9, is_ap=False)
+    other_entry = {'ssid': 'OtherAP', 'psk': 'x' * 8, 'container': None}
+    manager._deferred_auto_connect['sta_other'] = other_entry
+
+    attempted = []
+
+    def _connect(station_id, ssid, psk):
+      del ssid, psk
+      attempted.append(station_id)
+      raise RuntimeError('docker exec failed')
+
+    ap_state = MagicMock()
+    ap_state.ssid = 'LateAP'
+    ap_state.psk = 'LatePass123'
+    with patch.object(manager, '_ensure_ap_services'), patch.object(
+        manager, 'connect_station_to_ap', side_effect=_connect
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'docker exec failed'):
+        manager._on_ap_registered(ap_state)
+
+    self.assertEqual(len(attempted), 1)
+    first = attempted[0]
+    remaining = [sid for sid in station_ids if sid != first]
+    self.assertNotIn(first, manager._deferred_auto_connect)
+    for sid in remaining:
+      self.assertIn(sid, manager._deferred_auto_connect)
+      self.assertEqual(manager._deferred_auto_connect[sid]['ssid'], 'LateAP')
+    self.assertIs(manager._deferred_auto_connect['sta_other'], other_entry)
+
+    # A later registration of the same SSID retries the re-deferred stations.
+    with patch.object(manager, '_ensure_ap_services'), patch.object(
+        manager, 'connect_station_to_ap', return_value={'ok': True}
+    ) as mock_connect:
+      manager._on_ap_registered(ap_state)
+    self.assertCountEqual(
+        [c.args[0] for c in mock_connect.call_args_list], remaining
+    )
+    for sid in station_ids:
+      self.assertNotIn(sid, manager._deferred_auto_connect)
+
+  def test_on_ap_registered_failure_does_not_resurrect_unregistered(self):
+    """Re-deferral skips stations unregistered during the callback."""
+    vwifi_server = VirtualWiFiServer(pcap_dir=None)
+    manager = DockerVirtualWiFiManager(
+        server=vwifi_server, runtime_dir=self.tmp_dir
+    )
+    self.addCleanup(manager.stop_all)
+    for idx, sid in enumerate(['sta_a', 'sta_b'], start=1):
+      manager.register_station(sid, idx=idx, is_ap=False)
+      manager._deferred_auto_connect[sid] = {
+          'ssid': 'LateAP',
+          'psk': None,
+          'container': None,
+      }
+
+    def _connect(station_id, ssid, psk):
+      del ssid, psk
+      other = 'sta_b' if station_id == 'sta_a' else 'sta_a'
+      manager.unregister_station(other)
+      raise RuntimeError('boom')
+
+    ap_state = MagicMock()
+    ap_state.ssid = 'LateAP'
+    ap_state.psk = 'LatePass123'
+    with patch.object(manager, '_ensure_ap_services'), patch.object(
+        manager, 'connect_station_to_ap', side_effect=_connect
+    ):
+      with self.assertRaises(RuntimeError):
+        manager._on_ap_registered(ap_state)
+    self.assertEqual(manager._deferred_auto_connect, {})
+
   def test_docker_manager_register_ap_passthrough(self):
     """Verify register_ap delegates to server.register_ap -> L1132."""
     vwifi_server = VirtualWiFiServer(pcap_dir=None)
