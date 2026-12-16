@@ -18,6 +18,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -836,7 +837,7 @@ class TestMultiApDbusAndCtrlIface(unittest.TestCase):
 
     def run_cli(*args):
       return subprocess.run(
-          [self.mgr.wpa_cli_path, '-p', wpa_dir, '-i', 'wlan0', *args],
+          [sys.executable, self.mgr.wpa_cli_path, '-p', wpa_dir, '-i', 'wlan0', *args],
           capture_output=True,
           text=True,
           timeout=5.0,
@@ -885,7 +886,7 @@ class TestMultiApDbusAndCtrlIface(unittest.TestCase):
     t = threading.Thread(target=_serve_once, daemon=True)
     t.start()
     peer_r = subprocess.run(
-        [self.mgr.wpa_cli_path, '-p', custom_dir, '-i', 'wlan1', 'ping'],
+        [sys.executable, self.mgr.wpa_cli_path, '-p', custom_dir, '-i', 'wlan1', 'ping'],
         capture_output=True,
         text=True,
         timeout=5.0,
@@ -933,7 +934,7 @@ class TestMultiApDbusAndCtrlIface(unittest.TestCase):
     )
     self.wpa.attach_ctrl_iface(long_sid, long_dir, ifname='wlan0')
     ping_long = subprocess.run(
-        [self.mgr.wpa_cli_path, '-p', long_dir, '-i', 'wlan0', 'ping'],
+        [sys.executable, self.mgr.wpa_cli_path, '-p', long_dir, '-i', 'wlan0', 'ping'],
         capture_output=True,
         text=True,
         timeout=5.0,
@@ -961,7 +962,7 @@ class TestMultiApDbusAndCtrlIface(unittest.TestCase):
       )
       deep_wpa.attach_ctrl_iface('sta_deep', deep_dir, ifname='wlan0')
       ping_deep = subprocess.run(
-          [deep_mgr.wpa_cli_path, '-p', deep_dir, '-i', 'wlan0', 'ping'],
+          [sys.executable, deep_mgr.wpa_cli_path, '-p', deep_dir, '-i', 'wlan0', 'ping'],
           capture_output=True,
           text=True,
           timeout=5.0,
