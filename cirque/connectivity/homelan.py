@@ -116,14 +116,16 @@ class HomeLan:
     self.__name = name
     self.__internal = internal
     self.__ipv6 = ipv6
-    self._client = docker_client or create_container_client()
-    self._runtime = detect_runtime(self._client)
+    self._client = None
+    self._runtime = None
     self._network = None
     self._bridge_interface = None
     self._netavark_isolated = False
     self.subnet = None
     self.gateway = None
     self._ipv6_nat_subnet = None
+    self._client = docker_client or create_container_client()
+    self._runtime = detect_runtime(self._client)
     if 'ipvlan' in self.__name:
       require_rootful_feature(
           'ipvlan network',
@@ -420,13 +422,20 @@ class HomeLan:
 
   def close(self):
     if self._network is not None or self.subnet:
-      try:
-        net = self._network or self._client.networks.get(self.__name)
-        net.remove()
-      except Exception as exc:  # pylint: disable=broad-exception-caught
-        self.logger.error('Failed to remove home lan %s: %s', self.__name, exc)
+      if self._client is not None:
+        try:
+          net = self._network or self._client.networks.get(self.__name)
+          net.remove()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          self.logger.error(
+              'Failed to remove home lan %s: %s', self.__name, exc
+          )
       self._network = None
     if not self.subnet and not getattr(self, '_ipv6_nat_subnet', None):
+      return
+    if self._runtime is None:
+      self.gateway = None
+      self.subnet = None
       return
     if self.__ipv6 and not self._runtime.is_rootless:
       self._disable_ipv6_external_access()

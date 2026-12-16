@@ -97,6 +97,22 @@ def _read_bounded_http_response(
         close_fn()
 
 
+def _write_bytes_nofollow(path: str, data: bytes) -> None:
+  """Writes `data` to `path` with O_NOFOLLOW and mode 0o644."""
+  open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+  if hasattr(os, 'O_NOFOLLOW'):
+    open_flags |= os.O_NOFOLLOW
+  fd = os.open(path, open_flags, 0o644)
+  try:
+    os.fchmod(fd, 0o644)
+    fp = os.fdopen(fd, 'wb')
+  except Exception:
+    os.close(fd)
+    raise
+  with fp:
+    fp.write(data)
+
+
 def _fetch_file_content(
     test_instance: Any, device_id: str, cmd: str
 ) -> bytes:
@@ -319,8 +335,7 @@ def _save_android_screen_recordings(
     if content:
       canonical_path = os.path.join(log_dir, rec_name)
       try:
-        with open(canonical_path, 'wb') as fp:
-          fp.write(content)
+        _write_bytes_nofollow(canonical_path, content)
         if hasattr(test_instance, 'logger') and test_instance.logger:
           test_instance.logger.info(
               'Saved screen recording (%d bytes) to %s',
@@ -464,8 +479,7 @@ def _save_android_coverage_files(
       if content:
         prof_name = f"{short_id}-{os.path.basename(remote_path)}"
         dest_path = os.path.join(coverage_path, prof_name)
-        with open(dest_path, 'wb') as fp:
-          fp.write(content)
+        _write_bytes_nofollow(dest_path, content)
         if hasattr(test_instance, 'logger') and test_instance.logger:
           test_instance.logger.info(
               'Saved Android coverage file (%d bytes) to %s',
@@ -550,8 +564,7 @@ def save_android_emulator_diagnostics(
       content = _fetch_file_content(
           test_instance, dev_id, 'cat /tmp/emulator.log'
       )
-      with open(emu_path, 'wb') as fp:
-        fp.write(content)
+      _write_bytes_nofollow(emu_path, content)
       if hasattr(test_instance, 'logger') and test_instance.logger:
         test_instance.logger.info(
             'Saved Android emulator log (%d bytes) to %s',
@@ -604,8 +617,7 @@ def save_android_emulator_diagnostics(
         content = _fetch_file_content(
             test_instance, dev_id, CMD_LOGCAT_BOUNDED
         )
-        with open(logcat_path, 'wb') as fp:
-          fp.write(content)
+        _write_bytes_nofollow(logcat_path, content)
         if hasattr(test_instance, 'logger') and test_instance.logger:
           test_instance.logger.info(
               'Saved Android logcat (%d bytes) to %s',
@@ -631,8 +643,7 @@ def save_android_emulator_diagnostics(
         bt_path = os.path.join(log_dir, bt_file)
         try:
           content = _fetch_file_content(test_instance, dev_id, cmd)
-          with open(bt_path, 'wb') as fp:
-            fp.write(content)
+          _write_bytes_nofollow(bt_path, content)
           if hasattr(test_instance, 'logger') and test_instance.logger:
             test_instance.logger.info(
                 'Saved Android %s (%d bytes) to %s',
@@ -672,8 +683,7 @@ def save_android_emulator_diagnostics(
         except Exception as cmd_err:  # pylint: disable=broad-except
           out = f'<command failed: {cmd_err}>\n'
         state_outputs.append(f'=== {cmd} ===\n{out}\n')
-      with open(state_path, 'wb') as fp:
-        fp.write(''.join(state_outputs).encode('utf-8'))
+      _write_bytes_nofollow(state_path, ''.join(state_outputs).encode('utf-8'))
       if hasattr(test_instance, 'logger') and test_instance.logger:
         test_instance.logger.info(
             'Saved Android emulator state to %s', state_path

@@ -20,6 +20,7 @@ import pickle
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -557,6 +558,63 @@ class TestWpaDbusDaemonSaveConfigAndErrorGuard(unittest.TestCase):
       wpa_dbus_daemon._wait_for_bus_name_owner(
           bad_conn, 'fi.w1.wpa_supplicant1', timeout_s=1.0
       )
+
+  def test_ap_scan_flags_redacted_psk_sae_and_open_classification(self):
+    """Redacted-PSK SAE/WPA3/PSK APs are never misclassified as [ESS] open."""
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='SAE', psk='')
+        ),
+        '[WPA2-PSK-CCMP][WPA2-PSK+SAE-CCMP][ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='WPA3', psk='')
+        ),
+        '[WPA2-PSK-CCMP][WPA2-PSK+SAE-CCMP][ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='WPA2-PSK+SAE', psk='')
+        ),
+        '[WPA2-PSK-CCMP][WPA2-PSK+SAE-CCMP][ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='PSK', psk='')
+        ),
+        '[WPA2-PSK-CCMP][ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='WPA2', psk='')
+        ),
+        '[WPA2-PSK-CCMP][ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='OPEN', psk='ignored')
+        ),
+        '[ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='NONE', psk='')
+        ),
+        '[ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='', psk='')
+        ),
+        '[ESS]',
+    )
+    self.assertEqual(
+        wpa_dbus_daemon._ap_scan_flags(
+            SimpleNamespace(security='', psk='secret')
+        ),
+        '[WPA2-PSK-CCMP][ESS]',
+    )
 
 
 if __name__ == '__main__':

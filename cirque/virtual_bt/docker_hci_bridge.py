@@ -530,7 +530,7 @@ class VirtualPtyHciBridge:
     thread = self._thread
     if (
         thread is not None
-        and thread.is_alive()
+        and thread.ident is not None
         and thread is not threading.current_thread()
     ):
       thread.join(timeout=2.0)

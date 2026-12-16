@@ -714,15 +714,14 @@ class VirtualWiFiServer:
     dst_ap = dst_st.associated_ap_id
     if src_ap and dst_ap:
       return src_ap == dst_ap
+    if (not src_ap and src_st.is_ap_bridge) or (
+        not dst_ap and dst_st.is_ap_bridge
+    ):
+      return True
     # Backward-compatible fallback for single-AP or AP-less unit tests where
-    # bridges or manually completed test stations have associated_ap_id == ''.
-    if len(self._aps) <= 1:
-      if not src_ap and not dst_ap:
-        return True
-      if (not src_ap and src_st.is_ap_bridge) or (
-          not dst_ap and dst_st.is_ap_bridge
-      ):
-        return True
+    # manually completed test stations have associated_ap_id == ''.
+    if len(self._aps) <= 1 and not src_ap and not dst_ap:
+      return True
     return False
 
   def register_ap(
@@ -1467,6 +1466,24 @@ class VirtualWiFiServer:
       buffer.extend(chunk)
     return bytes(buffer)
 
+  @staticmethod
+  def _extract_eapol_payload(frame: bytes) -> Optional[bytes]:
+    """Peels up to 4 802.1Q/802.1ad VLAN tags and returns EAPOL payload."""
+    offset = 12
+    for _ in range(4):
+      if len(frame) < offset + 2:
+        return None
+      ethertype = frame[offset : offset + 2]
+      if ethertype in (b'\x81\x00', b'\x88\xa8'):
+        offset += 4
+        continue
+      if ethertype == b'\x88\x8e':
+        return frame[offset + 2 :]
+      return None
+    if len(frame) >= offset + 2 and frame[offset : offset + 2] == b'\x88\x8e':
+      return frame[offset + 2 :]
+    return None
+
   def _relay_l2_frame(self, station_id: str, frame: bytes) -> None:
     """Forwards an Ethernet frame between WPA2-authenticated stations.
 
@@ -1485,15 +1502,10 @@ class VirtualWiFiServer:
     out_pkt = struct.pack('!H', len(fixed_frame)) + fixed_frame
     target_socks: List[socket.socket] = []
 
-    # Intercept EAPOL frames (Ethertype 0x888E, including 802.1Q-tagged) at
-    # offset 12..14 (or 16..18) so they never leak to peer sockets or bridges.
-    is_vlan_eapol = (
-        len(frame) >= 18
-        and frame[12:14] == b'\x81\x00'
-        and frame[16:18] == b'\x88\x8e'
-    )
-    if (len(frame) >= 14 and frame[12:14] == b'\x88\x8e') or is_vlan_eapol:
-      eapol_payload = frame[18:] if is_vlan_eapol else frame[14:]
+    # Intercept EAPOL frames (Ethertype 0x888E, including stacked
+    # 802.1Q/802.1ad VLAN tags) so they never leak to peer sockets or bridges.
+    eapol_payload = self._extract_eapol_payload(frame)
+    if eapol_payload is not None:
       eapol_writers: List[Any] = []
       with self._lock:
         if self._pcap_medium_writer is not None:
@@ -1596,7 +1608,7 @@ class VirtualWiFiServer:
           if (
               learned_peer is None
               and not src_ap
-              and len(self._aps) <= 1
+              and (len(self._aps) <= 1 or is_ap_bridge)
           ):
             learned_peer = self._mac_to_station.get(dst_mac)
           if learned_peer is not None:

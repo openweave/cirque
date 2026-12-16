@@ -53,6 +53,8 @@ DEFAULT_AP_AGENT_LOG_PATH = '/tmp/vwifi_ap_br0_agent.log'
 
 ETHERTYPE_EAPOL_BYTES = b'\x88\x8e'
 ETHERTYPE_VLAN_BYTES = b'\x81\x00'
+ETHERTYPE_VLAN_8021AD_BYTES = b'\x88\xa8'
+MAX_VLAN_TAGS = 4
 
 _IFACE_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$')
 _STATION_ID_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
@@ -71,19 +73,24 @@ class BridgeStationRegistration:
   mac_addr: str = ''
   state: str = ''
   is_ap_bridge: bool = True
+  ap_id: str = ''
 
 
 def is_eapol_frame(frame: bytes) -> bool:
   """Returns True when `frame` carries an 802.1X EAPOL (0x888E) Ethertype."""
-  if len(frame) >= 14 and frame[12:14] == ETHERTYPE_EAPOL_BYTES:
-    return True
-  if (
-      len(frame) >= 18
-      and frame[12:14] == ETHERTYPE_VLAN_BYTES
-      and frame[16:18] == ETHERTYPE_EAPOL_BYTES
-  ):
-    return True
-  return False
+  offset = 12
+  for _ in range(MAX_VLAN_TAGS):
+    if len(frame) < offset + 2:
+      return False
+    ethertype = frame[offset : offset + 2]
+    if ethertype in (ETHERTYPE_VLAN_BYTES, ETHERTYPE_VLAN_8021AD_BYTES):
+      offset += 4
+      continue
+    return ethertype == ETHERTYPE_EAPOL_BYTES
+  return (
+      len(frame) >= offset + 2
+      and frame[offset : offset + 2] == ETHERTYPE_EAPOL_BYTES
+  )
 
 
 def _validate_iface(iface: str, field_name: str = 'iface') -> str:
@@ -218,15 +225,19 @@ def _build_container_br0_tap_agent_script(
 
 
       def _is_eapol(frame):
-          if len(frame) >= 14 and frame[12:14] == b'\\x88\\x8e':
-              return True
-          if (
-              len(frame) >= 18
-              and frame[12:14] == b'\\x81\\x00'
-              and frame[16:18] == b'\\x88\\x8e'
-          ):
-              return True
-          return False
+          offset = 12
+          for _ in range(4):
+              if len(frame) < offset + 2:
+                  return False
+              ethertype = frame[offset:offset + 2]
+              if ethertype in (b'\\x81\\x00', b'\\x88\\xa8'):
+                  offset += 4
+                  continue
+              return ethertype == b'\\x88\\x8e'
+          return (
+              len(frame) >= offset + 2
+              and frame[offset:offset + 2] == b'\\x88\\x8e'
+          )
 
 
       def _run_shell(cmd):
@@ -380,6 +391,7 @@ class VirtualApL2Bridge:
     control_port: VirtualWiFiServer JSON control port (0 skips control RPC).
     data_port: VirtualWiFiServer L2 data port.
     station_id: Station identifier registered with `is_ap_bridge=True`.
+    ap_id: Optional AP identifier bound via `register_station(..., ap_id=...)`.
     mac_addr: Optional explicit MAC address for the bridge station.
     ap_container: Docker container name for `virtual_ap`, or None for stream
       mode.
@@ -401,6 +413,7 @@ class VirtualApL2Bridge:
       control_port: int = 0,
       data_port: int = 0,
       station_id: str = DEFAULT_AP_BRIDGE_STATION_ID,
+      ap_id: Optional[str] = None,
       mac_addr: Optional[str] = None,
       ap_container: Optional[str] = None,
       tap_iface: str = DEFAULT_AP_TAP_IFACE,
@@ -416,6 +429,8 @@ class VirtualApL2Bridge:
     self.control_port = int(control_port)
     self.data_port = int(data_port)
     self.station_id = _validate_station_id(station_id)
+    cleaned_ap_id = str(ap_id).strip() if ap_id is not None else ''
+    self.ap_id: Optional[str] = cleaned_ap_id or None
     self.mac_addr = str(mac_addr).strip() if mac_addr else None
     self.ap_container = (
         _validate_container_name(ap_container) if ap_container else None
@@ -466,6 +481,8 @@ class VirtualApL2Bridge:
     }
     if self.mac_addr:
       req['mac_addr'] = self.mac_addr
+    if self.ap_id:
+      req['ap_id'] = self.ap_id
     resp = self._control_rpc(req)
     if not resp.get('ok'):
       raise RuntimeError(
@@ -477,6 +494,7 @@ class VirtualApL2Bridge:
         mac_addr=str(station_info.get('mac_addr', self.mac_addr or '')),
         state=str(station_info.get('state', '')),
         is_ap_bridge=bool(station_info.get('is_ap_bridge', True)),
+        ap_id=str(station_info.get('associated_ap_id', self.ap_id or '')),
     )
 
   def _docker_exec(
@@ -653,7 +671,11 @@ class VirtualApL2Bridge:
         sock.shutdown(socket.SHUT_RDWR)
       with contextlib.suppress(OSError):
         sock.close()
-    if rx_thread is not None and rx_thread.is_alive():
+    if (
+        rx_thread is not None
+        and rx_thread.ident is not None
+        and rx_thread is not threading.current_thread()
+    ):
       rx_thread.join(timeout=1.5)
 
     if was_running and self.ap_container is not None:
@@ -687,6 +709,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
   parser.add_argument('--control-port', type=int, default=0)
   parser.add_argument('--data-port', type=int, required=True)
   parser.add_argument('--station-id', default=DEFAULT_AP_BRIDGE_STATION_ID)
+  parser.add_argument('--ap-id', default='')
   parser.add_argument('--ap-container', default='')
   parser.add_argument('--docker-host', default='')
   parser.add_argument('--container-cli', default='')
@@ -703,6 +726,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
       control_port=args.control_port,
       data_port=args.data_port,
       station_id=args.station_id,
+      ap_id=args.ap_id.strip() or None,
       ap_container=args.ap_container.strip() or None,
       docker_host=args.docker_host.strip() or None,
       container_cli=args.container_cli.strip() or None,

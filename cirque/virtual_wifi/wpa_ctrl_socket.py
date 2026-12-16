@@ -177,11 +177,15 @@ class WpaCtrlIfaceServer:
       station_id: str,
       host_wpa_dir: str,
       ifname: str = 'wlan0',
+      chmod_dir: Optional[bool] = None,
   ) -> str:
     """Binds <host_wpa_dir>/<ifname> and starts servicing ctrl_iface cmds."""
     self.detach(station_id)
+    dir_existed = os.path.exists(host_wpa_dir)
     os.makedirs(host_wpa_dir, exist_ok=True)
-    os.chmod(host_wpa_dir, CONTAINER_RUNTIME_DIR_MODE)
+    should_chmod = (not dir_existed) if chmod_dir is None else bool(chmod_dir)
+    if should_chmod:
+      os.chmod(host_wpa_dir, CONTAINER_RUNTIME_DIR_MODE)
     sock_path = os.path.join(host_wpa_dir, ifname)
     sock = bind_unix_dgram_listener(sock_path, chmod_mode=0o666)
     try:
