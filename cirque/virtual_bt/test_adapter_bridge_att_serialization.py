@@ -1025,6 +1025,39 @@ class SendAttRequestSerializationTest(unittest.TestCase):
     )])
     self.assertEqual(len(stub_sent), 3)
 
+  def test_build_callback_batch_orders_pre_writes_before_disc_and_conn(self):
+    batch = VirtualBluezAdapterBridge._build_callback_batch(
+        pre_att_callbacks=[('cccd', (0x0010, 1))],
+        pre_writes=[b'pre-write'],
+        pre_inds=[b'pre-ind'],
+        pre_cfms=1,
+        disconnected_conns=[(_CONN_HANDLE, _PEER_ADDR)],
+        readvertise_params=(b'\x02', b'', None),
+        new_conns=[(_CONN_HANDLE, _ALT_PEER_ADDR)],
+        new_discoveries=[(_ALT_PEER_ADDR, {'rssi': -45})],
+        post_att_callbacks=[('cccd', (0x0012, 2))],
+        post_writes=[b'post-write'],
+        post_inds=[b'post-ind'],
+        post_cfms=1,
+    )
+    self.assertEqual(
+        batch,
+        [
+            ('cccd', (0x0010, 1)),
+            ('write', (b'pre-write',)),
+            ('indication', (b'pre-ind',)),
+            ('confirm', ()),
+            ('disc', (_CONN_HANDLE, _PEER_ADDR)),
+            ('readvertise', (b'\x02', b'', None)),
+            ('conn', (_CONN_HANDLE, _ALT_PEER_ADDR)),
+            ('discovery', (_ALT_PEER_ADDR, {'rssi': -45})),
+            ('cccd', (0x0012, 2)),
+            ('write', (b'post-write',)),
+            ('indication', (b'post-ind',)),
+            ('confirm', ()),
+        ],
+    )
+
 
 if __name__ == '__main__':
   unittest.main()
