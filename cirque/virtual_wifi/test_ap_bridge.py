@@ -20,6 +20,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -979,7 +980,7 @@ class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
           + 'time.sleep(60)\n'
       )
     proc = subprocess.Popen(
-        ['python3', path], stdout=subprocess.PIPE, text=True
+        [sys.executable, path], stdout=subprocess.PIPE, text=True
     )
     self.addCleanup(self._reap, proc)
     self.assertEqual(proc.stdout.readline().strip(), 'ready')
@@ -1091,7 +1092,7 @@ class TestApBridgeAgentLifecycleHardening(unittest.TestCase):
       try:
         fcntl.flock(holder, fcntl.LOCK_EX)
         res = subprocess.run(
-            ['python3', path],
+            [sys.executable, path],
             capture_output=True,
             text=True,
             timeout=20,

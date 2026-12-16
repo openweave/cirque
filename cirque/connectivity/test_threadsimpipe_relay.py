@@ -136,7 +136,7 @@ class ThreadSimPipeSinglePtyTest(unittest.TestCase):
         os.path.join(os.path.dirname(__file__), '../..')
     )
     with open(self.radio_script_path, 'w') as f:
-      f.write('#!/usr/bin/env python3\n')
+      f.write(f'#!{sys.executable}\n')
       f.write('import os, sys, time, select, threading\n')
       f.write(f'sys.path.insert(0, {repo_root!r})\n')
       f.write('from cirque.connectivity.threadsimpipe \\\n')

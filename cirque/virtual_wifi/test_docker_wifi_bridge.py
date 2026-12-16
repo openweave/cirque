@@ -40,10 +40,12 @@ import shutil
 import socket
 import struct
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+from cirque.virtual_wifi import docker_wifi_bridge
 from cirque.virtual_wifi.docker_wifi_bridge import (
     DockerVirtualWiFiManager,
     VirtualDhcpServer,
@@ -53,6 +55,30 @@ from cirque.virtual_wifi.docker_wifi_bridge import (
     _write_pcap_frames,
 )
 from cirque.virtual_wifi.server import VirtualWiFiServer
+
+
+def _scripted_recv_exact(responses):
+  """Returns a _recv_exact stand-in scripted only for the calling thread.
+
+  Background threads (VirtualWiFiServer handlers, L2 bridges left over from
+  earlier connects) also call the module-global _recv_exact. A plain list
+  side_effect lets them consume the scripted frames or raise StopIteration
+  once the list is exhausted, which makes handshake tests flaky. This helper
+  serves `responses` only to the thread that created it, returns None (EOF)
+  once they run out, and delegates every other thread to the real function.
+  """
+  real_recv_exact = docker_wifi_bridge._recv_exact
+  owner = threading.current_thread()
+  pending = list(responses)
+  lock = threading.Lock()
+
+  def _fake(sock, num_bytes):
+    if threading.current_thread() is not owner:
+      return real_recv_exact(sock, num_bytes)
+    with lock:
+      return pending.pop(0) if pending else None
+
+  return _fake
 
 
 class TestDockerWiFiBridgeEdges(unittest.TestCase):
@@ -801,7 +827,7 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
           # Patch connect_station_to_ap internal _recv_next_eapol
           with patch(
               'cirque.virtual_wifi.docker_wifi_bridge._recv_exact',
-              side_effect=[
+              side_effect=_scripted_recv_exact([
                   struct.pack('!H', 114),
                   b'\x02\x00\x00\x00\x02\x11\x02\x00\x00\x00\x01\x00\x88\x8e'
                   + raw_eapol,
@@ -809,7 +835,7 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
                   b'\x02\x00\x00\x00\x02\x11\x02\x00\x00\x00\x01\x00\x88\x8e'
                   + raw_eapol,
                   None,
-              ],
+              ]),
           ):
             mock_supp_frames = [b'msg2', b'msg4']
             with patch.object(
@@ -864,7 +890,7 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
       # Pass flen == 0 to hit L1244
       with patch(
           'cirque.virtual_wifi.docker_wifi_bridge._recv_exact',
-          side_effect=[
+          side_effect=_scripted_recv_exact([
               struct.pack('!H', 0),  # flen == 0 -> L1244
               struct.pack('!H', 114),
               b'\x02\x00\x00\x00\x02\x11\x02\x00\x00\x00\x01\x00\x88\x8e'
@@ -873,7 +899,7 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
               b'\x02\x00\x00\x00\x02\x11\x02\x00\x00\x00\x01\x00\x88\x8e'
               + raw_eapol,
               None,
-          ],
+          ]),
       ):
         state_changes_fail = []
         res = manager.connect_station_to_ap(

@@ -17,6 +17,7 @@ import json
 import os
 import socket
 import struct
+import sys
 import time
 import unittest
 from unittest import mock
@@ -1899,7 +1900,7 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
 
         # Query all
         out = subprocess.check_output(
-            [iwlist_bin, 'wlan0', 'scan'], text=True
+            [sys.executable, iwlist_bin, 'wlan0', 'scan'], text=True
         )
         self.assertIn('TargetSSID', out)
         # Quality calculation for -30 dBm: (-30 + 100) * 70 / 50 = 70 * 70 / 50 = 98 -> capped at 70
@@ -1908,13 +1909,13 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
 
         # Filter matching ESSID
         out_match = subprocess.check_output(
-            [iwlist_bin, 'wlan0', 'essid', 'TargetSSID'], text=True
+            [sys.executable, iwlist_bin, 'wlan0', 'essid', 'TargetSSID'], text=True
         )
         self.assertIn('TargetSSID', out_match)
 
         # Filter unknown ESSID
         out_unknown = subprocess.check_output(
-            [iwlist_bin, 'wlan0', 'essid', 'NonExistentSSID'], text=True
+            [sys.executable, iwlist_bin, 'wlan0', 'essid', 'NonExistentSSID'], text=True
         )
         self.assertIn('No scan results', out_unknown)
         self.assertNotIn('TargetSSID', out_unknown)

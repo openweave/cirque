@@ -18,6 +18,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -1968,12 +1969,21 @@ class TestAndroidDockerNode(unittest.TestCase):
     self.assertIn('--negative-psk', help_proc.stdout)
     self.assertIn('--negative-bt', help_proc.stdout)
 
+    # The script shells out to `python3`; expose the running interpreter under
+    # that name so the test also works where python3 is not on PATH.
+    shim_dir = tempfile.mkdtemp(prefix='cirque_python3_shim_')
+    self.addCleanup(shutil.rmtree, shim_dir, ignore_errors=True)
+    os.symlink(sys.executable, os.path.join(shim_dir, 'python3'))
     bt_proc = subprocess.run(
         [_VALIDATE_SCRIPT, '--negative-bt'],
         capture_output=True,
         text=True,
         check=False,
-        env=dict(os.environ, PYTHONPATH=_REPO_ROOT),
+        env=dict(
+            os.environ,
+            PYTHONPATH=_REPO_ROOT,
+            PATH=os.pathsep.join([shim_dir, os.environ.get('PATH', '')]),
+        ),
     )
     self.assertEqual(bt_proc.returncode, 0)
     self.assertIn(
@@ -2021,7 +2031,7 @@ class TestAndroidDockerNode(unittest.TestCase):
 
       proc = subprocess.run(
           [
-              'python3',
+              sys.executable,
               '-m',
               'cirque.pcap.summarize_pcap',
               '--dir',
