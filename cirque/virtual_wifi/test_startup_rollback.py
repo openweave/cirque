@@ -164,8 +164,9 @@ class WpaCtrlIfaceServerStartRollbackTest(unittest.TestCase):
     self.assertTrue(ctrl._thread.is_alive())
 
   def test_attach_start_failure_closes_and_unlinks_socket_and_sets_sticky(self):
-    wpa_dir = tempfile.mkdtemp(prefix='cirque_wpa_attach_fail_')
-    self.addCleanup(shutil.rmtree, wpa_dir, ignore_errors=True)
+    temp_root = tempfile.mkdtemp(prefix='cirque_wpa_attach_fail_')
+    self.addCleanup(shutil.rmtree, temp_root, ignore_errors=True)
+    wpa_dir = os.path.join(temp_root, 'wpa_supplicant')
     ctrl = WpaCtrlIfaceServer(lambda station, cmd: '')
     bound_sockets = []
     real_bind = wpa_ctrl_socket.bind_unix_dgram_listener

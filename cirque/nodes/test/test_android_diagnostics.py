@@ -19,6 +19,7 @@ import gzip
 import os
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -808,6 +809,86 @@ class TestAndroidEmulatorLogs(unittest.TestCase):
           fake_inst, '3dc12c79fe62149d', '3dc12c79', self.test_dir
       )
     self.assertEqual(os.listdir(os.path.join(self.test_dir, 'profraw')), [])
+
+  def test_diagnostics_refuse_symlinks_and_enforce_0o644_mode(self):
+    """Artifact writes use O_NOFOLLOW and chmod 0o644 under strict umask."""
+    os.environ['DEVICE_LOG_DIR'] = self.test_dir
+    victim_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, victim_dir, ignore_errors=True)
+    victim_path = os.path.join(victim_dir, 'victim.txt')
+    with open(victim_path, 'wb') as fp:
+      fp.write(b'KEEP_ME')
+
+    timestamp = 4242
+    dev_id = 'aabbccdd11223344'
+    short_id = dev_id[:8]
+    prefix = f'android_emulator-{timestamp}-{short_id}'
+
+    # Pre-create symlinks for emulator log, logcat, state, coverage, and mp4.
+    os.symlink(
+        victim_path, os.path.join(self.test_dir, f'{prefix}-emulator.log')
+    )
+    os.symlink(victim_path, os.path.join(self.test_dir, f'{prefix}-logcat.log'))
+    os.symlink(
+        victim_path, os.path.join(self.test_dir, f'{prefix}-emulator-state.log')
+    )
+    os.symlink(victim_path, os.path.join(self.test_dir, 'rec_sym.mp4'))
+    profraw_dir = os.path.join(self.test_dir, 'profraw')
+    os.makedirs(profraw_dir, exist_ok=True)
+    os.symlink(
+        victim_path, os.path.join(profraw_dir, f'{short_id}-cov.profraw')
+    )
+
+    fake_inst = FakeTestInstance(
+        non_ap_devices=[{'id': dev_id, 'type': 'android_emulator'}]
+    )
+    fake_inst.scripted_json['timeout 5 adb get-state'] = 'device\n'
+    fake_inst.scripted_stream['cat /tmp/emulator.log'] = b'EMU_DATA'
+    fake_inst.scripted_stream[CMD_LOGCAT_BOUNDED] = b'LOGCAT_DATA'
+    fake_inst.scripted_stream[CMD_PTY_BRIDGE_LOG] = b'PTY_DATA'
+    fake_inst.scripted_stream[CMD_BLUETOOTH_MANAGER_DUMPSYS] = b'BT_DATA'
+    fake_inst.scripted_json[
+        "sh -c 'ls -1 /tmp/cirque_videos/*.mp4 2>/dev/null || true'"
+    ] = '/tmp/cirque_videos/rec_sym.mp4\n/tmp/cirque_videos/rec_ok.mp4\n'
+    for name in ('rec_sym.mp4', 'rec_ok.mp4'):
+      cmd = (
+          f"sh -c 'base64 -w 0 /tmp/cirque_videos/{name} 2>/dev/null || "
+          f"base64 /tmp/cirque_videos/{name} 2>/dev/null'"
+      )
+      fake_inst.scripted_json[cmd] = base64.b64encode(b'MP4').decode('ascii')
+
+    pull_ls_cmd = (
+        "sh -c 'rm -rf /tmp/profraw_tmp && mkdir -p /tmp/profraw_tmp && "
+        'adb pull /data/user/0/com.google.chip.chiptool/files/ '
+        '/tmp/profraw_tmp/ >/dev/null 2>&1; '
+        'find /tmp/profraw_tmp -type f -name "*.profraw" 2>/dev/null || true\''
+    )
+    fake_inst.scripted_json[pull_ls_cmd] = '/tmp/profraw_tmp/cov.profraw\n'
+    cov_cmd = 'sh -c ' + shlex.quote(
+        'gzip -c /tmp/profraw_tmp/cov.profraw 2>/dev/null | '
+        'base64 -w 0 2>/dev/null'
+    )
+    fake_inst.scripted_json[cov_cmd] = base64.b64encode(b'COV').decode('ascii')
+
+    old_umask = os.umask(0o077)
+    try:
+      with (
+          patch.dict(os.environ, {'CIRQUE_COVERAGE': '1'}),
+          patch('cirque.nodes.android_diagnostics.time.sleep'),
+      ):
+        save_android_emulator_diagnostics(fake_inst, timestamp)
+    finally:
+      os.umask(old_umask)
+
+    # Victim file outside DEVICE_LOG_DIR must be untouched.
+    with open(victim_path, 'rb') as fp:
+      self.assertEqual(fp.read(), b'KEEP_ME')
+
+    # Real artifacts created under restrictive umask must have mode 0o644.
+    pty_path = os.path.join(self.test_dir, f'{prefix}-pty_bridge.log')
+    rec_ok_path = os.path.join(self.test_dir, 'rec_ok.mp4')
+    self.assertEqual(stat.S_IMODE(os.stat(pty_path).st_mode), 0o644)
+    self.assertEqual(stat.S_IMODE(os.stat(rec_ok_path).st_mode), 0o644)
 
 
 if __name__ == '__main__':

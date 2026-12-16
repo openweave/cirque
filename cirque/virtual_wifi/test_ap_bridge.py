@@ -21,6 +21,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -673,6 +674,185 @@ class TestVirtualApL2Bridge(unittest.TestCase):
     self.assertEqual(bridge.recv_frame(timeout=0.1), f2)
     self.assertEqual(bridge.recv_frame(timeout=0.1), f3)
     self.assertIsNone(bridge.recv_frame(timeout=0.05))
+
+  def test_multi_ap_unbound_and_bound_ap_bridge_forwarding(self):
+    """Unbound is_ap_bridge bridges across APs; bound bridge stays isolated."""
+    ap0 = self.server.list_aps()[0]
+    ap1 = self.server.register_ap('SecondWifi', 'Pass2222', ap_id='ap1')
+    sta0 = self.server.register_station(
+        'sta_ap0', mac_addr='02:00:00:00:08:01', ap_id=ap0.ap_id
+    )
+    sta0.state = 'completed'
+    sta1 = self.server.register_station(
+        'sta_ap1', mac_addr='02:00:00:00:08:02', ap_id=ap1.ap_id
+    )
+    sta1.state = 'completed'
+
+    br_unbound = self.server.register_station('br_unbound', is_ap_bridge=True)
+    self.assertEqual(br_unbound.associated_ap_id, '')
+
+    br_r, br_w = socket.socketpair()
+    sta0_r, sta0_w = socket.socketpair()
+    sta1_r, sta1_w = socket.socketpair()
+    try:
+      for s in (br_r, sta0_r, sta1_r):
+        s.settimeout(0.2)
+      self.server._data_clients['br_unbound'] = br_w
+      self.server._data_clients['sta_ap0'] = sta0_w
+      self.server._data_clients['sta_ap1'] = sta1_w
+
+      # Broadcast from sta_ap1 reaches unbound bridge, never sta_ap0.
+      sta1_mac = b'\x02\x00\x00\x00\x08\x02'
+      bcast = b'\xff' * 6 + sta1_mac + b'\x08\x06' + b'\x00' * 28
+      self.server._relay_l2_frame('sta_ap1', bcast)
+      self.assertEqual(_recv_frame(br_r), bcast)
+      with self.assertRaises(socket.timeout):
+        sta0_r.recv(1024)
+
+      # Unicast from unbound bridge to learned sta1_mac routes via
+      # _mac_to_station fallback when len(self._aps) > 1.
+      lan_mac = b'\xaa\xbb\xcc\xdd\xee\x44'
+      uni_to_sta1 = sta1_mac + lan_mac + b'\x08\x00' + b'\x00' * 20
+      self.server._relay_l2_frame('br_unbound', uni_to_sta1)
+      self.assertEqual(_recv_frame(sta1_r), uni_to_sta1)
+      with self.assertRaises(socket.timeout):
+        sta0_r.recv(1024)
+
+      # Unicast from sta_ap1 to lan_mac reaches unbound bridge, not sta_ap0.
+      uni_to_lan = lan_mac + sta1_mac + b'\x08\x00' + b'\x00' * 20
+      self.server._relay_l2_frame('sta_ap1', uni_to_lan)
+      self.assertEqual(_recv_frame(br_r), uni_to_lan)
+      with self.assertRaises(socket.timeout):
+        sta0_r.recv(1024)
+
+      # VirtualApL2Bridge(..., ap_id='ap1') & --ap-id bind the bridge to ap1.
+      args = ap_bridge.parse_args(['--data-port=5555', '--ap-id=ap1'])
+      self.assertEqual(args.ap_id, 'ap1')
+      bound_bridge = ap_bridge.VirtualApL2Bridge(
+          vwifi_host='127.0.0.1',
+          control_port=self.server.control_port,
+          data_port=self.server.data_port,
+          station_id='br_bound_ap1',
+          ap_id='ap1',
+          mac_addr='02:aa:bb:cc:dd:77',
+      )
+      reg = bound_bridge.register_bridge_station()
+      self.assertEqual(reg.ap_id, 'ap1')
+      bound_st = self.server.get_station('br_bound_ap1')
+      self.assertIsNotNone(bound_st)
+      self.assertEqual(bound_st.associated_ap_id, 'ap1')
+      self.assertTrue(self.server._stations_in_same_bss(bound_st, sta1))
+      self.assertFalse(self.server._stations_in_same_bss(bound_st, sta0))
+    finally:
+      for s in (br_r, br_w, sta0_r, sta0_w, sta1_r, sta1_w):
+        s.close()
+
+  def test_stacked_qinq_and_8021ad_eapol_filtering(self):
+    """Stacked 802.1Q/802.1ad (up to 4 tags) EAPOL is stripped & filtered."""
+    sta_mac = b'\x02\x00\x00\x00\x04\x10'
+    payload = b'\x02\x03\x00\x5f' + b'\xaa' * 20
+    untagged = b'\xff' * 6 + sta_mac + b'\x88\x8e' + payload
+    dot1q = b'\xff' * 6 + sta_mac + b'\x81\x00\x00\x0a\x88\x8e' + payload
+    dot1ad = b'\xff' * 6 + sta_mac + b'\x88\xa8\x00\x64\x88\x8e' + payload
+    qinq = (
+        b'\xff' * 6
+        + sta_mac
+        + b'\x88\xa8\x00\x64\x81\x00\x00\x0a\x88\x8e'
+        + payload
+    )
+    four_tags = (
+        b'\xff' * 6
+        + sta_mac
+        + (b'\x88\xa8\x00\x01\x81\x00\x00\x02') * 2
+        + b'\x88\x8e'
+        + payload
+    )
+    five_tags = (
+        b'\xff' * 6
+        + sta_mac
+        + (b'\x81\x00\x00\x01') * 5
+        + b'\x88\x8e'
+        + payload
+    )
+    truncated_vlan = b'\xff' * 6 + sta_mac + b'\x88\xa8\x00\x01'
+
+    script = ap_bridge._build_container_br0_tap_agent_script(
+        vwifi_host='127.0.0.1', data_port=self.server.data_port
+    )
+    ns: dict = {}
+    code_obj = compile(script, '<tap_agent>', 'exec')
+    exec(code_obj, ns)  # pylint: disable=exec-used
+    embedded_is_eapol = ns['_is_eapol']
+
+    for pkt in (untagged, dot1q, dot1ad, qinq, four_tags):
+      self.assertTrue(ap_bridge.is_eapol_frame(pkt))
+      self.assertTrue(embedded_is_eapol(pkt))
+      self.assertEqual(self.server._extract_eapol_payload(pkt), payload)
+
+    for non_eapol in (five_tags, truncated_vlan):
+      self.assertFalse(ap_bridge.is_eapol_frame(non_eapol))
+      self.assertFalse(embedded_is_eapol(non_eapol))
+      self.assertIsNone(self.server._extract_eapol_payload(non_eapol))
+
+    self.server.register_station('sta_vlan', mac_addr='02:00:00:00:04:10')
+    self.server.register_station('br_vlan', is_ap_bridge=True)
+    self.server.get_station('sta_vlan').state = 'completed'
+    br_r, br_w = socket.socketpair()
+    try:
+      br_r.settimeout(0.15)
+      self.server._data_clients['br_vlan'] = br_w
+      with mock.patch.object(self.server, 'process_eapol_frame') as mock_eapol:
+        self.server._relay_l2_frame('sta_vlan', qinq)
+        self.server._relay_l2_frame('sta_vlan', dot1ad)
+      self.assertEqual(
+          mock_eapol.call_args_list,
+          [
+              mock.call('sta_vlan', payload),
+              mock.call('sta_vlan', payload),
+          ],
+      )
+      with self.assertRaises(socket.timeout):
+        br_r.recv(1024)
+    finally:
+      br_r.close()
+      br_w.close()
+
+  def test_stop_joins_rx_thread_even_after_early_exit(self):
+    """stop() invokes _rx_thread.join() even if thread already exited."""
+    bridge = ap_bridge.VirtualApL2Bridge(
+        vwifi_host='127.0.0.1',
+        control_port=self.server.control_port,
+        data_port=self.server.data_port,
+        station_id='br_early_exit',
+    )
+    sta_sock = self._connect_authenticated_station(
+        'sta_early', '02:00:00:00:04:21'
+    )
+    try:
+      bridge.start()
+      self.assertTrue(self._data_clients.wait_for_key('br_early_exit', 2.0))
+      rx_thread = bridge._rx_thread
+      self.assertIsNotNone(rx_thread)
+      # Force the reader thread to exit BEFORE calling stop().
+      self.server._data_clients['br_early_exit'].shutdown(socket.SHUT_RDWR)
+      self.server._data_clients['br_early_exit'].close()
+      deadline = time.monotonic() + 2.0
+      while rx_thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+      self.assertFalse(rx_thread.is_alive())
+
+      join_calls = []
+      orig_join = rx_thread.join
+
+      def _tracked_join(*args, **kwargs):
+        join_calls.append((args, kwargs))
+        return orig_join(*args, **kwargs)
+
+      rx_thread.join = _tracked_join
+      bridge.stop()
+      self.assertEqual(len(join_calls), 1)
+    finally:
+      sta_sock.close()
 
 
 if __name__ == '__main__':

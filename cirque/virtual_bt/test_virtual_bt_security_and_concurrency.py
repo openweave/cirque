@@ -299,6 +299,30 @@ class TestDockerHciBridgeSecurityAndPty(unittest.TestCase):
     self.assertIsNone(b2.slave_fd)
     self.assertFalse(os.path.lexists(b2.symlink_path))
 
+    # Case 3: stop() still calls join() before cleanup if thread exited first.
+    b3 = VirtualPtyHciBridge(
+        'hci_exited', '127.0.0.1', port, runtime_dir=self.temp_dir
+    )
+    b3.start()
+    self.addCleanup(b3.stop)
+    peer3, _ = srv.accept()
+    peer3.close()
+    deadline = time.monotonic() + 2.0
+    while b3._thread.is_alive() and time.monotonic() < deadline:
+      time.sleep(0.01)
+    self.assertFalse(b3._thread.is_alive())
+    events3 = []
+    orig_join3 = b3._thread.join
+    orig_cleanup3 = b3._cleanup_resources
+    b3._thread.join = (
+        lambda *a, **kw: (events3.append('join'), orig_join3(*a, **kw))[1]
+    )
+    b3._cleanup_resources = (
+        lambda: (events3.append('cleanup'), orig_cleanup3())[1]
+    )
+    b3.stop()
+    self.assertEqual(events3, ['join', 'cleanup'])
+
   def test_pty_bridge_start_cleans_up_on_connection_failure(self):
     """Failing socket.create_connection in start() leaves no leaked FDs/symlink."""
     b = VirtualPtyHciBridge('hci_fail', '127.0.0.1', 1, runtime_dir=self.temp_dir)

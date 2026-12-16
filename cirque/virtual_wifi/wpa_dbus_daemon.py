@@ -272,10 +272,17 @@ def _resolve_security_mode(
 def _ap_scan_flags(ap: object) -> str:
   security = str(getattr(ap, 'security', '') or '').upper()
   psk = str(getattr(ap, 'psk', '') or '')
-  if security in ('NONE', 'OPEN') or (not psk and 'WPA' not in security):
+  if security in ('NONE', 'OPEN'):
     return '[ESS]'
   if 'SAE' in security or 'WPA3' in security:
     return '[WPA2-PSK-CCMP][WPA2-PSK+SAE-CCMP][ESS]'
+  if (
+      not psk
+      and 'WPA' not in security
+      and 'SAE' not in security
+      and 'PSK' not in security
+  ):
+    return '[ESS]'
   return '[WPA2-PSK-CCMP][ESS]'
 
 
@@ -449,10 +456,13 @@ class WpaSupplicantDbusService:
       station_id: str,
       host_wpa_dir: str,
       ifname: str = 'wlan0',
+      chmod_dir: Optional[bool] = None,
   ) -> str:
     """Exposes UNIX datagram ctrl_iface at <host_wpa_dir>/<ifname>."""
     self._get_or_create_station_dict(station_id)
-    return self._ctrl_server.attach(station_id, host_wpa_dir, ifname=ifname)
+    return self._ctrl_server.attach(
+        station_id, host_wpa_dir, ifname=ifname, chmod_dir=chmod_dir
+    )
 
   @staticmethod
   def _close_dbus_conn(
@@ -2499,7 +2509,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if ctrl_socket_path:
       ctrl_dir = os.path.dirname(ctrl_socket_path) or runtime_dir
       ctrl_ifname = os.path.basename(ctrl_socket_path) or 'wlan0'
-      service.attach_ctrl_iface(args.station_id, ctrl_dir, ifname=ctrl_ifname)
+      service.attach_ctrl_iface(
+          args.station_id,
+          ctrl_dir,
+          ifname=ctrl_ifname,
+          chmod_dir=False if os.path.exists(ctrl_dir) else None,
+      )
     print(
         json.dumps({
             'status': 'running',

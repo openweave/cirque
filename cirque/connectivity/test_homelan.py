@@ -14,6 +14,7 @@
 
 """Hermetic unit tests for HomeLan network API and Docker/Podman handling."""
 
+import gc
 import ipaddress
 import os
 import subprocess
@@ -390,6 +391,35 @@ class HomeLanGatewayTest(unittest.TestCase):
         teardown_cmd[6:], ['_', '-D', '10.148.53.0/24', '10.148.53.1']
     )
     self.assertNotIn('multicast_snooping', teardown_cmd[5])
+
+  def test_init_failure_before_runtime_does_not_raise_in_close_or_del(self):
+    """Partial __init__ failure leaves safe defaults for close()/__del__()."""
+    with mock.patch.object(
+        homelan, 'create_container_client', side_effect=RuntimeError('no cli')
+    ):
+      partial_client = homelan.HomeLan.__new__(homelan.HomeLan)
+      with self.assertRaises(RuntimeError):
+        partial_client.__init__('home_fail_client')
+      self.assertIsNone(partial_client._client)
+      self.assertIsNone(partial_client._runtime)
+      partial_client.close()
+      del partial_client
+      gc.collect()
+
+    with mock.patch.object(
+        homelan, 'detect_runtime', side_effect=RuntimeError('bad runtime')
+    ):
+      partial_rt = homelan.HomeLan.__new__(homelan.HomeLan)
+      with self.assertRaises(RuntimeError):
+        partial_rt.__init__('home_fail_rt', docker_client=self.mock_client)
+      self.assertIsNone(partial_rt._runtime)
+      self.assertIsNone(partial_rt._network)
+      # Even if subnet was set before runtime failure, close() guards _runtime.
+      partial_rt.subnet = '10.148.53.0/24'
+      partial_rt.close()
+      self.assertIsNone(partial_rt.subnet)
+      del partial_rt
+      gc.collect()
 
 
 if __name__ == '__main__':

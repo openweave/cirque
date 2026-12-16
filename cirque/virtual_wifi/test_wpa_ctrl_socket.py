@@ -15,6 +15,7 @@
 
 import os
 import shutil
+import signal
 import socket
 import stat
 import tempfile
@@ -23,6 +24,7 @@ import unittest
 from unittest import mock
 
 from cirque.common.docker_transport import CONTAINER_RUNTIME_DIR_MODE
+from cirque.virtual_wifi import wpa_dbus_daemon
 from cirque.virtual_wifi.docker_wifi_bridge import DockerVirtualWiFiManager
 from cirque.virtual_wifi.server import VirtualWiFiServer
 from cirque.virtual_wifi.wpa_ctrl_socket import (
@@ -485,6 +487,73 @@ class WpaCtrlIfaceEventsTest(unittest.TestCase):
     disc_ev = self._evt.recv(4096).decode('utf-8')
     self.assertIn('CTRL-EVENT-DISCONNECTED', disc_ev)
     self.assertIn('wpa_state=DISCONNECTED', self._rpc(self._cmd, 'STATUS'))
+
+  def test_attach_preserves_preexisting_dir_mode_and_supports_chmod_dir(self):
+    """Pre-existing 0o700 dirs are not widened to 0o1777 on attach."""
+    parent_dir = tempfile.mkdtemp(prefix='wpa_mode_p_', dir='/tmp')
+    self.addCleanup(shutil.rmtree, parent_dir, ignore_errors=True)
+    os.chmod(parent_dir, 0o700)
+
+    # Default chmod_dir=None preserves pre-existing 0o700 directory mode.
+    self._service.attach_ctrl_iface('sta-pre', parent_dir, ifname='wlan1')
+    self.addCleanup(self._service._ctrl_server.detach, 'sta-pre')
+    self.assertEqual(stat.S_IMODE(os.stat(parent_dir).st_mode), 0o700)
+
+    # Explicit chmod_dir=True overrides pre-existing directory permissions.
+    self._service.attach_ctrl_iface(
+        'sta-pre', parent_dir, ifname='wlan1', chmod_dir=True
+    )
+    self.assertEqual(
+        stat.S_IMODE(os.stat(parent_dir).st_mode), CONTAINER_RUNTIME_DIR_MODE
+    )
+
+    # Explicit chmod_dir=False skips chmod even when creating a new directory.
+    new_no_chmod = os.path.join(parent_dir, 'no_chmod_sub')
+    old_umask = os.umask(0o027)
+    try:
+      self._service.attach_ctrl_iface(
+          'sta-nochmod', new_no_chmod, ifname='wlan2', chmod_dir=False
+      )
+      self.addCleanup(self._service._ctrl_server.detach, 'sta-nochmod')
+      self.assertEqual(stat.S_IMODE(os.stat(new_no_chmod).st_mode), 0o750)
+    finally:
+      os.umask(old_umask)
+
+    # wpa_dbus_daemon --ctrl-socket pointing into pre-existing 0o700 dir
+    # must preserve 0o700 instead of widening to 0o1777.
+    cli_dir = os.path.join(parent_dir, 'cli_existing')
+    os.mkdir(cli_dir, 0o700)
+    os.chmod(cli_dir, 0o700)
+    ctrl_sock = os.path.join(cli_dir, 'wlan0')
+
+    def _stop_on_ready(*_args, **_kwargs):
+      os.kill(os.getpid(), signal.SIGINT)
+      return True
+
+    with (
+        mock.patch.object(
+            wpa_dbus_daemon.WpaSupplicantDbusService, 'start', return_value=True
+        ),
+        mock.patch.object(
+            wpa_dbus_daemon.WpaSupplicantDbusService,
+            'attach_bus_address',
+            return_value=True,
+        ),
+        mock.patch.object(
+            wpa_dbus_daemon,
+            '_wait_for_bus_name_owner',
+            side_effect=_stop_on_ready,
+        ),
+    ):
+      rc = wpa_dbus_daemon.main([
+          '--ssid=TestModeAp',
+          '--psk=secret123',
+          '--disable-virtual-dhcp',
+          f'--runtime-dir={parent_dir}',
+          f'--ctrl-socket={ctrl_sock}',
+      ])
+      self.assertEqual(rc, 0)
+    self.assertEqual(stat.S_IMODE(os.stat(cli_dir).st_mode), 0o700)
 
 
 if __name__ == '__main__':
