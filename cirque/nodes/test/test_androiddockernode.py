@@ -3632,5 +3632,188 @@ class TestAndroidDockerNode(unittest.TestCase):
     )
 
 
+class TestBtTcpRelayReadiness(unittest.TestCase):
+  """The container TCP-to-Unix relay is verified and relaunched if absent."""
+
+  _PORT = 36501
+
+  def setUp(self):
+    super().setUp()
+    self.node = AndroidDockerNode(MagicMock())
+    self.node.container = MagicMock()
+    self.node.container.exec_run = self._fake_exec
+    # Whether each relay launch (1-based) ends up listening.
+    self.launch_listens = lambda launch: True
+    self.relay_launches = []
+    self.bridge_launches = []
+    self.listening = False
+    self.kill_relay_on_bridge_launch = 0
+    self.relay_log = b''
+
+  def _fake_exec(self, cmd, **kwargs):
+    del kwargs
+    cmd_str = str(cmd)
+
+    def ok(out=b''):
+      return SimpleNamespace(exit_code=0, output=out)
+
+    if 'pkill' in cmd_str:
+      self.listening = False
+      return ok()
+    if 'exec python3' in cmd_str and 'bt_tcp_to_unix_relay.py' in cmd_str:
+      self.relay_launches.append(cmd_str)
+      self.listening = self.launch_listens(len(self.relay_launches))
+      return ok()
+    if 'pty_bridge.log 2>&1 &' in cmd_str:
+      self.bridge_launches.append(cmd_str)
+      if len(self.bridge_launches) <= self.kill_relay_on_bridge_launch:
+        self.listening = False
+      return ok()
+    if cmd_str == 'ss -ltnp':
+      if not self.listening:
+        return ok(b'State Recv-Q Send-Q Local Address:Port\n')
+      return ok(
+          b'LISTEN 0 16 127.0.0.1:36501 0.0.0.0:* '
+          b'users:(("python3",pid=90,fd=3))\n'
+      )
+    if cmd_str == 'ps -ef':
+      return ok(b'root 1 0 0 ? 00:00:00 /sbin/init\n')
+    if cmd_str.startswith('tail -n 20 /tmp/bt_tcp_relay.log'):
+      return ok(self.relay_log)
+    if 'readlink /dev/bluetooth0' in cmd_str:
+      return ok(b'/dev/pts/0\n' if self.listening else b'')
+    if 'cat /data/local/tmp/pty_bridge.log' in cmd_str:
+      return ok(
+          b'' if self.listening else b'connect: Connection refused\n'
+      )
+    if 'pidof pty_bridge' in cmd_str:
+      return ok(b'')
+    return ok(b'ok\n')
+
+  def test_relay_ready_on_first_launch(self):
+    with (
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        self.assertNoLogs(level='WARNING'),
+    ):
+      self.assertTrue(self.node._ensure_bt_tcp_relay(self._PORT, restart=True))
+    self.assertEqual(len(self.relay_launches), 1)
+    self.assertIn(
+        '/dev/virtual_bt/bin/bt_tcp_to_unix_relay.py 36501 '
+        '/dev/virtual_bt/shared_hci.sock > /tmp/bt_tcp_relay.log 2>&1',
+        self.relay_launches[0],
+    )
+
+  def test_relay_listening_matches_only_loopback_listener_on_port(self):
+    rows = {
+        'neighbour ports': (
+            b'LISTEN 0 16 127.0.0.1:3650 0.0.0.0:*\n'
+            b'LISTEN 0 16 127.0.0.1:136501 0.0.0.0:*\n'
+            b'LISTEN 0 16 127.0.0.1:365010 0.0.0.0:*\n'
+        ),
+        'other address': b'LISTEN 0 16 0.0.0.0:36501 0.0.0.0:*\n',
+        'not listening': (
+            b'ESTAB 0 0 127.0.0.1:36501 127.0.0.1:40000\n'
+            b'FIN-WAIT-2 0 0 127.0.0.1:36501 127.0.0.1:40002\n'
+        ),
+    }
+    for name, out in rows.items():
+      with self.subTest(name):
+        self.node.container.exec_run = MagicMock(
+            return_value=SimpleNamespace(exit_code=0, output=out)
+        )
+        self.assertFalse(self.node._bt_tcp_relay_listening(self._PORT))
+    self.node.container.exec_run = MagicMock(
+        return_value=SimpleNamespace(
+            exit_code=0,
+            output=b'LISTEN 0 16 127.0.0.1:36501 0.0.0.0:*\n',
+        )
+    )
+    self.assertTrue(self.node._bt_tcp_relay_listening(self._PORT))
+
+  def test_listening_relay_is_not_relaunched_without_restart(self):
+    self.listening = True
+    self.assertTrue(self.node._ensure_bt_tcp_relay(self._PORT))
+    self.assertEqual(self.relay_launches, [])
+
+  def test_relay_not_ready_is_relaunched(self):
+    self.launch_listens = lambda launch: launch >= 2
+    self.relay_log = (
+        b'bt_tcp_to_unix_relay: bind 127.0.0.1:36501 failed: '
+        b'[Errno 98] Address already in use\n'
+    )
+    with (
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      self.assertTrue(self.node._ensure_bt_tcp_relay(self._PORT, restart=True))
+    self.assertEqual(len(self.relay_launches), 2)
+    joined = '\n'.join(logs.output)
+    self.assertIn('not listening on :36501 (launch 1 of 3)', joined)
+    self.assertIn('[Errno 98] Address already in use', joined)
+    self.assertNotIn('ERROR', joined)
+
+  def test_relay_that_dies_between_attempts_is_restarted(self):
+    self.listening = True
+    self.kill_relay_on_bridge_launch = 1
+    run_cmd = (
+        '/data/local/tmp/pty_bridge /dev/bluetooth0 10.0.2.2 36501 '
+        'android_hci0 > /data/local/tmp/pty_bridge.log 2>&1 &'
+    )
+    with (
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      ok, rl_out = self.node._launch_pty_bridge_until_pty(
+          run_cmd, relay_port=self._PORT
+      )
+    self.assertTrue(ok)
+    self.assertEqual(rl_out, '/dev/pts/0')
+    self.assertEqual(len(self.bridge_launches), 2)
+    self.assertEqual(len(self.relay_launches), 1)
+    self.assertIn(
+        'not listening before pty_bridge attempt 2; relaunching it',
+        '\n'.join(logs.output),
+    )
+
+  def test_relay_never_ready_fails_with_diagnostics(self):
+    self.launch_listens = lambda launch: False
+    self.relay_log = b'Traceback (most recent call last):\nOSError: boom\n'
+    run_cmd = (
+        '/data/local/tmp/pty_bridge /dev/bluetooth0 10.0.2.2 36501 '
+        'android_hci0 > /data/local/tmp/pty_bridge.log 2>&1 &'
+    )
+    with (
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      ok, _ = self.node._launch_pty_bridge_until_pty(
+          run_cmd, relay_port=self._PORT
+      )
+    self.assertFalse(ok)
+    self.assertEqual(len(self.bridge_launches), 3)
+    # Each of the 3 attempts relaunches the relay up to 3 times.
+    self.assertEqual(len(self.relay_launches), 9)
+    joined = '\n'.join(logs.output)
+    self.assertIn('bt_tcp_to_unix_relay never listened on :36501', joined)
+    self.assertIn('container relay on pty_bridge failure', joined)
+    self.assertIn('container listeners on :36501: <none>', joined)
+    self.assertIn('OSError: boom', joined)
+
+  def test_relay_log_is_archived(self):
+    self.relay_log = b'bt_tcp_to_unix_relay: READY 127.0.0.1:36501\n'
+    log_dir = tempfile.mkdtemp(prefix='relay_diag_')
+    self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+
+    def fake_exec(cmd, **kwargs):
+      if str(cmd).startswith('tail -n 200 /tmp/bt_tcp_relay.log'):
+        return SimpleNamespace(exit_code=0, output=self.relay_log)
+      return self._fake_exec(cmd, **kwargs)
+
+    self.node.container.exec_run = fake_exec
+    saved = self.node.archive_bluetooth_diagnostics(log_dir=log_dir)
+    with open(saved['bt_tcp_relay_log'], 'rb') as fp:
+      self.assertEqual(fp.read(), self.relay_log)
+
+
 if __name__ == '__main__':
   unittest.main()

@@ -1024,6 +1024,35 @@ class TestTcpToUnixRelayBind(unittest.TestCase):
     self.assertIn('srv.bind(("127.0.0.1", port))', script)
     self.assertNotIn('0.0.0.0', script)
 
+  def test_relay_retries_bind_then_exits_with_error(self):
+    """A busy port is retried, then reported on stderr instead of hanging."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+      busy.bind(('127.0.0.1', 0))
+      busy.listen(1)
+      port = busy.getsockname()[1]
+      with open(self.mgr.tcp_relay_path, encoding='utf-8') as f:
+        source = f.read()
+      relay_globals = {'__name__': 'bt_tcp_to_unix_relay'}
+      code = compile(source, 'relay', 'exec')
+      exec(code, relay_globals)  # pylint: disable=exec-used
+      clock = [0.0]
+      sleeps = []
+
+      def _sleep(sec):
+        sleeps.append(sec)
+        clock[0] += sec
+
+      relay_globals['time'] = types.SimpleNamespace(
+          monotonic=lambda: clock[0], sleep=_sleep
+      )
+      relay_globals['sys'] = types.SimpleNamespace(
+          argv=['relay', str(port), os.path.join(self.runtime_dir, 'x.sock')]
+      )
+      with self.assertRaises(SystemExit) as ctx:
+        relay_globals['main']()
+    self.assertIn(f'bind 127.0.0.1:{port} failed', str(ctx.exception.code))
+    self.assertGreaterEqual(len(sleeps), 10)
+
 
 if __name__ == '__main__':
   unittest.main()
