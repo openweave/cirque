@@ -73,6 +73,16 @@ BT_STATE_ON_TIMEOUT_SEC = 15.0
 BT_STATE_ON_POLL_SEC = 0.5
 PTY_BRIDGE_POST_WIFI_RETRIES = 2
 
+# The container-side TCP-to-Unix relay that pty_bridge reaches through the
+# emulator alias 10.0.2.2. It is checked for a listener before every bridge
+# launch and relaunched (bounded) if it is missing; its output goes to a log.
+BT_TCP_RELAY_SCRIPT = '/dev/virtual_bt/bin/bt_tcp_to_unix_relay.py'
+BT_TCP_RELAY_SOCK = '/dev/virtual_bt/shared_hci.sock'
+BT_TCP_RELAY_LOG = '/tmp/bt_tcp_relay.log'
+BT_TCP_RELAY_LAUNCHES = 3
+BT_TCP_RELAY_READY_TIMEOUT_SEC = 4.0
+BT_TCP_RELAY_POLL_SEC = 0.2
+
 # Per-command timeout bounds (seconds) for blocking `adb` exec_run calls so a
 # wedged adb server or unresponsive adbd cannot hang boot polling or teardown.
 ADB_QUICK_TIMEOUT_SEC = 10
@@ -1458,21 +1468,14 @@ class AndroidDockerNode(DockerNode):
     target_host = _validate_ipv4_address(
         gw_ip if (gw_ip and host_ip == '10.0.2.2') else host_ip
     )
+    relay_port: Optional[int] = None
     if isinstance(getattr(self.container, 'id', None), str):
       sock_chk = self.container.exec_run(
-          'test -S /dev/virtual_bt/shared_hci.sock '
-          '-a -f /dev/virtual_bt/bin/bt_tcp_to_unix_relay.py'
+          f'test -S {BT_TCP_RELAY_SOCK} -a -f {BT_TCP_RELAY_SCRIPT}'
       )
       if sock_chk.exit_code == 0:
-        self.container.exec_run(
-            'sh -c "pkill -9 -f \\"[b]t_tcp_to_unix_relay.py\\" || true"'
-        )
-        self.container.exec_run(
-            'python3 /dev/virtual_bt/bin/bt_tcp_to_unix_relay.py '
-            f'{bt_port} /dev/virtual_bt/shared_hci.sock',
-            detach=True,
-        )
-        time.sleep(0.2)
+        self._ensure_bt_tcp_relay(bt_port, restart=True)
+        relay_port = bt_port
         target_host = '10.0.2.2'
 
     # 1. Ensure root, permissive SELinux, and default gateway.
@@ -1530,7 +1533,9 @@ class AndroidDockerNode(DockerNode):
     from cirque.capabilities.bluetoothcapability import BlueToothCapability
 
     for bind_round in range(1, PTY_BRIDGE_BIND_ROUNDS + 1):
-      pts_verified, rl_out = self._launch_pty_bridge_until_pty(run_cmd)
+      pts_verified, rl_out = self._launch_pty_bridge_until_pty(
+          run_cmd, relay_port=relay_port
+      )
       if not pts_verified:
         logging.error('/dev/bluetooth0 does not point to a PTY: %s', rl_out)
         self.archive_bluetooth_diagnostics(reason='pty_bridge_launch_failed')
@@ -1590,11 +1595,96 @@ class AndroidDockerNode(DockerNode):
     self.dismiss_system_dialogs()
     return True
 
-  def _launch_pty_bridge_until_pty(self, run_cmd: str) -> Tuple[bool, str]:
+  def _bt_tcp_relay_listening(self, bt_port: int) -> bool:
+    """Returns True when the container listens on 127.0.0.1:bt_port.
+
+    The relay binds loopback only, so a listener on another address (or a
+    neighbouring port) is not mistaken for it.
+    """
+    for line in self._adb_text('ss -ltnp').splitlines():
+      parts = line.split()
+      if (
+          len(parts) >= 4
+          and parts[0] == 'LISTEN'
+          and parts[3] == f'127.0.0.1:{bt_port}'
+      ):
+        return True
+    return False
+
+  def _bt_tcp_relay_diagnostics(self, bt_port: int) -> str:
+    """Describes the container relay: processes, listeners and its log."""
+    relay_lines = [
+        line
+        for line in self._adb_text('ps -ef').splitlines()
+        if 'bt_tcp_to_unix_relay' in line
+    ]
+    listen_lines = [
+        line
+        for line in self._adb_text('ss -ltnp').splitlines()
+        if f':{bt_port} ' in line
+    ]
+    relay_log = self._adb_text(f'tail -n 20 {BT_TCP_RELAY_LOG}')
+    return (
+        f'\n  container relay processes: {relay_lines or "<none>"}'
+        f'\n  container listeners on :{bt_port}: {listen_lines or "<none>"}'
+        f'\n  container relay log ({BT_TCP_RELAY_LOG}):\n'
+        + (relay_log or '<empty>')
+    )
+
+  def _ensure_bt_tcp_relay(self, bt_port: int, restart: bool = False) -> bool:
+    """Starts the container TCP-to-Unix relay until it listens on bt_port.
+
+    Args:
+      bt_port: TCP port the relay listens on (127.0.0.1 in the container).
+      restart: Relaunch the relay even if a listener is already present.
+
+    Returns:
+      True once a listener on bt_port is observed, False after
+      BT_TCP_RELAY_LAUNCHES launches without one.
+    """
+    if not restart and self._bt_tcp_relay_listening(bt_port):
+      return True
+    relay_cmd = (
+        f'exec python3 {BT_TCP_RELAY_SCRIPT} {bt_port} {BT_TCP_RELAY_SOCK} '
+        f'> {BT_TCP_RELAY_LOG} 2>&1'
+    )
+    polls = max(1, int(BT_TCP_RELAY_READY_TIMEOUT_SEC / BT_TCP_RELAY_POLL_SEC))
+    for launch in range(1, BT_TCP_RELAY_LAUNCHES + 1):
+      self.container.exec_run(
+          'sh -c "pkill -9 -f \\"[b]t_tcp_to_unix_relay.py\\" || true"'
+      )
+      self.container.exec_run(f'sh -c {shlex.quote(relay_cmd)}', detach=True)
+      deadline = time.time() + BT_TCP_RELAY_READY_TIMEOUT_SEC
+      for _ in range(polls):
+        time.sleep(BT_TCP_RELAY_POLL_SEC)
+        if self._bt_tcp_relay_listening(bt_port):
+          if launch > 1:
+            logging.info(
+                'bt_tcp_to_unix_relay listening after launch %d', launch
+            )
+          return True
+        if time.time() >= deadline:
+          break
+      logging.warning(
+          'bt_tcp_to_unix_relay not listening on :%d (launch %d of %d)%s',
+          bt_port,
+          launch,
+          BT_TCP_RELAY_LAUNCHES,
+          self._bt_tcp_relay_diagnostics(bt_port),
+      )
+    logging.error('bt_tcp_to_unix_relay never listened on :%d', bt_port)
+    return False
+
+  def _launch_pty_bridge_until_pty(
+      self, run_cmd: str, relay_port: Optional[int] = None
+  ) -> Tuple[bool, str]:
     """Launches pty_bridge in the guest until /dev/bluetooth0 is a PTY.
 
     Args:
       run_cmd: Guest shell command that starts pty_bridge in the background.
+      relay_port: Port of the container TCP-to-Unix relay pty_bridge connects
+        to, if any. The relay is checked, and relaunched if it is not
+        listening, before every attempt.
 
     Returns:
       `(pts_verified, readlink_output)`; `readlink_output` is the last
@@ -1606,6 +1696,16 @@ class AndroidDockerNode(DockerNode):
     rl_out = ''
     log_out = ''
     for attempt in range(1, 4):
+      if relay_port is not None and not self._bt_tcp_relay_listening(
+          relay_port
+      ):
+        logging.warning(
+            'bt_tcp_to_unix_relay is not listening before pty_bridge '
+            'attempt %d; relaunching it%s',
+            attempt,
+            self._bt_tcp_relay_diagnostics(relay_port),
+        )
+        self._ensure_bt_tcp_relay(relay_port, restart=True)
       self._exec_adb(
           'adb shell killall pty_bridge 2>/dev/null',
           timeout_sec=ADB_QUICK_TIMEOUT_SEC,
@@ -1668,6 +1768,11 @@ class AndroidDockerNode(DockerNode):
       if attempt == 3 and not pts_verified:
         routes = self._adb_text('adb shell "ip route; ip rule"')
         logging.error('guest routing tables on pty_bridge failure:\n%s', routes)
+        if relay_port is not None:
+          logging.error(
+              'container relay on pty_bridge failure:%s',
+              self._bt_tcp_relay_diagnostics(relay_port),
+          )
     return pts_verified, rl_out
 
   def _restart_bluetooth_hal_onto_pty(self) -> None:
@@ -1763,14 +1868,6 @@ class AndroidDockerNode(DockerNode):
           c.get('controller_id') if isinstance(c, dict) else c
           for c in list_controllers()
       ]
-    ps_out = self._adb_text('ps -ef')
-    relay_lines = [
-        line for line in ps_out.splitlines() if 'bt_tcp_to_unix_relay' in line
-    ]
-    ss_out = self._adb_text('ss -ltnp')
-    listen_lines = [
-        line for line in ss_out.splitlines() if f':{bt_port} ' in line
-    ]
     return (
         f'\n  bound controllers: {bound}'
         f'\n  pty_bridge target: {target_host}:{bt_port}'
@@ -1785,9 +1882,8 @@ class AndroidDockerNode(DockerNode):
             )
             or '<empty>'
         )
-        + f'\n  container relay processes: {relay_lines or "<none>"}'
-        f'\n  container listeners on :{bt_port}: {listen_lines or "<none>"}'
-        f'\n  guest ip route / ip rule:\n'
+        + self._bt_tcp_relay_diagnostics(bt_port)
+        + '\n  guest ip route / ip rule:\n'
         + (
             self._adb_text('adb shell "ip route; ip rule" 2>/dev/null')
             or '<empty>'
@@ -1923,6 +2019,11 @@ class AndroidDockerNode(DockerNode):
             'bluetooth_manager',
             f'{prefix}-bluetooth_manager.log',
             'timeout 15 adb shell dumpsys bluetooth_manager 2>/dev/null',
+        ),
+        (
+            'bt_tcp_relay_log',
+            f'{prefix}-bt_tcp_relay.log',
+            f'tail -n 200 {BT_TCP_RELAY_LOG}',
         ),
     ]
     saved: Dict[str, str] = {}
