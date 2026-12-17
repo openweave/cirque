@@ -1486,11 +1486,21 @@ class AndroidDockerNode(DockerNode):
         'adb wait-for-device',
         timeout_sec=ADB_WAIT_FOR_DEVICE_TIMEOUT_SEC,
     )
+    root_ready = False
+    root_deadline = time.time() + 15.0
     for _ in range(30):
-      if 'uid=0' in self._adb_text('adb shell id'):
+      if time.time() >= root_deadline:
+        break
+      if 'uid=0' in self._adb_text(
+          'adb shell id',
+          timeout_sec=_compute_adb_timeout(
+              ADB_QUICK_TIMEOUT_SEC, deadline=root_deadline
+          ),
+      ):
+        root_ready = True
         break
       time.sleep(0.5)
-    else:
+    if not root_ready:
       logging.warning('adb shell did not report uid=0 after adb root')
     self._exec_adb('adb shell setenforce 0', timeout_sec=ADB_CMD_TIMEOUT_SEC)
     # Pin target_host via eth0 so pty_bridge connection never breaks
@@ -1605,19 +1615,42 @@ class AndroidDockerNode(DockerNode):
           timeout_sec=ADB_QUICK_TIMEOUT_SEC,
       )
       self.container.exec_run(f'adb shell {shlex.quote(run_cmd)}', detach=True)
+      attempt_deadline = time.time() + 10.0
       for _ in range(20):
+        if time.time() >= attempt_deadline:
+          break
         time.sleep(0.5)
-        rl_out = self._adb_text('adb shell readlink /dev/bluetooth0')
+        if time.time() >= attempt_deadline:
+          break
+        rl_out = self._adb_text(
+            'adb shell readlink /dev/bluetooth0',
+            timeout_sec=_compute_adb_timeout(
+                ADB_QUICK_TIMEOUT_SEC, deadline=attempt_deadline
+            ),
+        )
         if 'pts' in rl_out:
           pts_path = rl_out
           pts_verified = True
           break
-        log_out = self._adb_text(
-            'adb shell cat /data/local/tmp/pty_bridge.log 2>/dev/null'
-        )
-        if log_out and not self._adb_text('adb shell pidof pty_bridge'):
-          # The bridge wrote something and is gone: it exited early.
+        if time.time() >= attempt_deadline:
           break
+        log_out = self._adb_text(
+            'adb shell cat /data/local/tmp/pty_bridge.log 2>/dev/null',
+            timeout_sec=_compute_adb_timeout(
+                ADB_QUICK_TIMEOUT_SEC, deadline=attempt_deadline
+            ),
+        )
+        if log_out:
+          if time.time() >= attempt_deadline:
+            break
+          if not self._adb_text(
+              'adb shell pidof pty_bridge',
+              timeout_sec=_compute_adb_timeout(
+                  ADB_QUICK_TIMEOUT_SEC, deadline=attempt_deadline
+              ),
+          ):
+            # The bridge wrote something and is gone: it exited early.
+            break
       if pts_verified:
         logging.info(
             'pty_bridge established (attempt %d): /dev/bluetooth0 -> %s',

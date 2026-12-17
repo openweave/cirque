@@ -1806,19 +1806,29 @@ class DockerVirtualWiFiManager:
           table[station_id] = value
 
   @staticmethod
+  def parse_accept_ra_sysctls(sysctls: Optional[object]) -> Optional[bool]:
+    """Parses IPv6 accept_ra policy from a node sysctls mapping."""
+    if not isinstance(sysctls, dict):
+      return None
+    for key in (
+        'net.ipv6.conf.wlan0.accept_ra',
+        'net.ipv6.conf.all.accept_ra',
+        'net.ipv6.conf.default.accept_ra',
+    ):
+      if key in sysctls:
+        return str(sysctls[key]).strip().lower() not in ('0', 'false')
+    return None
+
+  @staticmethod
   def _node_accept_ra(docker_node: Optional[object]) -> Optional[bool]:
     """Infers IPv6 RA policy from explicit node sysctls or WiFiCapability."""
     if docker_node is None:
       return None
-    sysctls = getattr(docker_node, 'sysctls', None)
-    if isinstance(sysctls, dict):
-      for key in (
-          'net.ipv6.conf.wlan0.accept_ra',
-          'net.ipv6.conf.all.accept_ra',
-          'net.ipv6.conf.default.accept_ra',
-      ):
-        if key in sysctls:
-          return str(sysctls[key]).strip() not in ('0', 'False', 'false')
+    parsed = DockerVirtualWiFiManager.parse_accept_ra_sysctls(
+        getattr(docker_node, 'sysctls', None)
+    )
+    if parsed is not None:
+      return parsed
     caps = getattr(docker_node, 'capabilities', None)
     if isinstance(caps, (list, tuple)):
       for cap in caps:

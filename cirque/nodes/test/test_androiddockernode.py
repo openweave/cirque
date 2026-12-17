@@ -31,7 +31,10 @@ from cirque.home.virtual_home_topology import (
     VirtualHomeNodeSpec,
     VirtualHomeTopology,
 )
-from cirque.nodes.androiddockernode import AndroidDockerNode
+from cirque.nodes.androiddockernode import (
+    ADB_QUICK_TIMEOUT_SEC,
+    AndroidDockerNode,
+)
 from cirque.pcap.summarize_pcap import summarize_pcap
 
 _REPO_ROOT = os.path.abspath(
@@ -2377,6 +2380,13 @@ class TestAndroidDockerNode(unittest.TestCase):
     self.assertTrue(
         any('sh -c' in c and '[q]emu-system' in c for c in executed_cmds)
     )
+    self.assertTrue(
+        any(
+            f'timeout {ADB_QUICK_TIMEOUT_SEC} adb emu kill' in c
+            for c in executed_cmds
+        ),
+        f'Expected timed adb emu kill in stop_emulator: {executed_cmds!r}',
+    )
 
   def test_stop_emulator_and_clean_avd_locks_when_container_none(self):
     node = AndroidDockerNode(self.mock_client)
@@ -3524,6 +3534,101 @@ class TestAndroidDockerNode(unittest.TestCase):
     self.assertTrue(any('ls -l /proc/777/fd' in c for c in blocking_adb))
     self.assertTrue(
         any('cmd bluetooth_manager enable' in c for c in blocking_adb)
+    )
+
+  def test_pty_bridge_polling_enforces_wall_clock_deadlines(self):
+    """uid=0 and _launch_pty_bridge_until_pty loops stop at wall deadlines."""
+    # 1. uid=0 polling in start_pty_bridge exits early and caps timeout.
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+    clock = [1000.0]
+    id_cmds = []
+
+    def fake_time():
+      return clock[0]
+
+    def fake_exec_root(cmd, **kwargs):
+      del kwargs
+      cmd_str = str(cmd)
+      if 'adb shell id' in cmd_str:
+        id_cmds.append(cmd_str)
+        # First poll at t=1000 (15s left -> timeout 10), then jump to t=1010.5
+        # (4.5s left -> timeout 4), then jump past t=1015 deadline.
+        if len(id_cmds) == 1:
+          clock[0] = 1010.5
+        else:
+          clock[0] = 1016.0
+        return SimpleNamespace(exit_code=0, output=b'uid=2000(shell)\n')
+      return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+    self.mock_container.exec_run = fake_exec_root
+    with (
+        patch.object(
+            node, 'ensure_pty_bridge_binary', return_value='/tmp/pty_bridge'
+        ),
+        patch.object(
+            node, '_launch_pty_bridge_until_pty', return_value=(False, '')
+        ),
+        patch.object(node, 'archive_bluetooth_diagnostics'),
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        patch(
+            'cirque.nodes.androiddockernode.time.time', side_effect=fake_time
+        ),
+    ):
+      self.assertFalse(node.start_pty_bridge(bt_port=23458, host_ip='10.0.2.2'))
+
+    self.assertEqual(
+        id_cmds,
+        ['timeout 10 adb shell id', 'timeout 4 adb shell id'],
+    )
+
+    # 2. _launch_pty_bridge_until_pty exits each attempt early and caps timeout.
+    attempt_clock = [2000.0]
+    poll_cmds = []
+
+    def fake_attempt_time():
+      return attempt_clock[0]
+
+    def fake_exec_launch(cmd, **kwargs):
+      del kwargs
+      cmd_str = str(cmd)
+      if 'readlink /dev/bluetooth0' in cmd_str:
+        poll_cmds.append(cmd_str)
+        # Advance 6.5s so cat/pidof see 3.5s remaining (timeout 3).
+        attempt_clock[0] += 6.5
+        return SimpleNamespace(exit_code=0, output=b'/dev/null\n')
+      if 'cat /data/local/tmp/pty_bridge.log' in cmd_str:
+        poll_cmds.append(cmd_str)
+        return SimpleNamespace(exit_code=0, output=b'connecting...\n')
+      if 'pidof pty_bridge' in cmd_str:
+        poll_cmds.append(cmd_str)
+        # Push past the 10s attempt deadline so the attempt exits after 1 poll.
+        attempt_clock[0] += 5.0
+        return SimpleNamespace(exit_code=0, output=b'1234\n')
+      return SimpleNamespace(exit_code=0, output=b'')
+
+    self.mock_container.exec_run = fake_exec_launch
+    with (
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        patch(
+            'cirque.nodes.androiddockernode.time.time',
+            side_effect=fake_attempt_time,
+        ),
+    ):
+      ok, rl_out = node._launch_pty_bridge_until_pty('/data/local/tmp/pty')
+
+    self.assertFalse(ok)
+    self.assertEqual(rl_out, '/dev/null')
+    # 3 attempts x 1 poll each (far below 3 x 20 = 60 polls).
+    self.assertEqual(len(poll_cmds), 9)
+    self.assertEqual(
+        poll_cmds[:3],
+        [
+            'timeout 10 adb shell readlink /dev/bluetooth0',
+            'timeout 3 adb shell cat /data/local/tmp/pty_bridge.log '
+            '2>/dev/null',
+            'timeout 3 adb shell pidof pty_bridge',
+        ],
     )
 
 

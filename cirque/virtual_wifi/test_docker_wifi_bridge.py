@@ -1646,6 +1646,29 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
     self.assertIn('ip -6 addr replace "$1" dev wlan0 nodad', joined_default)
     self.assertIn('ip -6 route replace "$2" dev wlan0', joined_default)
 
+    # 4. Shared parse_accept_ra_sysctls handles case-insensitivity & precedence.
+    self.assertIsNone(DockerVirtualWiFiManager.parse_accept_ra_sysctls(None))
+    self.assertIsNone(DockerVirtualWiFiManager.parse_accept_ra_sysctls({}))
+    self.assertIs(
+        DockerVirtualWiFiManager.parse_accept_ra_sysctls(
+            {'net.ipv6.conf.default.accept_ra': 'FALSE'}
+        ),
+        False,
+    )
+    self.assertIs(
+        DockerVirtualWiFiManager.parse_accept_ra_sysctls(
+            {'net.ipv6.conf.all.accept_ra': ' False '}
+        ),
+        False,
+    )
+    self.assertIs(
+        DockerVirtualWiFiManager.parse_accept_ra_sysctls({
+            'net.ipv6.conf.wlan0.accept_ra': '2',
+            'net.ipv6.conf.all.accept_ra': '0',
+        }),
+        True,
+    )
+
 
 if __name__ == '__main__':
   unittest.main()

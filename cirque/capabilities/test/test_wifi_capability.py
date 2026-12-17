@@ -219,6 +219,8 @@ class TestWiFiCapabilitySysctls(unittest.TestCase):
         (False, None, False),
         (True, {'net.ipv6.conf.all.accept_ra': 0}, False),
         (True, {'net.ipv6.conf.wlan0.accept_ra': '0'}, False),
+        (True, {'net.ipv6.conf.default.accept_ra': 'FALSE'}, False),
+        (False, {'net.ipv6.conf.wlan0.accept_ra': '2'}, True),
     ):
       cap = self._make_wifi_cap(accept_ra=accept_ra_flag)
       cap.ssid = None
