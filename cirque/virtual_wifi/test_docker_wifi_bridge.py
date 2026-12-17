@@ -1492,6 +1492,160 @@ class TestDockerWiFiBridgeEdges(unittest.TestCase):
       finally:
         WiFiCapability.WIFI_STATIONS_LIST.clear()
 
+  def test_accept_ra_false_disables_ra_sysctls_and_skips_ula_injection(self):
+    """accept_ra=False keeps wlan0 link-local-only across setup and connect."""
+    from types import SimpleNamespace
+
+    vwifi_server = VirtualWiFiServer(pcap_dir=None)
+    vwifi_server.start()
+    self.addCleanup(vwifi_server.stop)
+    manager = DockerVirtualWiFiManager(
+        server=vwifi_server, runtime_dir=self.tmp_dir
+    )
+    self.addCleanup(manager.stop_all)
+    manager.register_ap('RaGuardAP', 'RaGuardPass123')
+
+    # Direct static helper edge cases.
+    self.assertIsNone(DockerVirtualWiFiManager._node_accept_ra(None))
+
+    # 1. Explicit accept_ra=False on setup_container_interface must not set
+    #    accept_ra=2/autoconf=1 and must skip fd11:22::/64 nodad on connect.
+    exec_cmds_opt_out = []
+    container_opt_out = MagicMock()
+    container_opt_out.exec_run.side_effect = (
+        lambda cmd, **kw: exec_cmds_opt_out.append(cmd)
+        or MagicMock(exit_code=0, output=b'')
+    )
+    node_opt_out = SimpleNamespace(
+        container=container_opt_out,
+        type='CHIPEndDevice',
+        capabilities=[],
+        sysctls={},
+    )
+    manager.register_station('sta_no_ra', idx=1, is_ap=False)
+    manager.setup_container_interface(
+        'sta_no_ra',
+        node_opt_out,
+        '02:00:00:00:02:0b',
+        auto_connect=False,
+        accept_ra=False,
+    )
+    setup_str = str(exec_cmds_opt_out[0])
+    self.assertIn('net.ipv6.conf.wlan0.accept_ra=0', setup_str)
+    self.assertIn('net.ipv6.conf.wlan0.autoconf=0', setup_str)
+    self.assertIn('net.ipv6.conf.wlan0.router_solicitations=0', setup_str)
+    self.assertIn('net.ipv6.conf.all.accept_ra=0', setup_str)
+    self.assertNotIn('accept_ra=2', setup_str)
+    self.assertNotIn('autoconf=1', setup_str)
+
+    # Re-calling setup_container_interface without accept_ra preserves False.
+    exec_cmds_opt_out.clear()
+    manager.setup_container_interface(
+        'sta_no_ra',
+        node_opt_out,
+        '02:00:00:00:02:0b',
+        auto_connect=False,
+    )
+    self.assertNotIn('accept_ra=2', str(exec_cmds_opt_out[0]))
+
+    exec_cmds_opt_out.clear()
+    res_no_ra = manager.connect_station_to_ap(
+        'sta_no_ra', 'RaGuardAP', 'RaGuardPass123'
+    )
+    self.assertTrue(res_no_ra['ok'])
+    self.assertEqual(res_no_ra['station']['ipv6_addr'], '')
+    self.assertEqual(node_opt_out.wifi_ipv6, '')
+    self.assertEqual(vwifi_server.get_station('sta_no_ra').ipv6_addr, '')
+    joined_connect = '\n'.join(str(c) for c in exec_cmds_opt_out)
+    self.assertNotIn('ip -6 addr replace', joined_connect)
+    self.assertNotIn('ip -6 route replace', joined_connect)
+    self.assertNotIn('fd11:22::', joined_connect)
+    self.assertIn('net.ipv6.conf.wlan0.accept_ra=0', joined_connect)
+    self.assertIn('net.ipv6.conf.wlan0.autoconf=0', joined_connect)
+
+    # 2. Inferred accept_ra=False from WiFiCapability and from node.sysctls.
+    cap_cmds = []
+    container_cap = MagicMock()
+    container_cap.exec_run.side_effect = (
+        lambda cmd, **kw: cap_cmds.append(str(cmd))
+        or MagicMock(exit_code=0, output=b'')
+    )
+    node_cap_false = SimpleNamespace(
+        container=container_cap,
+        type='CHIPEndDevice',
+        capabilities=[SimpleNamespace(name='WiFi', accept_ra=False)],
+        sysctls={},
+    )
+    manager.register_station('sta_cap_no_ra', idx=2, is_ap=False)
+    manager.setup_container_interface(
+        'sta_cap_no_ra',
+        node_cap_false,
+        '02:00:00:00:02:0c',
+        auto_connect=False,
+    )
+    self.assertNotIn('accept_ra=2', cap_cmds[0])
+    cap_cmds.clear()
+    res_cap = manager.connect_station_to_ap(
+        'sta_cap_no_ra', 'RaGuardAP', 'RaGuardPass123'
+    )
+    self.assertTrue(res_cap['ok'])
+    self.assertEqual(res_cap['station']['ipv6_addr'], '')
+    self.assertNotIn('ip -6 addr replace', '\n'.join(cap_cmds))
+
+    sysctl_cmds = []
+    container_sysctl = MagicMock()
+    container_sysctl.exec_run.side_effect = (
+        lambda cmd, **kw: sysctl_cmds.append(str(cmd))
+        or MagicMock(exit_code=0, output=b'')
+    )
+    node_sysctl_false = SimpleNamespace(
+        container=container_sysctl,
+        type='CHIPEndDevice',
+        capabilities=[SimpleNamespace(name='WiFi', accept_ra=True)],
+        sysctls={'net.ipv6.conf.all.accept_ra': 0},
+    )
+    manager.register_station('sta_sys_no_ra', idx=3, is_ap=False)
+    manager._station_nodes['sta_sys_no_ra'] = node_sysctl_false
+    res_sys = manager.connect_station_to_ap(
+        'sta_sys_no_ra', 'RaGuardAP', 'RaGuardPass123'
+    )
+    self.assertTrue(res_sys['ok'])
+    self.assertEqual(res_sys['station']['ipv6_addr'], '')
+    self.assertNotIn('ip -6 addr replace', '\n'.join(sysctl_cmds))
+
+    # 3. Unregistering sta_no_ra clears its opt-out so default accept_ra=True
+    #    behavior (accept_ra=2, autoconf=1, fd11:22::/64 nodad) is preserved.
+    manager.unregister_station('sta_no_ra')
+    exec_cmds_default = []
+    container_default = MagicMock()
+    container_default.exec_run.side_effect = (
+        lambda cmd, **kw: exec_cmds_default.append(str(cmd))
+        or MagicMock(exit_code=0, output=b'')
+    )
+    node_default = SimpleNamespace(
+        container=container_default,
+        type='CHIPEndDevice',
+        capabilities=[SimpleNamespace(name='WiFi', accept_ra=True)],
+        sysctls={},
+    )
+    manager.register_station('sta_no_ra', idx=4, is_ap=False)
+    manager.setup_container_interface(
+        'sta_no_ra', node_default, '02:00:00:00:02:0e', auto_connect=False
+    )
+    self.assertIn('net.ipv6.conf.wlan0.accept_ra=2', exec_cmds_default[0])
+    self.assertIn('net.ipv6.conf.wlan0.autoconf=1', exec_cmds_default[0])
+    exec_cmds_default.clear()
+    res_default = manager.connect_station_to_ap(
+        'sta_no_ra', 'RaGuardAP', 'RaGuardPass123'
+    )
+    self.assertTrue(res_default['ok'])
+    default_v6 = res_default['station']['ipv6_addr']
+    self.assertTrue(default_v6.startswith('fd11:22::'))
+    self.assertEqual(node_default.wifi_ipv6, default_v6)
+    joined_default = '\n'.join(exec_cmds_default)
+    self.assertIn('ip -6 addr replace "$1" dev wlan0 nodad', joined_default)
+    self.assertIn('ip -6 route replace "$2" dev wlan0', joined_default)
+
 
 if __name__ == '__main__':
   unittest.main()

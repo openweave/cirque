@@ -1229,6 +1229,7 @@ class DockerVirtualWiFiManager:
       self._station_ips: Dict[str, Tuple[str, str]] = {}
       self._station_indices: Dict[str, int] = {}
       self._station_is_ap: Dict[str, bool] = {}
+      self._station_accept_ra: Dict[str, bool] = {}
       self._station_last_l3: Dict[str, Tuple[str, str]] = {}
       self._pending_l3_flush: Set[str] = set()
       self._l3_disconnect_gen: Dict[str, int] = {}
@@ -1804,6 +1805,50 @@ class DockerVirtualWiFiManager:
         else:
           table[station_id] = value
 
+  @staticmethod
+  def _node_accept_ra(docker_node: Optional[object]) -> Optional[bool]:
+    """Infers IPv6 RA policy from explicit node sysctls or WiFiCapability."""
+    if docker_node is None:
+      return None
+    sysctls = getattr(docker_node, 'sysctls', None)
+    if isinstance(sysctls, dict):
+      for key in (
+          'net.ipv6.conf.wlan0.accept_ra',
+          'net.ipv6.conf.all.accept_ra',
+          'net.ipv6.conf.default.accept_ra',
+      ):
+        if key in sysctls:
+          return str(sysctls[key]).strip() not in ('0', 'False', 'false')
+    caps = getattr(docker_node, 'capabilities', None)
+    if isinstance(caps, (list, tuple)):
+      for cap in caps:
+        if getattr(cap, 'name', '') == 'WiFi' and isinstance(
+            getattr(cap, 'accept_ra', None), bool
+        ):
+          return cap.accept_ra
+    return None
+
+  def _resolve_station_accept_ra(
+      self,
+      station_id: str,
+      docker_node: Optional[object],
+      accept_ra: Optional[bool] = None,
+      *,
+      record: bool = False,
+  ) -> bool:
+    """Resolves whether IPv6 RA / ULA assignment is enabled for a station."""
+    with self._lock:
+      if accept_ra is not None:
+        resolved = bool(accept_ra)
+      elif station_id in self._station_accept_ra:
+        resolved = self._station_accept_ra[station_id]
+      else:
+        inferred = self._node_accept_ra(docker_node)
+        resolved = True if inferred is None else inferred
+      if record:
+        self._station_accept_ra[station_id] = resolved
+      return resolved
+
   def setup_container_interface(
       self,
       station_id: str,
@@ -1812,8 +1857,12 @@ class DockerVirtualWiFiManager:
       ipv4_addr: str = '',
       ipv6_addr: str = '',
       auto_connect: bool = False,
+      accept_ra: Optional[bool] = None,
   ) -> None:
     """Creates wlan0<->vwifi_phy veth inside container and starts L2 relay."""
+    station_accept_ra = self._resolve_station_accept_ra(
+        station_id, docker_node, accept_ra, record=True
+    )
     with self._lock:
       self._station_nodes[station_id] = docker_node
       aps_snapshot = (
@@ -1944,12 +1993,27 @@ class DockerVirtualWiFiManager:
         ),
         'ip addr flush dev vwifi_phy 2>/dev/null || true',
         'sysctl -w net.ipv6.conf.wlan0.forwarding=0 >/dev/null 2>&1 || true',
-        'sysctl -w net.ipv6.conf.wlan0.accept_ra=2 >/dev/null 2>&1 || true',
-        'sysctl -w net.ipv6.conf.wlan0.autoconf=1 >/dev/null 2>&1 || true',
-        'sysctl -w net.ipv6.conf.all.accept_ra=2 >/dev/null 2>&1 || true',
+    ]
+    if station_accept_ra:
+      cmds.extend([
+          'sysctl -w net.ipv6.conf.wlan0.accept_ra=2 >/dev/null 2>&1 || true',
+          'sysctl -w net.ipv6.conf.wlan0.autoconf=1 >/dev/null 2>&1 || true',
+          'sysctl -w net.ipv6.conf.all.accept_ra=2 >/dev/null 2>&1 || true',
+      ])
+    else:
+      cmds.extend([
+          'sysctl -w net.ipv6.conf.wlan0.accept_ra=0 >/dev/null 2>&1 || true',
+          'sysctl -w net.ipv6.conf.wlan0.autoconf=0 >/dev/null 2>&1 || true',
+          (
+              'sysctl -w net.ipv6.conf.wlan0.router_solicitations=0 '
+              '>/dev/null 2>&1 || true'
+          ),
+          'sysctl -w net.ipv6.conf.all.accept_ra=0 >/dev/null 2>&1 || true',
+      ])
+    cmds.extend([
         'ethtool -K wlan0 tx off rx off >/dev/null 2>&1 || true',
         'ethtool -K vwifi_phy tx off rx off >/dev/null 2>&1 || true',
-    ]
+    ])
     with self._lock:
       is_ap = (
           self._station_is_ap.get(station_id, False)
@@ -2524,6 +2588,9 @@ class DockerVirtualWiFiManager:
             ap_obj, start_if_running=True, wait_ready=True
         )
 
+    station_accept_ra = self._resolve_station_accept_ra(
+        station_id, docker_node
+    )
     raw_v6 = (
         target_v6_prefix
         if '/' in target_v6_prefix
@@ -2532,14 +2599,15 @@ class DockerVirtualWiFiManager:
     net6 = ipaddress.IPv6Network(raw_v6, strict=False)
     v6_plen = net6.prefixlen
     ula_ipv6 = ''
-    if ipv6_addr:
-      try:
-        if ipaddress.IPv6Address(ipv6_addr) in net6:
-          ula_ipv6 = ipv6_addr
-      except ValueError:
-        ula_ipv6 = ''
-    if not ula_ipv6:
-      ula_ipv6 = eui64_ipv6_address(str(net6), station_mac)
+    if station_accept_ra:
+      if ipv6_addr:
+        try:
+          if ipaddress.IPv6Address(ipv6_addr) in net6:
+            ula_ipv6 = ipv6_addr
+        except ValueError:
+          ula_ipv6 = ''
+      if not ula_ipv6:
+        ula_ipv6 = eui64_ipv6_address(str(net6), station_mac)
 
     with self._lock:
       target_dhcp = (
@@ -2633,26 +2701,34 @@ class DockerVirtualWiFiManager:
           self._flush_station_l3_state(
               container, is_tap=False, old_ipv6_prefix=prev_v6_prefix
           )
-        validated_v6 = _validate_ipv6_addr(ula_ipv6)
-        validated_net6 = _validate_ipv6_network(str(net6))
         cmds = [
             'sysctl -w net.ipv6.conf.vwifi_phy.disable_ipv6=1'
             ' >/dev/null 2>&1 || true',
             'ip addr flush dev vwifi_phy 2>/dev/null || true',
             'ip link set dev vwifi_phy up',
             'ip link set dev wlan0 up',
-            'ip -6 addr replace "$1" dev wlan0 nodad',
-            'ip -6 route replace "$2" dev wlan0 2>/dev/null || true',
-            'pkill -9 -f "[v]wifi_l2_agent.py" || true',
         ]
-        container.exec_run([
-            'sh',
-            '-c',
-            ' && '.join(cmds),
-            '_',
-            f'{validated_v6}/{v6_plen}',
-            validated_net6,
-        ])
+        sh_args: List[str] = []
+        if station_accept_ra:
+          validated_v6 = _validate_ipv6_addr(ula_ipv6)
+          validated_net6 = _validate_ipv6_network(str(net6))
+          cmds.extend([
+              'ip -6 addr replace "$1" dev wlan0 nodad',
+              'ip -6 route replace "$2" dev wlan0 2>/dev/null || true',
+          ])
+          sh_args.extend([f'{validated_v6}/{v6_plen}', validated_net6])
+        else:
+          cmds.extend([
+              'sysctl -w net.ipv6.conf.wlan0.accept_ra=0'
+              ' >/dev/null 2>&1 || true',
+              'sysctl -w net.ipv6.conf.wlan0.autoconf=0'
+              ' >/dev/null 2>&1 || true',
+          ])
+        cmds.append('pkill -9 -f "[v]wifi_l2_agent.py" || true')
+        exec_argv = ['sh', '-c', ' && '.join(cmds)]
+        if sh_args:
+          exec_argv.extend(['_', *sh_args])
+        container.exec_run(exec_argv)
         time.sleep(0.2)
         container.exec_run(
             [
@@ -2681,7 +2757,10 @@ class DockerVirtualWiFiManager:
 
     with self._lock:
       if target_ap_id:
-        self._station_last_l3[station_id] = (target_ap_id, str(net6))
+        self._station_last_l3[station_id] = (
+            target_ap_id,
+            str(net6) if station_accept_ra else '',
+        )
       else:
         self._station_last_l3.pop(station_id, None)
       if self._l3_disconnect_gen.get(station_id, 0) == disconnect_gen:
@@ -2804,6 +2883,7 @@ class DockerVirtualWiFiManager:
       self._station_ips.pop(station_id, None)
       self._station_indices.pop(station_id, None)
       self._station_is_ap.pop(station_id, None)
+      self._station_accept_ra.pop(station_id, None)
       self._station_last_l3.pop(station_id, None)
       self._pending_l3_flush.discard(station_id)
       self._l3_disconnect_gen.pop(station_id, None)
@@ -2856,6 +2936,7 @@ class DockerVirtualWiFiManager:
       self._tmp_sock_dirs.clear()
       self._station_data_proxies.clear()
       self._station_control_proxies.clear()
+      self._station_accept_ra.clear()
       self._primary_ap_id = None
     if self.dhcp_server not in dhcps:
       dhcps.append(self.dhcp_server)

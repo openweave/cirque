@@ -1,9 +1,15 @@
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV ANDROID_HOME=/opt/android/sdk
+ENV ANDROID_SDK_ROOT=/opt/android/sdk
+ENV PATH=/opt/android/sdk/platform-tools:/opt/android/sdk/emulator:${PATH}
 
+# Do not install the Ubuntu apt `adb` package: AndroidDockerNode mounts the
+# host Android SDK at /opt/android/sdk, and mixing Ubuntu's older /usr/bin/adb
+# with the mounted SDK platform-tools/adb causes dual-adb server version wedges
+# on port 5037.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    adb \
     curl \
     iproute2 \
     iptables \
