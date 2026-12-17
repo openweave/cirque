@@ -189,6 +189,7 @@ class TestWiFiCapabilitySysctls(unittest.TestCase):
     client.containers.run.return_value = mock.MagicMock()
     cap = self._make_wifi_cap(accept_ra=True)
     cap.enable_capability = mock.MagicMock()
+    cap.disable_capability = mock.MagicMock()
     node = DockerNode(
         client,
         'generic_node_image',
@@ -204,12 +205,50 @@ class TestWiFiCapabilitySysctls(unittest.TestCase):
         mock.patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', None),
     ):
       node.run()
+    node.container = None
     sysctls = client.containers.run.call_args[1]['sysctls']
     self.assertEqual(sysctls['net.ipv6.conf.all.accept_ra'], 0)
     self.assertEqual(sysctls['net.ipv6.conf.default.accept_ra'], 0)
     self.assertEqual(sysctls['net.ipv6.conf.default.autoconf'], 0)
     self.assertEqual(sysctls['net.ipv6.conf.all.disable_ipv6'], 0)
     self.assertEqual(sysctls['net.ipv4.conf.all.promote_secondaries'], 1)
+
+  def test_enable_virtual_wifi_tcp_propagates_accept_ra_to_manager(self):
+    for accept_ra_flag, node_sysctls, expected in (
+        (True, None, True),
+        (False, None, False),
+        (True, {'net.ipv6.conf.all.accept_ra': 0}, False),
+        (True, {'net.ipv6.conf.wlan0.accept_ra': '0'}, False),
+        (True, {'net.ipv6.conf.default.accept_ra': 'FALSE'}, False),
+        (False, {'net.ipv6.conf.wlan0.accept_ra': '2'}, True),
+    ):
+      cap = self._make_wifi_cap(accept_ra=accept_ra_flag)
+      cap.ssid = None
+      cap.psk = None
+      cap.auto_connect = False
+      cap._shared_bt_adapt = None
+      mgr = mock.MagicMock()
+      mgr.containers_dir = '/tmp/fake_containers'
+      node = SimpleNamespace(
+          capabilities=[cap],
+          type='CHIPEndDevice',
+          container=mock.MagicMock(),
+          sysctls=node_sysctls,
+      )
+      with (
+          mock.patch.object(WiFiCapability, '_SHARED_DOCKER_MANAGER', mgr),
+          mock.patch.object(WiFiCapability, '_SHARED_WPA_DBUS', None),
+          mock.patch.object(
+              WiFiCapability, '_prepare_container_dbus_socket'
+          ),
+      ):
+        rc = cap._enable_virtual_wifi_tcp(node)
+      self.assertEqual(rc, 0)
+      mgr.setup_container_interface.assert_called_once()
+      self.assertIs(
+          mgr.setup_container_interface.call_args.kwargs['accept_ra'],
+          expected,
+      )
 
 
 if __name__ == '__main__':

@@ -31,7 +31,10 @@ from cirque.home.virtual_home_topology import (
     VirtualHomeNodeSpec,
     VirtualHomeTopology,
 )
-from cirque.nodes.androiddockernode import AndroidDockerNode
+from cirque.nodes.androiddockernode import (
+    ADB_QUICK_TIMEOUT_SEC,
+    AndroidDockerNode,
+)
 from cirque.pcap.summarize_pcap import summarize_pcap
 
 _REPO_ROOT = os.path.abspath(
@@ -2079,7 +2082,8 @@ class TestAndroidDockerNode(unittest.TestCase):
         return SimpleNamespace(exit_code=0, output=b'0\n')
       if 'pm path android' in cmd_str:
         return SimpleNamespace(
-            exit_code=0, output=b'package:/system/framework/framework-res.apk\n'
+            exit_code=0,
+            output=b'package:/system/framework/framework-res.apk\n',
         )
       return SimpleNamespace(exit_code=0, output=b'ok\n')
 
@@ -2375,6 +2379,13 @@ class TestAndroidDockerNode(unittest.TestCase):
     self.assertTrue(len(executed_cmds) >= 2)
     self.assertTrue(
         any('sh -c' in c and '[q]emu-system' in c for c in executed_cmds)
+    )
+    self.assertTrue(
+        any(
+            f'timeout {ADB_QUICK_TIMEOUT_SEC} adb emu kill' in c
+            for c in executed_cmds
+        ),
+        f'Expected timed adb emu kill in stop_emulator: {executed_cmds!r}',
     )
 
   def test_stop_emulator_and_clean_avd_locks_when_container_none(self):
@@ -3230,6 +3241,393 @@ class TestAndroidDockerNode(unittest.TestCase):
             '0',
             '--bypass-attestation-verifier',
             'true',
+        ],
+    )
+
+  def test_dockerfile_android_runner_uses_sdk_adb_without_apt_adb(self):
+    """Dockerfile.android_runner must omit apt adb and prepend SDK PATH."""
+    dockerfile_path = os.path.join(
+        _REPO_ROOT, 'cirque', 'nodes', 'Dockerfile.android_runner'
+    )
+    with open(dockerfile_path, 'r', encoding='utf-8') as fp:
+      content = fp.read()
+
+    # Apt must not install Ubuntu's stale `adb` package (prevents dual-adb
+    # port-5037 version wedges with /opt/android/sdk/platform-tools/adb).
+    apt_tokens = []
+    in_apt = False
+    for raw_line in content.splitlines():
+      line = raw_line.strip()
+      if not line or line.startswith('#'):
+        continue
+      if 'apt-get install' in line:
+        in_apt = True
+      if in_apt:
+        cleaned = line.rstrip('\\').strip()
+        apt_tokens.extend(cleaned.split())
+        if not line.endswith('\\'):
+          in_apt = False
+    self.assertNotIn('adb', apt_tokens)
+
+    # ENV PATH must prepend /opt/android/sdk/platform-tools before $PATH.
+    path_lines = [
+        line.strip()
+        for line in content.splitlines()
+        if line.strip().startswith('ENV PATH=')
+    ]
+    self.assertTrue(
+        path_lines, 'Expected ENV PATH= in Dockerfile.android_runner'
+    )
+    path_val = path_lines[-1].split('=', 1)[1].strip('"\'')
+    parts = path_val.split(':')
+    self.assertEqual(parts[0], '/opt/android/sdk/platform-tools')
+    self.assertTrue(
+        parts[-1] in ('$PATH', '${PATH}'),
+        f'Expected $PATH at end of ENV PATH, got {path_val!r}',
+    )
+    self.assertIn('ENV ANDROID_HOME=/opt/android/sdk', content)
+    self.assertIn('ENV ANDROID_SDK_ROOT=/opt/android/sdk', content)
+
+  def test_adb_timeout_helpers_and_shell_safety(self):
+    """Verifies timeout calculation, clamping >=1, idempotence, and quoting."""
+    from cirque.nodes.androiddockernode import (
+        _compute_adb_timeout,
+        _wrap_adb_timeout,
+    )
+
+    self.assertEqual(_compute_adb_timeout(15), 15)
+    self.assertEqual(_compute_adb_timeout(0), 1)
+    self.assertEqual(_compute_adb_timeout(-5), 1)
+
+    with patch('cirque.nodes.androiddockernode.time.time', return_value=100.0):
+      self.assertEqual(_compute_adb_timeout(15, deadline=104.8), 4)
+      self.assertEqual(_compute_adb_timeout(60, deadline=112.2), 12)
+      self.assertEqual(_compute_adb_timeout(15, deadline=100.2), 1)
+      self.assertEqual(_compute_adb_timeout(15, deadline=95.0), 1)
+
+    # Untimed adb commands get prefixed; timed and non-adb pass through.
+    self.assertEqual(
+        _wrap_adb_timeout('adb shell getprop sys.boot_completed', 15),
+        'timeout 15 adb shell getprop sys.boot_completed',
+    )
+    self.assertEqual(
+        _wrap_adb_timeout('timeout 10 adb shell pidof pty_bridge', 15),
+        'timeout 10 adb shell pidof pty_bridge',
+    )
+    self.assertEqual(_wrap_adb_timeout('ps -ef', 10), 'ps -ef')
+    self.assertEqual(_wrap_adb_timeout('ss -ltnp', 10), 'ss -ltnp')
+
+    # Metacharacters in quoted arguments stay a single argv token under shlex.
+    tricky_path = "/tmp/dir with space/pty'; $(id)"
+    wrapped = _wrap_adb_timeout(
+        f'adb push {shlex.quote(tricky_path)} /data/local/tmp/pty_bridge', 30
+    )
+    self.assertEqual(
+        shlex.split(wrapped),
+        [
+            'timeout',
+            '30',
+            'adb',
+            'push',
+            tricky_path,
+            '/data/local/tmp/pty_bridge',
+        ],
+    )
+
+  def test_wait_for_boot_bounds_all_adb_calls_and_respects_deadline(self):
+    """Every adb call in wait_for_boot is timeout-wrapped within deadline."""
+    import re
+
+    timeout_adb_re = re.compile(r'^timeout (\d+) adb ')
+
+    # Case 1: Successful boot path wraps getprop, root, wait-for-device,
+    # setenforce, pm path, and dismiss_system_dialogs (including tap).
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+    boot_cmds = []
+
+    def fake_exec_success(cmd, **kwargs):
+      del kwargs
+      cmd_str = str(cmd)
+      boot_cmds.append(cmd_str)
+      if 'sys.boot_completed' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'1\n')
+      if 'pm path android' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0,
+            output=b'package:/system/framework/framework-res.apk\n',
+        )
+      if 'dumpsys window windows' in cmd_str:
+        return SimpleNamespace(
+            exit_code=0, output=b'Window{1 u0 Application Error: com.test}\n'
+        )
+      return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+    self.mock_container.exec_run = fake_exec_success
+    with patch('cirque.nodes.androiddockernode.time.sleep'):
+      self.assertTrue(node.wait_for_boot(timeout_sec=420.0))
+
+    adb_cmds = [c for c in boot_cmds if 'adb ' in c]
+    self.assertGreaterEqual(len(adb_cmds), 7)
+    for cmd in adb_cmds:
+      m = timeout_adb_re.match(cmd)
+      self.assertIsNotNone(m, f'Untimed adb command in wait_for_boot: {cmd!r}')
+      self.assertGreaterEqual(int(m.group(1)), 1)
+    self.assertTrue(any('getprop sys.boot_completed' in c for c in adb_cmds))
+    self.assertTrue(any(c.endswith(' adb root') for c in adb_cmds))
+    self.assertTrue(any('adb wait-for-device' in c for c in adb_cmds))
+    self.assertTrue(any('adb shell setenforce 0' in c for c in adb_cmds))
+    self.assertTrue(any('adb shell pm path android' in c for c in adb_cmds))
+    self.assertTrue(any('hide_error_dialogs 1' in c for c in adb_cmds))
+    self.assertTrue(any('input tap 537 730' in c for c in adb_cmds))
+
+    # Case 2: Wedged adb server (every call hits its timeout and returns 124)
+    # must shrink per-call timeouts to remaining budget and terminate cleanly.
+    clock = [1000.0]
+    deadline = 1045.0
+    wedged_calls = []
+
+    def fake_time():
+      return clock[0]
+
+    def fake_sleep(sec):
+      clock[0] += float(sec)
+
+    def fake_exec_wedged(cmd, **kwargs):
+      del kwargs
+      cmd_str = str(cmd)
+      start_t = clock[0]
+      m = timeout_adb_re.match(cmd_str)
+      if m:
+        sec = int(m.group(1))
+        wedged_calls.append((start_t, sec, cmd_str))
+        clock[0] += sec
+        return SimpleNamespace(exit_code=124, output=b'')
+      if 'adb ' in cmd_str:
+        self.fail(f'Untimed adb command on wedged path: {cmd_str!r}')
+      return SimpleNamespace(exit_code=0, output=b'')
+
+    self.mock_container.exec_run = fake_exec_wedged
+    with (
+        patch(
+            'cirque.nodes.androiddockernode.time.time', side_effect=fake_time
+        ),
+        patch(
+            'cirque.nodes.androiddockernode.time.sleep', side_effect=fake_sleep
+        ),
+    ):
+      self.assertFalse(node.wait_for_boot(timeout_sec=45.0, max_restarts=1))
+
+    self.assertTrue(wedged_calls)
+    # All loop calls before deadline must respect remaining budget.
+    loop_calls = [c for c in wedged_calls if c[0] < deadline]
+    self.assertTrue(loop_calls)
+    for start_t, sec, cmd_str in loop_calls:
+      remaining = deadline - start_t
+      self.assertLessEqual(
+          sec,
+          max(1, int(remaining)),
+          f'Command {cmd_str!r} exceeded remaining {remaining:.1f}s',
+      )
+    # Progress and final failure adb devices -l calls must both be bounded.
+    self.assertTrue(
+        any('adb devices -l' in cmd for _, _, cmd in wedged_calls),
+        f'Expected bounded adb devices -l in {wedged_calls}',
+    )
+    # Final diagnostic call runs once after deadline (<= 10s), never unbounded.
+    post_deadline = [c for c in wedged_calls if c[0] >= deadline]
+    self.assertEqual(len(post_deadline), 1)
+    self.assertEqual(post_deadline[0][2], 'timeout 10 adb devices -l')
+
+  def test_start_pty_bridge_and_adb_text_wrap_all_blocking_adb_calls(self):
+    """Blocking adb calls in start_pty_bridge and _adb_text are timed."""
+    import re
+
+    timeout_adb_re = re.compile(r'^timeout (\d+) adb ')
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+
+    # Direct _adb_text checks: wrap untimed adb, keep timed & non-adb intact.
+    text_cmds = []
+    self.mock_container.exec_run = lambda cmd, **kw: (
+        text_cmds.append(str(cmd))
+        or SimpleNamespace(exit_code=0, output=b'ok\n')
+    )
+    node._adb_text('adb shell id')
+    node._adb_text('timeout 15 adb shell dumpsys bluetooth_manager')
+    node._adb_text('ps -ef')
+    node._adb_text('ss -ltnp')
+    self.assertEqual(
+        text_cmds,
+        [
+            'timeout 10 adb shell id',
+            'timeout 15 adb shell dumpsys bluetooth_manager',
+            'ps -ef',
+            'ss -ltnp',
+        ],
+    )
+
+    # Full start_pty_bridge execution (forcing fallback push and bt_vhci fd
+    # inspection, plus mid-poll bluetooth_manager enable).
+    pty_calls = []
+    push_count = [0]
+    bt_polls = [0]
+
+    def fake_exec(cmd, **kwargs):
+      detach = bool(kwargs.get('detach', False))
+      cmd_str = str(cmd)
+      pty_calls.append((cmd_str, detach))
+      if 'adb push' in cmd_str:
+        push_count[0] += 1
+        return SimpleNamespace(
+            exit_code=1 if push_count[0] == 1 else 0, output=b''
+        )
+      if 'adb shell id' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'uid=0(root)\n')
+      if 'readlink' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'/dev/pts/2\n')
+      if 'pidof pty_bridge' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'4321\n')
+      if 'pidof bt_vhci_forwarder' in cmd_str:
+        return SimpleNamespace(exit_code=0, output=b'777\n')
+      if 'dumpsys bluetooth_manager' in cmd_str:
+        bt_polls[0] += 1
+        if bt_polls[0] < 18:
+          return SimpleNamespace(exit_code=0, output=b'  state: TURNING_ON\n')
+        return SimpleNamespace(exit_code=0, output=b'  state: ON\n')
+      return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+    self.mock_container.exec_run = fake_exec
+    bt_patch_target = (
+        'cirque.capabilities.bluetoothcapability.'
+        'BlueToothCapability.get_or_start_virtual_server'
+    )
+    with (
+        patch.object(
+            node, 'ensure_pty_bridge_binary', return_value='/tmp/pty_bridge'
+        ),
+        patch(bt_patch_target) as mock_get_server,
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+    ):
+      mock_get_server.return_value.get_controller.return_value = MagicMock()
+      self.assertTrue(node.start_pty_bridge(bt_port=23458, host_ip='10.0.2.2'))
+
+    blocking_adb = [
+        cmd for cmd, detach in pty_calls if not detach and 'adb ' in cmd
+    ]
+    detached_adb = [
+        cmd for cmd, detach in pty_calls if detach and 'adb ' in cmd
+    ]
+    self.assertEqual(len(detached_adb), 1)
+    self.assertFalse(detached_adb[0].startswith('timeout '))
+    self.assertGreaterEqual(len(blocking_adb), 12)
+    for cmd in blocking_adb:
+      m = timeout_adb_re.match(cmd)
+      self.assertIsNotNone(
+          m, f'Untimed blocking adb call in start_pty_bridge: {cmd!r}'
+      )
+      self.assertGreaterEqual(int(m.group(1)), 1)
+    self.assertTrue(any('adb push' in c for c in blocking_adb))
+    self.assertTrue(any('chmod 755' in c for c in blocking_adb))
+    self.assertTrue(any('adb root' in c for c in blocking_adb))
+    self.assertTrue(any('setenforce 0' in c for c in blocking_adb))
+    self.assertTrue(any('ls -l /proc/777/fd' in c for c in blocking_adb))
+    self.assertTrue(
+        any('cmd bluetooth_manager enable' in c for c in blocking_adb)
+    )
+
+  def test_pty_bridge_polling_enforces_wall_clock_deadlines(self):
+    """uid=0 and _launch_pty_bridge_until_pty loops stop at wall deadlines."""
+    # 1. uid=0 polling in start_pty_bridge exits early and caps timeout.
+    node = AndroidDockerNode(self.mock_client)
+    node.container = self.mock_container
+    clock = [1000.0]
+    id_cmds = []
+
+    def fake_time():
+      return clock[0]
+
+    def fake_exec_root(cmd, **kwargs):
+      del kwargs
+      cmd_str = str(cmd)
+      if 'adb shell id' in cmd_str:
+        id_cmds.append(cmd_str)
+        # First poll at t=1000 (15s left -> timeout 10), then jump to t=1010.5
+        # (4.5s left -> timeout 4), then jump past t=1015 deadline.
+        if len(id_cmds) == 1:
+          clock[0] = 1010.5
+        else:
+          clock[0] = 1016.0
+        return SimpleNamespace(exit_code=0, output=b'uid=2000(shell)\n')
+      return SimpleNamespace(exit_code=0, output=b'ok\n')
+
+    self.mock_container.exec_run = fake_exec_root
+    with (
+        patch.object(
+            node, 'ensure_pty_bridge_binary', return_value='/tmp/pty_bridge'
+        ),
+        patch.object(
+            node, '_launch_pty_bridge_until_pty', return_value=(False, '')
+        ),
+        patch.object(node, 'archive_bluetooth_diagnostics'),
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        patch(
+            'cirque.nodes.androiddockernode.time.time', side_effect=fake_time
+        ),
+    ):
+      self.assertFalse(node.start_pty_bridge(bt_port=23458, host_ip='10.0.2.2'))
+
+    self.assertEqual(
+        id_cmds,
+        ['timeout 10 adb shell id', 'timeout 4 adb shell id'],
+    )
+
+    # 2. _launch_pty_bridge_until_pty exits each attempt early and caps timeout.
+    attempt_clock = [2000.0]
+    poll_cmds = []
+
+    def fake_attempt_time():
+      return attempt_clock[0]
+
+    def fake_exec_launch(cmd, **kwargs):
+      del kwargs
+      cmd_str = str(cmd)
+      if 'readlink /dev/bluetooth0' in cmd_str:
+        poll_cmds.append(cmd_str)
+        # Advance 6.5s so cat/pidof see 3.5s remaining (timeout 3).
+        attempt_clock[0] += 6.5
+        return SimpleNamespace(exit_code=0, output=b'/dev/null\n')
+      if 'cat /data/local/tmp/pty_bridge.log' in cmd_str:
+        poll_cmds.append(cmd_str)
+        return SimpleNamespace(exit_code=0, output=b'connecting...\n')
+      if 'pidof pty_bridge' in cmd_str:
+        poll_cmds.append(cmd_str)
+        # Push past the 10s attempt deadline so the attempt exits after 1 poll.
+        attempt_clock[0] += 5.0
+        return SimpleNamespace(exit_code=0, output=b'1234\n')
+      return SimpleNamespace(exit_code=0, output=b'')
+
+    self.mock_container.exec_run = fake_exec_launch
+    with (
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+        patch(
+            'cirque.nodes.androiddockernode.time.time',
+            side_effect=fake_attempt_time,
+        ),
+    ):
+      ok, rl_out = node._launch_pty_bridge_until_pty('/data/local/tmp/pty')
+
+    self.assertFalse(ok)
+    self.assertEqual(rl_out, '/dev/null')
+    # 3 attempts x 1 poll each (far below 3 x 20 = 60 polls).
+    self.assertEqual(len(poll_cmds), 9)
+    self.assertEqual(
+        poll_cmds[:3],
+        [
+            'timeout 10 adb shell readlink /dev/bluetooth0',
+            'timeout 3 adb shell cat /data/local/tmp/pty_bridge.log '
+            '2>/dev/null',
+            'timeout 3 adb shell pidof pty_bridge',
         ],
     )
 

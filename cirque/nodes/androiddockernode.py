@@ -73,6 +73,13 @@ BT_STATE_ON_TIMEOUT_SEC = 15.0
 BT_STATE_ON_POLL_SEC = 0.5
 PTY_BRIDGE_POST_WIFI_RETRIES = 2
 
+# Per-command timeout bounds (seconds) for blocking `adb` exec_run calls so a
+# wedged adb server or unresponsive adbd cannot hang boot polling or teardown.
+ADB_QUICK_TIMEOUT_SEC = 10
+ADB_CMD_TIMEOUT_SEC = 15
+ADB_PUSH_TIMEOUT_SEC = 30
+ADB_WAIT_FOR_DEVICE_TIMEOUT_SEC = 60
+
 # Explicit intent handled by CHIPToolActivity.onCommissionBleWifiIntent. It
 # opens DeviceProvisioningFragment directly with the Wi-Fi credentials, so
 # commissioning does not depend on uiautomator taps.
@@ -95,6 +102,38 @@ def _guest_shell_arg(value: str) -> str:
   quoted once for the guest shell and once more for the host-side split.
   """
   return shlex.quote(shlex.quote(str(value)))
+
+
+def _compute_adb_timeout(
+    timeout_sec: float,
+    deadline: Optional[float] = None,
+) -> int:
+  """Returns a positive integer timeout in seconds bounded by `deadline`.
+
+  GNU `timeout 0` disables the timeout altogether, so the returned duration is
+  always clamped to at least 1 second.
+  """
+  effective = float(timeout_sec)
+  if deadline is not None:
+    effective = min(effective, deadline - time.time())
+  if effective <= 1.0:
+    return 1
+  return int(effective)
+
+
+def _wrap_adb_timeout(cmd: str, timeout_sec: float) -> str:
+  """Prefixes an untimed `adb ...` command string with `timeout <sec>`.
+
+  docker-py splits string commands with shlex and executes argv directly
+  without a host shell, so prepending `timeout <int>` introduces no extra
+  shell-quoting layer. Already-timed (`timeout ...`) and non-`adb` commands
+  pass through unchanged.
+  """
+  stripped = cmd.lstrip()
+  if not stripped.startswith('adb '):
+    return cmd
+  sec = _compute_adb_timeout(timeout_sec)
+  return f'timeout {sec} {stripped}'
 
 
 _AVD_NAME_STRICT_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
@@ -996,6 +1035,17 @@ class AndroidDockerNode(DockerNode):
       return 1, 'Container is not running'
     return self.container.exec_run(f'adb shell {command}', user=user)
 
+  def _exec_adb(
+      self,
+      cmd: str,
+      timeout_sec: float = ADB_CMD_TIMEOUT_SEC,
+      *,
+      deadline: Optional[float] = None,
+  ):
+    """Runs an `adb` command in the container with an explicit timeout."""
+    sec = _compute_adb_timeout(timeout_sec, deadline=deadline)
+    return self.container.exec_run(_wrap_adb_timeout(cmd, sec))
+
   def wait_for_boot(
       self,
       timeout_sec: float = 45.0,
@@ -1018,22 +1068,46 @@ class AndroidDockerNode(DockerNode):
 
     while time.time() < deadline:
       try:
-        res = self.container.exec_run('adb shell getprop sys.boot_completed')
+        res = self._exec_adb(
+            'adb shell getprop sys.boot_completed',
+            timeout_sec=ADB_CMD_TIMEOUT_SEC,
+            deadline=deadline,
+        )
         if res.exit_code == 0 and b'1' in (res.output or b''):
-          self.container.exec_run('adb root')
+          self._exec_adb(
+              'adb root',
+              timeout_sec=ADB_CMD_TIMEOUT_SEC,
+              deadline=deadline,
+          )
           time.sleep(0.5)
-          self.container.exec_run('timeout 60 adb wait-for-device')
-          self.container.exec_run('adb shell setenforce 0')
+          self._exec_adb(
+              'adb wait-for-device',
+              timeout_sec=ADB_WAIT_FOR_DEVICE_TIMEOUT_SEC,
+              deadline=deadline,
+          )
+          self._exec_adb(
+              'adb shell setenforce 0',
+              timeout_sec=ADB_CMD_TIMEOUT_SEC,
+              deadline=deadline,
+          )
           pm_deadline = min(deadline, time.time() + 30.0)
           while time.time() < pm_deadline:
-            pm_res = self.container.exec_run('adb shell pm path android')
+            pm_res = self._exec_adb(
+                'adb shell pm path android',
+                timeout_sec=ADB_CMD_TIMEOUT_SEC,
+                deadline=pm_deadline,
+            )
             pm_out = getattr(pm_res, 'output', b'') or b''
             if pm_res.exit_code == 0 and (
                 b'package:' in pm_out or b'ok' in pm_out
             ):
               break
             time.sleep(step_sleep)
-          self.dismiss_system_dialogs()
+          self.dismiss_system_dialogs(
+              timeout_sec=_compute_adb_timeout(
+                  ADB_CMD_TIMEOUT_SEC, deadline=deadline
+              )
+          )
           return True
       except Exception as e:  # pylint: disable=broad-exception-caught
         logging.debug('Transient error checking emulator boot status: %s', e)
@@ -1071,7 +1145,9 @@ class AndroidDockerNode(DockerNode):
         log_final = self.container.exec_run(
             'sh -c "tail -n 120 /tmp/emulator.log 2>/dev/null"'
         )
-        devs_final = self.container.exec_run('adb devices -l')
+        devs_final = self._exec_adb(
+            'adb devices -l', timeout_sec=ADB_QUICK_TIMEOUT_SEC
+        )
         logging.error(
             'Final failure emulator log tail (120 lines):\n%s\n'
             'adb devices -l:\n%s',
@@ -1085,19 +1161,27 @@ class AndroidDockerNode(DockerNode):
         return False
 
       now = time.time()
-      if now - last_progress_log >= 20.0:
+      if now < deadline and now - last_progress_log >= 20.0:
         last_progress_log = now
         elapsed_sec = int(timeout_sec - (deadline - now))
-        devs_res = self.container.exec_run('adb devices -l')
+        devs_res = self._exec_adb(
+            'adb devices -l',
+            timeout_sec=ADB_QUICK_TIMEOUT_SEC,
+            deadline=deadline,
+        )
         devs_str = getattr(devs_res, 'output', b'').decode(
             'utf-8', errors='replace'
         ).strip()
-        prop_res = self.container.exec_run(
-            'adb shell getprop sys.boot_completed'
-        )
-        prop_str = getattr(prop_res, 'output', b'').decode(
-            'utf-8', errors='replace'
-        ).strip()
+        prop_str = ''
+        if time.time() < deadline:
+          prop_res = self._exec_adb(
+              'adb shell getprop sys.boot_completed',
+              timeout_sec=ADB_QUICK_TIMEOUT_SEC,
+              deadline=deadline,
+          )
+          prop_str = getattr(prop_res, 'output', b'').decode(
+              'utf-8', errors='replace'
+          ).strip()
         logging.info(
             'wait_for_boot progress: elapsed=%ds, serial=%s (%s), '
             'sys.boot_completed=%s, advisory_hangs=%d',
@@ -1108,12 +1192,16 @@ class AndroidDockerNode(DockerNode):
             len(self._reported_hang_lines),
         )
 
-      time.sleep(step_sleep)
+      remaining = deadline - time.time()
+      if remaining > 0:
+        time.sleep(min(step_sleep, remaining))
 
     log_final = self.container.exec_run(
         'sh -c "tail -n 120 /tmp/emulator.log 2>/dev/null"'
     )
-    devs_final = self.container.exec_run('adb devices -l')
+    devs_final = self._exec_adb(
+        'adb devices -l', timeout_sec=ADB_QUICK_TIMEOUT_SEC
+    )
     logging.error(
         'wait_for_boot timed out after %ds; emulator log tail (120 lines):\n'
         '%s\nadb devices -l:\n%s',
@@ -1123,18 +1211,23 @@ class AndroidDockerNode(DockerNode):
     )
     return False
 
-  def dismiss_system_dialogs(self) -> None:
+  def dismiss_system_dialogs(
+      self, timeout_sec: float = ADB_CMD_TIMEOUT_SEC
+  ) -> None:
     """Suppresses and closes Android system error dialogs and soft keyboard."""
     if self.container is None:
       return
-    win_res = self.container.exec_run(
+    dlg_deadline = time.time() + max(1.0, float(timeout_sec))
+    win_res = self._exec_adb(
         'adb shell "settings put global hide_error_dialogs 1 2>/dev/null; '
         'settings put secure show_ime_with_hard_keyboard 0 2>/dev/null; '
         'ime disable com.google.android.inputmethod.latin 2>/dev/null; '
         'am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS '
         '2>/dev/null; '
         'cmd input_method hide-soft-input 2>/dev/null; '
-        'dumpsys window windows 2>/dev/null || true"'
+        'dumpsys window windows 2>/dev/null || true"',
+        timeout_sec=timeout_sec,
+        deadline=dlg_deadline,
     )
     win_out = (
         win_res.output.decode('utf-8', errors='replace')
@@ -1142,7 +1235,11 @@ class AndroidDockerNode(DockerNode):
         else str(win_res.output or '')
     )
     if 'Application Error:' in win_out or 'Not Responding:' in win_out:
-      self.container.exec_run('adb shell input tap 537 730')
+      self._exec_adb(
+          'adb shell input tap 537 730',
+          timeout_sec=ADB_QUICK_TIMEOUT_SEC,
+          deadline=dlg_deadline,
+      )
       time.sleep(0.3)
 
   def install_chiptool(self, apk_path: Optional[str] = None) -> bool:
@@ -1274,11 +1371,13 @@ class AndroidDockerNode(DockerNode):
     res = self.container.exec_run(cmd)
     return getattr(res, 'exit_code', 1) == 0
 
-  def _adb_text(self, cmd: str) -> str:
+  def _adb_text(
+      self, cmd: str, timeout_sec: float = ADB_QUICK_TIMEOUT_SEC
+  ) -> str:
     """Runs cmd in the runner container and returns stripped stdout text."""
     if self.container is None:
       return ''
-    res = self.container.exec_run(cmd)
+    res = self.container.exec_run(_wrap_adb_timeout(cmd, timeout_sec))
     out = getattr(res, 'output', None)
     if not out:
       return ''
@@ -1322,14 +1421,20 @@ class AndroidDockerNode(DockerNode):
     bind_id = _validate_bind_id(bind_id)
     bin_path = self.ensure_pty_bridge_binary()
     # Push binary to guest
-    push_res = self.container.exec_run(
-        'adb push /opt/virtual_bt_android/pty_bridge /data/local/tmp/pty_bridge'
+    push_res = self._exec_adb(
+        'adb push /opt/virtual_bt_android/pty_bridge'
+        ' /data/local/tmp/pty_bridge',
+        timeout_sec=ADB_PUSH_TIMEOUT_SEC,
     )
     if push_res.exit_code != 0:
-      self.container.exec_run(
-          f'adb push {shlex.quote(bin_path)} /data/local/tmp/pty_bridge'
+      self._exec_adb(
+          f'adb push {shlex.quote(bin_path)} /data/local/tmp/pty_bridge',
+          timeout_sec=ADB_PUSH_TIMEOUT_SEC,
       )
-    self.container.exec_run('adb shell chmod 755 /data/local/tmp/pty_bridge')
+    self._exec_adb(
+        'adb shell chmod 755 /data/local/tmp/pty_bridge',
+        timeout_sec=ADB_CMD_TIMEOUT_SEC,
+    )
 
     # Detect container default gateway (host IP on docker network)
     gw_res = self.container.exec_run('ip route')
@@ -1375,16 +1480,29 @@ class AndroidDockerNode(DockerNode):
     # old adbd has gone away, so a command issued immediately afterwards
     # may land in the offline window and silently do nothing. Poll until
     # the shell really runs as uid 0 before launching the bridge.
-    self.container.exec_run('adb root')
+    self._exec_adb('adb root', timeout_sec=ADB_CMD_TIMEOUT_SEC)
     time.sleep(0.5)
-    self.container.exec_run('timeout 60 adb wait-for-device')
+    self._exec_adb(
+        'adb wait-for-device',
+        timeout_sec=ADB_WAIT_FOR_DEVICE_TIMEOUT_SEC,
+    )
+    root_ready = False
+    root_deadline = time.time() + 15.0
     for _ in range(30):
-      if 'uid=0' in self._adb_text('adb shell id'):
+      if time.time() >= root_deadline:
+        break
+      if 'uid=0' in self._adb_text(
+          'adb shell id',
+          timeout_sec=_compute_adb_timeout(
+              ADB_QUICK_TIMEOUT_SEC, deadline=root_deadline
+          ),
+      ):
+        root_ready = True
         break
       time.sleep(0.5)
-    else:
+    if not root_ready:
       logging.warning('adb shell did not report uid=0 after adb root')
-    self.container.exec_run('adb shell setenforce 0')
+    self._exec_adb('adb shell setenforce 0', timeout_sec=ADB_CMD_TIMEOUT_SEC)
     # Pin target_host via eth0 so pty_bridge connection never breaks
     # even when guest wlan0 is default route.
     q_target_host = shlex.quote(target_host)
@@ -1394,7 +1512,10 @@ class AndroidDockerNode(DockerNode):
         f'ip rule add to {q_target_host}/32 lookup main pref 100 '
         '2>/dev/null || true'
     )
-    self.container.exec_run(f'adb shell {shlex.quote(pin_cmd)}')
+    self._exec_adb(
+        f'adb shell {shlex.quote(pin_cmd)}',
+        timeout_sec=ADB_CMD_TIMEOUT_SEC,
+    )
 
     # 2. Launch in the guest background and wait until /dev/bluetooth0
     # resolves to /dev/pts/N. pty_bridge only publishes the symlink after
@@ -1485,24 +1606,51 @@ class AndroidDockerNode(DockerNode):
     rl_out = ''
     log_out = ''
     for attempt in range(1, 4):
-      self.container.exec_run('adb shell killall pty_bridge 2>/dev/null')
-      self.container.exec_run(
-          'adb shell rm -f /data/local/tmp/pty_bridge.log'
+      self._exec_adb(
+          'adb shell killall pty_bridge 2>/dev/null',
+          timeout_sec=ADB_QUICK_TIMEOUT_SEC,
+      )
+      self._exec_adb(
+          'adb shell rm -f /data/local/tmp/pty_bridge.log',
+          timeout_sec=ADB_QUICK_TIMEOUT_SEC,
       )
       self.container.exec_run(f'adb shell {shlex.quote(run_cmd)}', detach=True)
+      attempt_deadline = time.time() + 10.0
       for _ in range(20):
+        if time.time() >= attempt_deadline:
+          break
         time.sleep(0.5)
-        rl_out = self._adb_text('adb shell readlink /dev/bluetooth0')
+        if time.time() >= attempt_deadline:
+          break
+        rl_out = self._adb_text(
+            'adb shell readlink /dev/bluetooth0',
+            timeout_sec=_compute_adb_timeout(
+                ADB_QUICK_TIMEOUT_SEC, deadline=attempt_deadline
+            ),
+        )
         if 'pts' in rl_out:
           pts_path = rl_out
           pts_verified = True
           break
-        log_out = self._adb_text(
-            'adb shell cat /data/local/tmp/pty_bridge.log 2>/dev/null'
-        )
-        if log_out and not self._adb_text('adb shell pidof pty_bridge'):
-          # The bridge wrote something and is gone: it exited early.
+        if time.time() >= attempt_deadline:
           break
+        log_out = self._adb_text(
+            'adb shell cat /data/local/tmp/pty_bridge.log 2>/dev/null',
+            timeout_sec=_compute_adb_timeout(
+                ADB_QUICK_TIMEOUT_SEC, deadline=attempt_deadline
+            ),
+        )
+        if log_out:
+          if time.time() >= attempt_deadline:
+            break
+          if not self._adb_text(
+              'adb shell pidof pty_bridge',
+              timeout_sec=_compute_adb_timeout(
+                  ADB_QUICK_TIMEOUT_SEC, deadline=attempt_deadline
+              ),
+          ):
+            # The bridge wrote something and is gone: it exited early.
+            break
       if pts_verified:
         logging.info(
             'pty_bridge established (attempt %d): /dev/bluetooth0 -> %s',
@@ -1525,10 +1673,11 @@ class AndroidDockerNode(DockerNode):
   def _restart_bluetooth_hal_onto_pty(self) -> None:
     """Restarts the guest Bluetooth HAL so it reopens /dev/bluetooth0."""
     # 4. Ensure permissions and SELinux context on symlink and slave
-    self.container.exec_run(
+    self._exec_adb(
         'adb shell "chmod 666 /dev/bluetooth0 /dev/pts/* 2>/dev/null; '
         'chcon u:object_r:hci_attach_dev:s0 /dev/bluetooth0 /dev/pts/* '
-        '2>/dev/null || true"'
+        '2>/dev/null || true"',
+        timeout_sec=ADB_CMD_TIMEOUT_SEC,
     )
 
     # 5. Cleanly disable Bluetooth manager before killing the HAL so the
@@ -1544,11 +1693,16 @@ class AndroidDockerNode(DockerNode):
         'cmd bluetooth_manager enable 2>/dev/null || true; '
         'svc bluetooth enable 2>/dev/null || true'
     )
-    self.container.exec_run(f'adb shell "{restart_cmd}"')
+    self._exec_adb(
+        f'adb shell "{restart_cmd}"', timeout_sec=ADB_PUSH_TIMEOUT_SEC
+    )
     time.sleep(2.0)
 
     # 6. Verify forwarder is alive and holds /dev/pts/ in fd table
-    pid_res = self.container.exec_run('adb shell pidof bt_vhci_forwarder')
+    pid_res = self._exec_adb(
+        'adb shell pidof bt_vhci_forwarder',
+        timeout_sec=ADB_QUICK_TIMEOUT_SEC,
+    )
     fwd_pids = (
         pid_res.output.decode('utf-8', errors='replace').strip()
         if pid_res.output
@@ -1557,8 +1711,9 @@ class AndroidDockerNode(DockerNode):
     if fwd_pids:
       fwd_pid = fwd_pids.split()[0]
       if fwd_pid.isdigit():
-        fd_res = self.container.exec_run(
-            f'adb shell ls -l /proc/{fwd_pid}/fd'
+        fd_res = self._exec_adb(
+            f'adb shell ls -l /proc/{fwd_pid}/fd',
+            timeout_sec=ADB_QUICK_TIMEOUT_SEC,
         )
         fd_out = (
             fd_res.output.decode('utf-8', errors='replace')
@@ -1683,9 +1838,10 @@ class AndroidDockerNode(DockerNode):
       if self._is_bluetooth_state_on(dumpsys_out):
         return True, dumpsys_out
       if attempt == attempts // 2 and self.container is not None:
-        self.container.exec_run(
+        self._exec_adb(
             'adb shell "cmd bluetooth_manager enable 2>/dev/null || true; '
-            'svc bluetooth enable 2>/dev/null || true"'
+            'svc bluetooth enable 2>/dev/null || true"',
+            timeout_sec=ADB_CMD_TIMEOUT_SEC,
         )
       if attempt + 1 < attempts:
         time.sleep(poll_sec)
@@ -3420,7 +3576,7 @@ class AndroidDockerNode(DockerNode):
     if self.container is None:
       return
     self.container.exec_run(
-        'sh -c "adb emu kill 2>/dev/null || '
+        f'sh -c "timeout {ADB_QUICK_TIMEOUT_SEC} adb emu kill 2>/dev/null || '
         "pkill -9 -f '[q]emu-system|[e]mulator|[v]wifi_l2_agent.py' "
         '2>/dev/null || true"'
     )

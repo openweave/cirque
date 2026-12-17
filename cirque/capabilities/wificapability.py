@@ -464,6 +464,14 @@ class WiFiCapability(BaseCapability):
         in ("android_emulator", "android_device")
         or docker_node.__class__.__name__ == "AndroidDockerNode"
     )
+    sysctl_accept_ra = DockerVirtualWiFiManager.parse_accept_ra_sysctls(
+        getattr(docker_node, "sysctls", None)
+    )
+    accept_ra = (
+        bool(getattr(self, "accept_ra", True))
+        if sysctl_accept_ra is None
+        else sysctl_accept_ra
+    )
     mgr = WiFiCapability._SHARED_DOCKER_MANAGER
     if mgr is not None:
       mgr.setup_container_interface(
@@ -473,6 +481,7 @@ class WiFiCapability(BaseCapability):
           ipv4_addr=self.ipv4_addr,
           ipv6_addr=self.ipv6_addr,
           auto_connect=(is_ap_node or self.auto_connect),
+          accept_ra=accept_ra,
       )
       if is_android_node:
         return 0
