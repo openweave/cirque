@@ -1602,17 +1602,37 @@ class AndroidDockerNode(DockerNode):
     return True
 
   def _bt_tcp_relay_listening(self, bt_port: int) -> bool:
-    """Returns True when the container listens on 127.0.0.1:bt_port.
+    """Returns True when the BT TCP relay listens on 127.0.0.1:bt_port.
 
     The relay binds loopback only, so a listener on another address (or a
-    neighbouring port) is not mistaken for it.
+    neighbouring port) is not mistaken for it, and the listener PID must
+    belong to `bt_tcp_to_unix_relay.py` for `bt_port` (fail closed if `ss`
+    omits `users:(...pid=...)`).
     """
+    pids: Set[str] = set()
     for line in self._adb_text('ss -ltnp').splitlines():
       parts = line.split()
       if (
           len(parts) >= 4
           and parts[0] == 'LISTEN'
           and parts[3] == f'127.0.0.1:{bt_port}'
+      ):
+        users_match = re.search(r'users:\((.*)\)', line)
+        if users_match:
+          pids.update(re.findall(r'\bpid=(\d+)', users_match.group(1)))
+    if not pids:
+      return False
+    relay_basename = os.path.basename(BT_TCP_RELAY_SCRIPT)
+    port_str = str(bt_port)
+    for line in self._adb_text('ps -ef').splitlines():
+      ps_parts = line.split()
+      if len(ps_parts) < 8 or ps_parts[1] not in pids:
+        continue
+      cmd_tokens = ps_parts[7:]
+      if port_str in cmd_tokens and any(
+          BT_TCP_RELAY_SCRIPT in tok
+          or os.path.basename(tok) == relay_basename
+          for tok in cmd_tokens
       ):
         return True
     return False

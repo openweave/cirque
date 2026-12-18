@@ -3683,7 +3683,14 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
           b'users:(("python3",pid=90,fd=3))\n'
       )
     if cmd_str == 'ps -ef':
-      return ok(b'root 1 0 0 ? 00:00:00 /sbin/init\n')
+      rows = [b'root 1 0 0 00:00 ? 00:00:00 /sbin/init\n']
+      if self.listening:
+        rows.append(
+            b'root 90 1 0 00:00 ? 00:00:00 python3 '
+            b'/dev/virtual_bt/bin/bt_tcp_to_unix_relay.py 36501 '
+            b'/dev/virtual_bt/shared_hci.sock\n'
+        )
+      return ok(b''.join(rows))
     if 'tail -n 20 /tmp/bt_tcp_relay.log' in cmd_str:
       return ok(self.relay_log)
     if 'readlink /dev/bluetooth0' in cmd_str:
@@ -3803,13 +3810,110 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
             return_value=SimpleNamespace(exit_code=0, output=out)
         )
         self.assertFalse(self.node._bt_tcp_relay_listening(self._PORT))
-    self.node.container.exec_run = MagicMock(
-        return_value=SimpleNamespace(
+    def positive_exec(cmd, **kwargs):
+      del kwargs
+      if str(cmd) == 'ss -ltnp':
+        return SimpleNamespace(
+            exit_code=0,
+            output=(
+                b'LISTEN 0 16 127.0.0.1:36501 0.0.0.0:* '
+                b'users:(("python3",pid=90,fd=3))\n'
+            ),
+        )
+      if str(cmd) == 'ps -ef':
+        return SimpleNamespace(
+            exit_code=0,
+            output=(
+                b'root 90 1 0 00:00 ? 00:00:00 python3 '
+                b'/dev/virtual_bt/bin/bt_tcp_to_unix_relay.py 36501 '
+                b'/dev/virtual_bt/shared_hci.sock\n'
+            ),
+        )
+      return SimpleNamespace(exit_code=0, output=b'')
+
+    self.node.container.exec_run = positive_exec
+    self.assertTrue(self.node._bt_tcp_relay_listening(self._PORT))
+
+  def test_relay_listening_rejects_foreign_listener_and_fails_fast(self):
+    def foreign_exec(cmd, **kwargs):
+      cmd_str = str(cmd)
+      if cmd_str == 'ss -ltnp':
+        return SimpleNamespace(
+            exit_code=0,
+            output=(
+                b'LISTEN 0 16 127.0.0.1:36501 0.0.0.0:* '
+                b'users:(("python3",pid=999,fd=3))\n'
+            ),
+        )
+      if cmd_str == 'ps -ef':
+        return SimpleNamespace(
+            exit_code=0,
+            output=(
+                b'root 999 1 0 00:00 ? 00:00:00 '
+                b'python3 -m http.server 36501\n'
+            ),
+        )
+      return self._fake_exec(cmd, **kwargs)
+
+    self.node.container.exec_run = foreign_exec
+    self.assertFalse(self.node._bt_tcp_relay_listening(self._PORT))
+    with (
+        patch.object(self.node, 'archive_bluetooth_diagnostics') as archive,
+        self.assertLogs(level='WARNING'),
+    ):
+      self.assertFalse(self._start_pty_bridge())
+    self.assertEqual(self.bridge_launches, [])
+    archive.assert_called_once_with(reason='bt_tcp_relay_not_listening')
+
+  def test_relay_listening_fails_closed_without_ss_pid(self):
+    def no_pid_exec(cmd, **kwargs):
+      del kwargs
+      if str(cmd) == 'ss -ltnp':
+        return SimpleNamespace(
             exit_code=0,
             output=b'LISTEN 0 16 127.0.0.1:36501 0.0.0.0:*\n',
         )
-    )
-    self.assertTrue(self.node._bt_tcp_relay_listening(self._PORT))
+      if str(cmd) == 'ps -ef':
+        return SimpleNamespace(
+            exit_code=0,
+            output=(
+                b'root 90 1 0 00:00 ? 00:00:00 python3 '
+                b'/dev/virtual_bt/bin/bt_tcp_to_unix_relay.py 36501 '
+                b'/dev/virtual_bt/shared_hci.sock\n'
+            ),
+        )
+      return SimpleNamespace(exit_code=0, output=b'')
+
+    self.node.container.exec_run = no_pid_exec
+    self.assertFalse(self.node._bt_tcp_relay_listening(self._PORT))
+
+  def test_relay_listening_rejects_relay_for_different_port(self):
+    for other_port in (b'36502', b'365010'):
+      with self.subTest(other_port=other_port):
+        def wrong_port_exec(cmd, port=other_port, **kwargs):
+          del kwargs
+          if str(cmd) == 'ss -ltnp':
+            return SimpleNamespace(
+                exit_code=0,
+                output=(
+                    b'LISTEN 0 16 127.0.0.1:36501 0.0.0.0:* '
+                    b'users:(("python3",pid=90,fd=3))\n'
+                ),
+            )
+          if str(cmd) == 'ps -ef':
+            return SimpleNamespace(
+                exit_code=0,
+                output=(
+                    b'root 90 1 0 00:00 ? 00:00:00 python3 '
+                    b'/dev/virtual_bt/bin/bt_tcp_to_unix_relay.py '
+                    + port
+                    + b' /dev/virtual_bt/shared_hci.sock\n'
+                ),
+            )
+          return SimpleNamespace(exit_code=0, output=b'')
+
+        self.node.container.exec_run = wrong_port_exec
+        self.assertFalse(self.node._bt_tcp_relay_listening(self._PORT))
 
   def test_listening_relay_is_not_relaunched_without_restart(self):
     self.listening = True

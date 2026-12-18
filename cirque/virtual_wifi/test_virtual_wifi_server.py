@@ -1514,7 +1514,21 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
         )
         return SimpleNamespace(exit_code=0, output=b'')
       if cmd_str == 'ss -ltnp':
-        rows = [f'LISTEN 0 16 127.0.0.1:{p} 0.0.0.0:*' for p in relay_ports]
+        rows = [
+            f'LISTEN 0 16 127.0.0.1:{p} 0.0.0.0:* '
+            'users:(("python3",pid=90,fd=3))'
+            for p in relay_ports
+        ]
+        return SimpleNamespace(
+            exit_code=0, output='\n'.join(rows[-1:]).encode()
+        )
+      if cmd_str == 'ps -ef':
+        rows = [
+            f'root 90 1 0 00:00 ? 00:00:00 python3 '
+            f'/dev/virtual_bt/bin/bt_tcp_to_unix_relay.py {p} '
+            '/dev/virtual_bt/shared_hci.sock'
+            for p in relay_ports
+        ]
         return SimpleNamespace(
             exit_code=0, output='\n'.join(rows[-1:]).encode()
         )
