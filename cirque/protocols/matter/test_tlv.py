@@ -18,6 +18,7 @@ import math
 import struct
 import unittest
 
+from cirque.protocols.matter import session as ms
 from cirque.protocols.matter import tlv
 
 
@@ -327,6 +328,105 @@ class ImDecoderTest(unittest.TestCase):
     self.assertIsNone(
         tlv.decode_im_message(0xFF, _tlv_struct(None, _tlv_uint(0, 1)))
     )
+
+  def test_bool_never_treated_as_int_in_im_decoders(self):
+    # StatusResponse with bool True must NOT become status_code=1 (FAILURE).
+    st_bool = tlv.decode_im_message(0x01, _tlv_struct(None, _tlv_bool(0, True)))
+    self._assert_jsonable(st_bool)
+    self.assertIsNone(st_bool['status_code'])
+    self.assertFalse(st_bool['is_error'])
+
+    # SubscribeRequest with bool intervals must ignore them as ints.
+    sub_bool = tlv.decode_im_message(
+        0x03,
+        _tlv_struct(None, _tlv_bool(0, True), _tlv_bool(1, True), _tlv_bool(2, False)),
+    )
+    self._assert_jsonable(sub_bool)
+    self.assertNotIn('min_interval_floor', sub_bool)
+    self.assertNotIn('max_interval_ceiling', sub_bool)
+
+    # TimedRequest with bool timeout must ignore it.
+    timed_bool = tlv.decode_im_message(0x0A, _tlv_struct(None, _tlv_bool(0, True)))
+    self._assert_jsonable(timed_bool)
+    self.assertNotIn('timeout_ms', timed_bool)
+
+  def test_attribute_path_list_index_sanitization(self):
+    bad_paths = [
+        _tlv_list(None, _tlv_uint(2, 0), _tlv_uint(3, 0x28), _tlv_uint(4, 1), _tlv_bytes(5, b'\xde\xad')),
+        _tlv_list(None, _tlv_uint(2, 0), _tlv_uint(3, 0x28), _tlv_uint(4, 1), _tlv_struct(5, _tlv_uint(0, 1))),
+        _tlv_list(None, _tlv_uint(2, 0), _tlv_uint(3, 0x28), _tlv_uint(4, 1), _tag_prefix(5, 0x0A) + struct.pack('<f', math.nan)),
+        _tlv_list(None, _tlv_uint(2, 0), _tlv_uint(3, 0x28), _tlv_uint(4, 1), _tlv_bool(5, True)),
+    ]
+    for bad_path in bad_paths:
+      decoded = tlv.decode_im_message(0x02, _tlv_struct(None, _tlv_array(0, bad_path)))
+      self._assert_jsonable(decoded)
+      self.assertNotIn('list_index', decoded['paths'][0])
+
+    ok_path = _tlv_list(None, _tlv_uint(2, 0), _tlv_uint(3, 0x28), _tlv_uint(4, 1), _tlv_uint(5, 3))
+    decoded_ok = tlv.decode_im_message(0x02, _tlv_struct(None, _tlv_array(0, ok_path)))
+    self._assert_jsonable(decoded_ok)
+    self.assertEqual(decoded_ok['paths'][0]['list_index'], 3)
+
+  def test_status_ib_cluster_status_only(self):
+    # WriteResponse with ClusterStatus-only (tag 1 = 0x05, no tag 0).
+    resp_path = _tlv_list(0, _tlv_uint(2, 1), _tlv_uint(3, 0x0006), _tlv_uint(4, 0x0000))
+    st_ib = _tlv_struct(None, resp_path, _tlv_struct(1, _tlv_uint(1, 0x05)))
+    resp = tlv.decode_im_message(0x07, _tlv_struct(None, _tlv_array(0, st_ib)))
+    self._assert_jsonable(resp)
+    self.assertTrue(resp['is_error'])
+    self.assertIsNone(resp['status_code'])
+    self.assertEqual(resp['status_name'], 'CLUSTER_STATUS_0x05')
+    self.assertEqual(resp['responses'][0]['status']['cluster_status'], 5)
+    self.assertIn('CLUSTER_STATUS_0x05', resp['summary'])
+
+    # ClusterStatus = 0 is not an error.
+    st_ok = _tlv_struct(None, resp_path, _tlv_struct(1, _tlv_uint(1, 0x00)))
+    resp_ok = tlv.decode_im_message(0x07, _tlv_struct(None, _tlv_array(0, st_ok)))
+    self._assert_jsonable(resp_ok)
+    self.assertFalse(resp_ok['is_error'])
+
+  def test_report_data_event_reports(self):
+    ev_path = _tlv_list(0, _tlv_uint(1, 0), _tlv_uint(2, 0x0028), _tlv_uint(3, 0x00))
+    ev_data = _tlv_struct(1, ev_path, _tlv_uint(1, 42), _tlv_uint(2, 1), _tlv_struct(6, _tlv_uint(0, 7)))
+    payload = _tlv_struct(None, _tlv_array(2, _tlv_struct(None, ev_data)))
+    decoded = tlv.decode_im_message(0x05, payload)
+    self._assert_jsonable(decoded)
+    self.assertFalse(decoded['is_error'])
+    self.assertEqual(len(decoded['event_reports']), 1)
+    self.assertEqual(decoded['event_reports'][0]['event_number'], 42)
+    self.assertEqual(decoded['summary'], 'ReportData Event ep=0 BasicInformation.0x00')
+
+    # EventStatusIB with error
+    ev_err = _tlv_struct(0, ev_path, _tlv_struct(1, _tlv_uint(0, 0xC6)))
+    err_payload = _tlv_struct(None, _tlv_array(2, _tlv_struct(None, ev_err)))
+    err = tlv.decode_im_message(0x05, err_payload)
+    self._assert_jsonable(err)
+    self.assertTrue(err['is_error'])
+    self.assertEqual(err['status_name'], 'UNSUPPORTED_EVENT')
+    self.assertIn('UNSUPPORTED_EVENT', err['summary'])
+
+  def test_session_delegates_to_tlv_ssot_and_subscribe_request_tag_3(self):
+    self.assertIs(ms.IM_OPCODES, tlv.IM_OPCODES)
+    self.assertIs(ms.CLUSTER_NAMES, tlv.CLUSTER_NAMES)
+    self.assertIs(ms.COMMAND_NAMES, tlv.COMMAND_NAMES)
+    self.assertIs(ms.TlvError, tlv.TlvError)
+
+    attr_path = _tlv_list(None, _tlv_uint(2, 1), _tlv_uint(3, 0x0006), _tlv_uint(4, 0x0000))
+    sub_payload = _tlv_struct(
+        None,
+        _tlv_bool(0, False),
+        _tlv_uint(1, 1, 2),
+        _tlv_uint(2, 60, 2),
+        _tlv_array(3, attr_path),
+    )
+    desc = ms.describe_message({
+        'protocol_id': ms.PROTOCOL_INTERACTION_MODEL,
+        'vendor_id': 0,
+        'opcode': 0x03,
+        'app_payload': sub_payload,
+    })
+    self.assertEqual(desc['attributes'], [{'endpoint': 1, 'cluster': 0x0006, 'attribute': 0x0000}])
+    self.assertEqual(desc['name'], 'SubscribeRequest OnOff(0x06) attr 0x0000')
 
 
 if __name__ == '__main__':

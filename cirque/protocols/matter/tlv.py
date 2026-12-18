@@ -21,7 +21,7 @@ depending on the connectedhomeip source tree.
 from dataclasses import dataclass
 import math
 import struct
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 
 # -----------------------------------------------------------------------------
@@ -663,6 +663,11 @@ def _format_scalar_preview(value: Any, max_len: int = 32) -> str:
 # -----------------------------------------------------------------------------
 
 
+def _is_int(val: Any) -> bool:
+  """Returns True for ints while excluding booleans."""
+  return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _as_container(val: Any) -> Optional[TlvContainer]:
   return val if isinstance(val, TlvContainer) else None
 
@@ -674,16 +679,23 @@ def _decode_status_ib(val: Any) -> Optional[Dict[str, Any]]:
     return None
   code = c.get(0)
   cluster_status = c.get(1)
-  if not isinstance(code, int):
-    return None
-  out: Dict[str, Any] = {
-      'status_code': code,
-      'status_name': status_name(code),
-      'is_error': code != 0,
-  }
-  if isinstance(cluster_status, int):
-    out['cluster_status'] = cluster_status
-  return out
+  if _is_int(code):
+    out: Dict[str, Any] = {
+        'status_code': code,
+        'status_name': status_name(code),
+        'is_error': code != 0,
+    }
+    if _is_int(cluster_status):
+      out['cluster_status'] = cluster_status
+    return out
+  if _is_int(cluster_status):
+    return {
+        'status_code': None,
+        'status_name': f'CLUSTER_STATUS_0x{cluster_status:02X}',
+        'cluster_status': cluster_status,
+        'is_error': cluster_status != 0,
+    }
+  return None
 
 
 def _decode_attribute_path(val: Any) -> Optional[Dict[str, Any]]:
@@ -696,16 +708,16 @@ def _decode_attribute_path(val: Any) -> Optional[Dict[str, Any]]:
   attr = c.get(4)
   list_idx = c.get(5)
   out: Dict[str, Any] = {
-      'endpoint': ep if isinstance(ep, int) else None,
-      'cluster_id': cluster if isinstance(cluster, int) else None,
-      'cluster_name': cluster_name(cluster) if isinstance(cluster, int) else '*',
-      'attribute_id': attr if isinstance(attr, int) else None,
+      'endpoint': ep if _is_int(ep) else None,
+      'cluster_id': cluster if _is_int(cluster) else None,
+      'cluster_name': cluster_name(cluster) if _is_int(cluster) else '*',
+      'attribute_id': attr if _is_int(attr) else None,
       'attribute_name': attribute_name(
-          cluster if isinstance(cluster, int) else None,
-          attr if isinstance(attr, int) else None,
+          cluster if _is_int(cluster) else None,
+          attr if _is_int(attr) else None,
       ),
   }
-  if list_idx is not None:
+  if _is_int(list_idx):
     out['list_index'] = list_idx
   return out
 
@@ -719,10 +731,10 @@ def _decode_event_path(val: Any) -> Optional[Dict[str, Any]]:
   cluster = c.get(2)
   event_id = c.get(3)
   return {
-      'endpoint': ep if isinstance(ep, int) else None,
-      'cluster_id': cluster if isinstance(cluster, int) else None,
-      'cluster_name': cluster_name(cluster) if isinstance(cluster, int) else '*',
-      'event_id': event_id if isinstance(event_id, int) else None,
+      'endpoint': ep if _is_int(ep) else None,
+      'cluster_id': cluster if _is_int(cluster) else None,
+      'cluster_name': cluster_name(cluster) if _is_int(cluster) else '*',
+      'event_id': event_id if _is_int(event_id) else None,
   }
 
 
@@ -735,13 +747,13 @@ def _decode_command_path(val: Any) -> Optional[Dict[str, Any]]:
   cluster = c.get(1)
   cmd = c.get(2)
   return {
-      'endpoint': ep if isinstance(ep, int) else None,
-      'cluster_id': cluster if isinstance(cluster, int) else None,
-      'cluster_name': cluster_name(cluster) if isinstance(cluster, int) else '*',
-      'command_id': cmd if isinstance(cmd, int) else None,
+      'endpoint': ep if _is_int(ep) else None,
+      'cluster_id': cluster if _is_int(cluster) else None,
+      'cluster_name': cluster_name(cluster) if _is_int(cluster) else '*',
+      'command_id': cmd if _is_int(cmd) else None,
       'command_name': command_name(
-          cluster if isinstance(cluster, int) else None,
-          cmd if isinstance(cmd, int) else None,
+          cluster if _is_int(cluster) else None,
+          cmd if _is_int(cmd) else None,
       ),
   }
 
@@ -758,19 +770,47 @@ def _fmt_cmd_path(p: Dict[str, Any]) -> str:
   return f'{_fmt_ep(p.get("endpoint"))} {p["cluster_name"]}.{p["command_name"]}'
 
 
-def _collect_status(entries: List[Dict[str, Any]]) -> Tuple[Optional[int], Optional[str], bool]:
+def _fmt_event_path(p: Dict[str, Any]) -> str:
+  ev_id = p.get('event_id')
+  ev_str = f'0x{ev_id:02X}' if ev_id is not None else '*'
+  return f'{_fmt_ep(p.get("endpoint"))} {p["cluster_name"]}.{ev_str}'
+
+
+def _fmt_status_ib(st: Dict[str, Any]) -> str:
+  code = st.get('status_code')
+  if _is_int(code):
+    return f'{st["status_name"]} (0x{code:02X})'
+  return str(st.get('status_name') or 'UNKNOWN')
+
+
+def _collect_status(
+    entries: List[Dict[str, Any]],
+) -> Tuple[Optional[int], Optional[str], bool]:
   """Extracts overall (status_code, status_name, is_error) from a list of entries."""
   first_status: Optional[int] = None
+  first_name: Optional[str] = None
   for entry in entries:
     st = entry.get('status')
-    if isinstance(st, dict) and isinstance(st.get('status_code'), int):
-      code = st['status_code']
-      if first_status is None:
+    if not isinstance(st, dict):
+      continue
+    code = st.get('status_code')
+    if _is_int(code):
+      if first_status is None and first_name is None:
         first_status = code
+        first_name = status_name(code)
       if code != 0:
         return code, status_name(code), True
+    elif _is_int(st.get('cluster_status')):
+      cs = st['cluster_status']
+      cs_name = st.get('status_name') or f'CLUSTER_STATUS_0x{cs:02X}'
+      if first_status is None and first_name is None:
+        first_name = cs_name
+      if cs != 0:
+        return None, cs_name, True
   if first_status is not None:
-    return first_status, status_name(first_status), first_status != 0
+    return first_status, first_name, first_status != 0
+  if first_name is not None:
+    return None, first_name, False
   return None, None, False
 
 
@@ -801,7 +841,7 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
 
   if opcode == 0x01:  # StatusResponse {0: Status}
     code = body.get(0)
-    if isinstance(code, int):
+    if _is_int(code):
       sname = status_name(code)
       result['status'] = {'status_code': code, 'status_name': sname}
       result['status_code'] = code
@@ -853,12 +893,12 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
     result['paths'] = paths
     if isinstance(body.get(0), bool):
       result['keep_subscriptions'] = body.get(0)
-    if isinstance(min_iv, int):
+    if _is_int(min_iv):
       result['min_interval_floor'] = min_iv
-    if isinstance(max_iv, int):
+    if _is_int(max_iv):
       result['max_interval_ceiling'] = max_iv
     iv_str = ''
-    if isinstance(min_iv, int) and isinstance(max_iv, int):
+    if _is_int(min_iv) and _is_int(max_iv):
       iv_str = f' ({min_iv}s..{max_iv}s)'
     if paths:
       extra = f' +{len(paths) - 1}' if len(paths) > 1 else ''
@@ -870,20 +910,20 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
   if opcode == 0x04:  # SubscribeResponse {0: SubscriptionId, 2: MaxInterval}
     sub_id = body.get(0)
     max_iv = body.get(2)
-    if isinstance(sub_id, int):
+    if _is_int(sub_id):
       result['subscription_id'] = sub_id
-    if isinstance(max_iv, int):
+    if _is_int(max_iv):
       result['max_interval'] = max_iv
     parts = ['SubscribeResp']
-    if isinstance(sub_id, int):
+    if _is_int(sub_id):
       parts.append(f'sub=0x{sub_id:X}')
-    if isinstance(max_iv, int):
+    if _is_int(max_iv):
       parts.append(f'max={max_iv}s')
     result['summary'] = ' '.join(parts)
     return result
 
   if opcode == 0x05:  # ReportData {0: SubscriptionId, 1: AttributeReports, 2: EventReports, 3: MoreChunked, 4: SuppressResponse}
-    if isinstance(body.get(0), int):
+    if _is_int(body.get(0)):
       result['subscription_id'] = body.get(0)
     if isinstance(body.get(3), bool):
       result['more_chunked_messages'] = body.get(3)
@@ -904,7 +944,7 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
               'value': tlv_to_json(raw_val),
               'value_preview': _format_scalar_preview(raw_val),
           }
-          if isinstance(data_ib_c.get(0), int):
+          if _is_int(data_ib_c.get(0)):
             entry['data_version'] = data_ib_c.get(0)
           reports.append(entry)
       elif status_ib_c is not None:
@@ -912,9 +952,39 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
         st = _decode_status_ib(status_ib_c.get(1))
         if path is not None:
           reports.append({'path': path, 'status': st})
+
+    event_reports_c = _as_container(body.get(2))
+    event_reports: List[Dict[str, Any]] = []
+    for item in event_reports_c.values() if event_reports_c else []:
+      rep = _as_container(item)
+      if rep is None:
+        continue
+      ev_status_c = _as_container(rep.get(0))
+      ev_data_c = _as_container(rep.get(1))
+      if ev_data_c is not None:
+        path = _decode_event_path(ev_data_c.get(0))
+        if path is not None:
+          ev_entry: Dict[str, Any] = {'path': path}
+          if _is_int(ev_data_c.get(1)):
+            ev_entry['event_number'] = ev_data_c.get(1)
+          if _is_int(ev_data_c.get(2)):
+            ev_entry['priority'] = ev_data_c.get(2)
+          if ev_data_c.get(6) is not None:
+            raw_ev_val = ev_data_c.get(6)
+            ev_entry['data'] = tlv_to_json(raw_ev_val)
+            ev_entry['value_preview'] = _format_scalar_preview(raw_ev_val)
+          event_reports.append(ev_entry)
+      elif ev_status_c is not None:
+        path = _decode_event_path(ev_status_c.get(0))
+        st = _decode_status_ib(ev_status_c.get(1))
+        if path is not None:
+          event_reports.append({'path': path, 'status': st})
+
     result['reports'] = reports
     result['paths'] = [r['path'] for r in reports]
-    st_code, st_name, is_err = _collect_status(reports)
+    if event_reports:
+      result['event_reports'] = event_reports
+    st_code, st_name, is_err = _collect_status(reports + event_reports)
     result['status_code'] = st_code
     result['status_name'] = st_name
     result['is_error'] = is_err
@@ -922,15 +992,26 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
       first = reports[0]
       extra = f' +{len(reports) - 1}' if len(reports) > 1 else ''
       if 'status' in first and isinstance(first['status'], dict):
-        st = first['status']
         result['summary'] = (
             f'ReportData {_fmt_attr_path(first["path"])}'
-            f' -> {st["status_name"]} (0x{st["status_code"]:02X}){extra}'
+            f' -> {_fmt_status_ib(first["status"])}{extra}'
         )
       else:
         result['summary'] = (
             f'ReportData {_fmt_attr_path(first["path"])}'
             f'={first.get("value_preview", "")}{extra}'
+        )
+    elif event_reports:
+      first_ev = event_reports[0]
+      extra = f' +{len(event_reports) - 1}' if len(event_reports) > 1 else ''
+      if 'status' in first_ev and isinstance(first_ev['status'], dict):
+        result['summary'] = (
+            f'ReportData Event {_fmt_event_path(first_ev["path"])}'
+            f' -> {_fmt_status_ib(first_ev["status"])}{extra}'
+        )
+      else:
+        result['summary'] = (
+            f'ReportData Event {_fmt_event_path(first_ev["path"])}{extra}'
         )
     return result
 
@@ -987,7 +1068,7 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
       if isinstance(st, dict):
         result['summary'] = (
             f'WriteResp {_fmt_attr_path(first["path"])}'
-            f' -> {st["status_name"]} (0x{st["status_code"]:02X}){extra}'
+            f' -> {_fmt_status_ib(st)}{extra}'
         )
       else:
         result['summary'] = f'WriteResp {_fmt_attr_path(first["path"])}{extra}'
@@ -1052,7 +1133,7 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
       if isinstance(st, dict):
         result['summary'] = (
             f'InvokeResp {_fmt_cmd_path(first["path"])}'
-            f' -> {st["status_name"]} (0x{st["status_code"]:02X}){extra}'
+            f' -> {_fmt_status_ib(st)}{extra}'
         )
       else:
         result['summary'] = f'InvokeResp {_fmt_cmd_path(first["path"])}{extra}'
@@ -1060,7 +1141,7 @@ def decode_im_message(opcode: int, payload: bytes) -> Optional[Dict[str, Any]]:
 
   if opcode == 0x0A:  # TimedRequest {0: Timeout}
     timeout_ms = body.get(0)
-    if isinstance(timeout_ms, int):
+    if _is_int(timeout_ms):
       result['timeout_ms'] = timeout_ms
       result['summary'] = f'TimedRequest timeout={timeout_ms}ms'
     return result

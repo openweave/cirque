@@ -1125,6 +1125,251 @@ class ImTlvAndIngestionTest(FlowVisualizerTestBase):
     self.assertEqual(len(full_data), 2)
     self.assertEqual(full_data[0]['payload_hex'], 'ab' * 80)
 
+  def test_real_sdk_json_trace_schema_and_hardening(self):
+    # Write a device log with an [EM] event on exchange 5440, counter 241328646.
+    with open(os.path.join(self.temp_dir, DEVICE_LOG), 'w', encoding='utf-8') as f:
+      f.write(EM_SIGMA1_RX + '\n')
+
+    # Real Matter SDK json_tracing.cpp uses msgCounter, messageType, sessionId,
+    # and monotonic time_ms; also test malformed headers, bool status, NaN, and
+    # missing destinationNodeId (ternary precedence).
+    trace_lines = [
+        json.dumps({
+            'event': 'MessageReceived',
+            'time_ms': 12000,
+            'packetHeader': {'msgCounter': 241328646, 'sessionId': 0},
+            'payloadHeader': {'exchangeId': 5440, 'protocolId': 0, 'messageType': 0x30},
+            'payload': {'decoded': {'messageType': 'CASE_Sigma1', 'status': True}},
+        }),
+        json.dumps({
+            'event': 'MessageSend',
+            'time_ms': 12500,
+            'packetHeader': {'msgCounter': 8888, 'sessionId': 77},
+            'payloadHeader': {'exchangeId': 99, 'protocolId': 1, 'messageType': 0x08},
+            'payload': {'decoded': {'messageType': 'InvokeRequest', 'status': True}},
+        }),
+        json.dumps({
+            'event': 'MessageSend',
+            'time_ms': 13000,
+            'packetHeader': None,
+            'payloadHeader': ['not-a-dict'],
+            'payload': {'decoded': {'messageType': 'MalformedHdr'}},
+        }),
+        # JSONL with non-standard NaN/Infinity constants must be sanitized.
+        '{"event":"MessageReceived","timestamp":NaN,"packetHeader":{"msgCounter":8889,"sourceNodeId":"0xABCD"},"payloadHeader":{"exchangeId":100,"protocolId":1,"messageType":5},"payload":{"decoded":{"messageType":"ReportData","val":Infinity}}}',
+    ]
+    with open(
+        os.path.join(self.temp_dir, 'sdk_trace.jsonl'), 'w', encoding='utf-8'
+    ) as f:
+      f.write('\n'.join(trace_lines) + '\n')
+
+    events = fv.dissect_pcap_directory(self.temp_dir)
+    em_events = [e for e in events if e.details.get('chip_tag') == 'EM']
+    sdk_events = [e for e in events if e.details.get('evidence') == 'sdk_trace']
+
+    # Real msgCounter + messageType matched EM event; bool status is NOT error;
+    # sdk_decoded_payload is NOT duplicated into decoded_payload.
+    self.assertEqual(len(em_events), 1)
+    self.assertEqual(
+        em_events[0].details['sdk_decoded_payload']['messageType'], 'CASE_Sigma1'
+    )
+    self.assertNotIn('decoded_payload', em_events[0].details)
+    self.assertFalse(em_events[0].details.get('is_error', False))
+
+    # Three unmatched records emitted cleanly without crash.
+    self.assertEqual(len(sdk_events), 3)
+    tx_ev = sdk_events[0]
+    self.assertEqual(tx_ev.dst, 'Peer')
+    self.assertEqual(tx_ev.details['session_id'], 77)
+    self.assertEqual(tx_ev.details['matter_session_id'], 77)
+    self.assertEqual(tx_ev.details['matter_opcode'], 0x08)
+    self.assertFalse(tx_ev.details.get('is_error', False))
+    self.assertNotIn('decoded_payload', tx_ev.details)
+    # Monotonic time_ms=12500 anchored to EM capture epoch (>= 1e8, not 1970).
+    self.assertGreater(tx_ev.timestamp, 1e8)
+    self.assertAlmostEqual(sdk_events[1].timestamp - tx_ev.timestamp, 0.5, places=3)
+
+    # NaN/Infinity sanitized so strict JSON serialization succeeds.
+    for ev in sdk_events:
+      json.dumps(ev.to_dict(), allow_nan=False)
+
+  def test_symlinks_and_oversized_dmg_blocks_are_guarded(self):
+    outside_dir = tempfile.mkdtemp(prefix='cirque_outside_')
+    try:
+      secret_log = os.path.join(outside_dir, 'secret.log')
+      with open(secret_log, 'w', encoding='utf-8') as f:
+        f.write(EM_SIGMA1_RX + '\n')
+      secret_trace = os.path.join(outside_dir, 'secret_trace.jsonl')
+      with open(secret_trace, 'w', encoding='utf-8') as f:
+        f.write(json.dumps({
+            'event': 'MessageSend',
+            'timestamp': 1791928976.0,
+            'packetHeader': {'msgCounter': 1},
+            'payloadHeader': {'exchangeId': 1, 'protocolId': 1, 'messageType': 1},
+        }) + '\n')
+
+      os.symlink(secret_log, os.path.join(self.temp_dir, 'linked.log'))
+      os.symlink(secret_trace, os.path.join(self.temp_dir, 'linked_trace.jsonl'))
+      self.assertEqual(fv.dissect_log_directory(self.temp_dir), [])
+      self.assertEqual(fv.dissect_json_trace_directory(self.temp_dir), [])
+    finally:
+      shutil.rmtree(outside_dir, ignore_errors=True)
+
+    # Oversized DMG block is truncated cleanly with marker.
+    big_lines = [
+        '[1791928976.100] [164:164] [EM] >>> [E:9001r S:5 M:100] (S) Msg RX'
+        ' from 0:1122334455667788 [0001] to 0000000000000001 --- Type 0001:05'
+        ' (IM:ReportData) (B:42)',
+        '[1791928976.105] [164:164] [DMG] ReportDataMessage = {',
+    ]
+    for i in range(60):
+      big_lines.append(f'[1791928976.105] [164:164] [DMG]     line_{i} = "' + ('A' * 700) + '"')
+    big_lines.append('[1791928976.105] [164:164] [DMG] }')
+    events = self.log_events(big_lines)
+    self.assertEqual(len(events), 1)
+    payload = events[0].details['dmg_payload']
+    self.assertIn('... [truncated]', payload)
+    self.assertLessEqual(len(payload), fv._MAX_DMG_BLOCK_BYTES + 64)
+
+  def test_dmg_id_suffix_attr_names_quoted_braces_status_precedence_and_attach(self):
+    lines = [
+        '[1791928976.100] [164:164] [EM] >>> [E:9001r S:5 M:100] (S) Msg RX'
+        ' from 0:1122334455667788 [0001] to 0000000000000001 --- Type 0001:05'
+        ' (IM:ReportData) (B:42)',
+        '[1791928976.105] [164:164] [DMG] ReportDataMessage = {',
+        '[1791928976.105] [164:164] [DMG]     EndpointId = 0x0,',
+        '[1791928976.105] [164:164] [DMG]     ClusterId = 0x0028,',
+        '[1791928976.105] [164:164] [DMG]     AttributeId = 0x0001,',
+        '[1791928976.105] [164:164] [DMG]     Data = "TIMEOUT } still inside",',
+        '[1791928976.105] [164:164] [DMG]     status = 0x00 (SUCCESS),',
+        '[1791928976.105] [164:164] [DMG] }',
+        # Second DMG block with no second matching EM event must NOT overwrite first.
+        '[1791928976.110] [164:164] [DMG] ReportDataMessage = {',
+        '[1791928976.110] [164:164] [DMG]     status = 0x01 (FAILURE),',
+        '[1791928976.110] [164:164] [DMG] }',
+    ]
+    events = self.log_events(lines)
+    self.assertEqual(len(events), 1)
+    ev = events[0]
+    self.assertIn('BasicInformation.VendorName', ev.details['decoded_summary'])
+    self.assertIn('status = 0x00 (SUCCESS)', ev.details['dmg_payload'])
+    self.assertFalse(ev.details.get('is_error', False))
+    self.assertEqual(ev.details['matter_status'], 'SUCCESS')
+
+  def test_noise_collapse_distinct_matter_adv_and_post_plugin_ordering(self):
+    adv_a = fv.FlowEvent(
+        event_id='adv_a', timestamp=1.0, layer='BT', sublayer='LL',
+        stage='ADV_DISCOVERY', src='AA:BB:CC:DD:EE:FF', dst='Scanner/Broadcast',
+        title='BLE ADV_IND', summary='adv',
+        details={'pdu_type': 'ADV_IND', 'ad_service_uuids': ['0xFFF6']},
+        payload_hex='0201060b16f6ff00010203',
+    )
+    adv_b = fv.FlowEvent(
+        event_id='adv_b', timestamp=1.1, layer='BT', sublayer='LL',
+        stage='ADV_DISCOVERY', src='AA:BB:CC:DD:EE:FF', dst='Scanner/Broadcast',
+        title='BLE ADV_IND', summary='adv',
+        details={'pdu_type': 'ADV_IND', 'ad_service_uuids': ['0xFFF6']},
+        payload_hex='0201060b16f6ff00040506',
+    )
+    merged = fv.merge_and_sort_flow_events([adv_a, adv_b], [], collapse_noise=True)
+    self.assertEqual(len(merged), 2)
+
+  def test_btp_plaintext_preserved_status_report_continue_and_compact_strips_replay(self):
+    msg = {
+        'session_id': 12,
+        'message_counter': 34,
+        'direction': 'I2R',
+        'nonce_node_id': 0,
+        'session': type('Session', (), {'session_type': 'PASE'})(),
+    }
+    sr_continue = struct.pack('<HIH', 0x000A, 0x0000, 0x0001)
+    proto = {
+        'protocol_id': 0x0000,
+        'exchange_id': 8,
+        'opcode': 0x40,
+        'app_payload': sr_continue,
+    }
+    desc = {
+        'name': 'SecureChannel:StatusReport',
+        'protocol': 'SecureChannel',
+        'opcode_name': 'StatusReport',
+    }
+    ev = fv._matter_btp_event(
+        'bt_medium.pcap', [1], 10.0, False, b'encrypted-sdu',
+        {'msg': msg, 'proto': proto, 'desc': desc, 'decrypted': True, 'plaintext': sr_continue},
+        'wire',
+    )
+    self.assertFalse(ev.details['is_error'])
+    self.assertEqual(ev.details['matter_status'], 'CONTINUE')
+    self.assertEqual(ev.details['decrypted_payload_hex'], sr_continue.hex())
+
+    # to_dict(compact=True, include_raw_hex=True) keeps decrypted_payload_hex
+    # and never discards a distinct payload_hex just because btp_sdu_hex exists.
+    d_full = ev.to_dict(compact=True, include_raw_hex=True)
+    self.assertEqual(d_full['details']['decrypted_payload_hex'], sr_continue.hex())
+
+    manual_btp = fv.FlowEvent(
+        event_id='btp_manual', timestamp=1.0, layer='MATTER', sublayer='IM',
+        stage='CLUSTER_CONTROL', src='a', dst='b', title='T', summary='S',
+        details={'btp_sdu_hex': 'aaaa'},
+        payload_hex='bbbb',
+        replay_mcp_call={'tool': 'legacy'},
+    )
+    self.assertEqual(
+        manual_btp.to_dict(compact=True, include_raw_hex=True)['payload_hex'],
+        'bbbb',
+    )
+    html_dict = fv._compact_event_for_html(manual_btp, include_raw_hex=False)
+    self.assertNotIn('replay_mcp_call', html_dict)
+
+  def test_decrypt_matter_udp_event_decodes_im_tlv(self):
+    if fv.AESCCM is None:
+      self.skipTest('cryptography not installed')
+    from cirque.protocols.matter import session as ms
+
+    key = bytes(range(16))
+    init_node = 0x1122334455667788
+    resp_node = 0x0000000000000001
+    keyring = ms.MatterKeyring([
+        ms.SessionKeys(
+            session_type='CASE',
+            role='responder',
+            local_sid=7,
+            peer_sid=9,
+            local_node=resp_node,
+            peer_node=init_node,
+            i2r=key,
+            r2i=bytes(range(16, 32)),
+        )
+    ])
+    # ReadRequest TLV: struct { 0: array [ list { 2: ep=0, 3: 0x28, 4: 0x01 } ] }
+    read_tlv = bytes([
+        0x15, 0x36, 0x00, 0x17, 0x24, 0x02, 0x00, 0x24, 0x03, 0x28,
+        0x24, 0x04, 0x01, 0x18, 0x18, 0x18,
+    ])
+    exch_hdr = struct.pack('<BBHH', 0x01, 0x02, 42, 0x0001)
+    plaintext = exch_hdr + read_tlv
+    msg_hdr = struct.pack('<BHBI', 0x00, 7, 0x00, 101)
+    nonce = struct.pack('<BIQ', 0x00, 101, init_node)
+    ciphertext = fv.AESCCM(key, tag_length=16).encrypt(nonce, plaintext, msg_hdr)
+    udp_payload = msg_hdr + ciphertext
+
+    ev = fv.FlowEvent(
+        event_id='udp_im_1', timestamp=50.0, layer='WIFI', sublayer='UDP',
+        stage='NETWORK_CONFIG', src='fd00::1', dst='fd00::2',
+        title='IPv6 UDP :5541->:5540', summary='udp',
+        details={'src_port': 5541, 'dst_port': 5540, 'udp_payload_hex': udp_payload.hex()},
+        encapsulation=['Ethernet', 'IPv6', 'UDP'],
+        payload_hex=udp_payload.hex(),
+    )
+    self.assertTrue(fv.decrypt_matter_udp_event(ev, keyring))
+    self.assertEqual(ev.layer, 'MATTER')
+    self.assertEqual(
+        ev.details['decoded_summary'], 'Read ep=0 BasicInformation.VendorName'
+    )
+    self.assertEqual(ev.details['decoded_payload']['message_type'], 'ReadRequest')
+    self.assertEqual(ev.details['decrypted_payload_hex'], plaintext.hex())
+
 
 class CompactUiContractTest(FlowVisualizerTestBase):
   """Verifies compact, offline, virtualized, error-first flow HTML output."""
@@ -1263,17 +1508,70 @@ class CompactUiContractTest(FlowVisualizerTestBase):
     scripts = re.findall(r'<script>(.*?)</script>', page, re.S)
     self.assertEqual(len(scripts), 1)
     node_bin = shutil.which('node')
-    if node_bin:
-      js_path = os.path.join(self.temp_dir, 'embedded.js')
-      with open(js_path, 'w', encoding='utf-8') as f:
-        f.write(scripts[0])
-      proc = subprocess.run(
-          [node_bin, '--check', js_path],
-          capture_output=True,
-          text=True,
-          check=False,
-      )
-      self.assertEqual(proc.returncode, 0, proc.stderr)
+    if not node_bin:
+      self.skipTest('node binary not available for embedded JS syntax check')
+    js_path = os.path.join(self.temp_dir, 'embedded.js')
+    with open(js_path, 'w', encoding='utf-8') as f:
+      f.write(scripts[0])
+    proc = subprocess.run(
+        [node_bin, '--check', js_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self.assertEqual(proc.returncode, 0, proc.stderr)
+
+  def test_none_details_none_timestamp_and_empty_events_safe(self):
+    ev_none = fv.FlowEvent(
+        event_id='e_none',
+        timestamp=None,
+        layer='BT',
+        sublayer='HCI',
+        stage='INIT',
+        src='Host',
+        dst='Controller',
+        title='Null details event',
+        summary='',
+        details=None,
+    )
+    self.assertEqual(fv.infer_lane_aliases([ev_none]), {})
+    out_none = os.path.join(self.temp_dir, 'none_details.html')
+    fv.generate_flow_html([ev_none], out_none)
+    self.assertTrue(os.path.isfile(out_none))
+
+    out_empty = os.path.join(self.temp_dir, 'empty.html')
+    fv.generate_flow_html([], out_empty)
+    with open(out_empty, encoding='utf-8') as f:
+      empty_page = f.read()
+    self.assertIn('0.00s', empty_page)
+
+  def test_ui_navigation_filter_and_dark_mode_invariants(self):
+    out = os.path.join(self.temp_dir, 'ui_invariants.html')
+    fv.generate_flow_html(self._sample_events(), out, include_raw_hex=False)
+    with open(out, encoding='utf-8') as f:
+      page = f.read()
+
+    for expected in (
+        'function ensureVisibleAndSelect(idx, opts)',
+        'function lowerBoundIndices(arr, target)',
+        'function normalizeIdToken(raw)',
+        '.err-filter-pill-active',
+        '.decr-filter-pill-active',
+        'background: var(--secondary, #e0f2fe);',
+        'background: var(--card, #ffffff);',
+        'Object.prototype.hasOwnProperty.call(LAYER_COLORS, layer)',
+        "unsafe == null ? '' : String(unsafe)",
+        'data-default-marker=',
+        'const maxPeers = 20;',
+        'Array.isArray(decoded)',
+        'if (!updateSequenceSelectionInPlace(prevIdx, idx)) {\n        renderSequenceDiagram(true);',
+    ):
+      self.assertIn(expected, page)
+
+    # Every utility/custom class used is defined in the inline stylesheet.
+    defined = _defined_classes(_inline_style(page))
+    missing = sorted(_used_classes(page) - defined - _HOOK_CLASSES)
+    self.assertEqual(missing, [])
 
 
 if __name__ == '__main__':

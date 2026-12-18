@@ -11,12 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cross-Layer Message Flow Recorder, PCAP Dissector, and Interactive Studio.
+"""Cross-Layer Message Flow Recorder, PCAP Dissector, and Interactive Viewer.
 
 Dissects PCAP packet captures across Bluetooth (HCI UART DLT 201, LE LL DLT 256),
 Wi-Fi (Ethernet DLT 1, EAPOL, ARP, IPv4/IPv6, UDP, mDNS), and Thread
 (802.15.4, 6LoWPAN), interleaving them with recorded flow events into an
-interactive HTML5 View/Replay/Pause Studio.
+interactive HTML5 flow viewer.
 
 The core is protocol-agnostic below the application layer. Raw facts that an
 application classifier needs are kept on each event: `details['att_handle']`
@@ -62,16 +62,20 @@ details['decrypted'] = True and layer 'MATTER'.
 """
 
 import argparse
+import bisect
 import calendar
 from dataclasses import asdict, dataclass, field, replace
 import glob
+import hashlib
 import html
 import importlib.util
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
+import stat
 import struct
 import sys
 import time
@@ -79,8 +83,6 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from cirque.protocols.matter.session import (
     BTP_FLAG_BEGIN,
-    CLUSTER_NAMES,
-    COMMAND_NAMES,
     BtpReassembler,
     MatterKeyring,
     decrypt_message,
@@ -90,7 +92,10 @@ from cirque.protocols.matter.session import (
     parse_protocol_header,
 )
 from cirque.protocols.matter.tlv import (
+    CLUSTER_NAMES,
+    COMMAND_NAMES,
     IM_STATUS_CODES,
+    attribute_name,
     decode_im_message,
 )
 from cirque.pcap.summarize_pcap import read_pcap_records
@@ -144,18 +149,27 @@ class FlowEvent:
       return data
     details = dict(data.get('details') or {})
     data['details'] = details
-    # Avoid duplicating raw payload hex when a decoded or inner-layer hex copy
-    # already lives in details.
-    if (
-        details.get('decrypted_payload_hex')
-        or details.get('udp_payload_hex')
-        or details.get('btp_sdu_hex')
+    # Avoid duplicating raw payload hex when an identical copy already lives
+    # in details, without discarding the only copy of decrypted BTP plaintext.
+    raw_hex = data.get('payload_hex') or ''
+    if raw_hex and raw_hex in (
+        details.get('decrypted_payload_hex'),
+        details.get('udp_payload_hex'),
+        details.get('btp_sdu_hex'),
     ):
       data['payload_hex'] = ''
     if not include_raw_hex:
-      if details.get('decoded_payload') or details.get('decrypted'):
+      if (
+          details.get('decoded_payload')
+          or details.get('sdk_decoded_payload')
+          or details.get('decrypted')
+      ):
         data['payload_hex'] = ''
-        if details.get('decrypted_payload_hex') or details.get('decoded_payload'):
+        if (
+            details.get('decrypted_payload_hex')
+            or details.get('decoded_payload')
+            or details.get('sdk_decoded_payload')
+        ):
           details.pop('udp_payload_hex', None)
       elif (
           data.get('layer') != 'MATTER'
@@ -202,6 +216,7 @@ def _compact_event_for_html(
 ) -> Dict[str, Any]:
   """Serializes `ev` compactly for HTML embedding, stripping empty optionals."""
   data = ev.to_dict(compact=True, include_raw_hex=include_raw_hex)
+  data.pop('replay_mcp_call', None)
   for key in _COMPACT_OPTIONAL_KEYS:
     val = data.get(key)
     if val is None or val == '' or val == []:
@@ -1533,22 +1548,16 @@ def dissect_matter_btp_events(
 def _apply_matter_app_decode(
     proto: Dict[str, Any],
     desc: Dict[str, Any],
-    plaintext: bytes,
     details: Dict[str, Any],
 ) -> str:
   """Decodes IM TLV or SecureChannel StatusReport into `details`.
 
   Returns a concise human-readable summary string, or '' if none decoded.
   """
-  app_payload = proto.get('app_payload')
-  if not isinstance(app_payload, (bytes, bytearray)):
-    hdr_len = proto.get('header_length')
-    if isinstance(hdr_len, int) and plaintext:
-      app_payload = plaintext[hdr_len:]
-    else:
-      app_payload = b''
-  else:
-    app_payload = bytes(app_payload)
+  raw_app = proto.get('app_payload')
+  app_payload = (
+      bytes(raw_app) if isinstance(raw_app, (bytes, bytearray)) else b''
+  )
 
   if desc.get('protocol') == 'IM' and app_payload:
     im_decoded = decode_im_message(proto.get('opcode', -1), app_payload)
@@ -1567,8 +1576,14 @@ def _apply_matter_app_decode(
     general_code, sc_proto_id, proto_code = struct.unpack_from(
         '<HIH', app_payload
     )
-    is_err = general_code != 0
-    sc_status = 'SUCCESS' if not is_err else f'GENERAL_0x{general_code:04X}'
+    # Matter Core Spec 4.11.1.1: kSuccess = 0x0000, kContinue = 0x000A.
+    is_err = general_code not in (0x0000, 0x000A)
+    if general_code == 0x0000:
+      sc_status = 'SUCCESS'
+    elif general_code == 0x000A:
+      sc_status = 'CONTINUE'
+    else:
+      sc_status = f'GENERAL_0x{general_code:04X}'
     details['status_report_general_code'] = general_code
     details['status_report_protocol_id'] = sc_proto_id
     details['status_report_protocol_code'] = proto_code
@@ -1626,9 +1641,7 @@ def _matter_btp_event(
       btp_sdu_hex=sdu.hex(),
       lane_aliases={central: LANE_CONTROLLER, peripheral: LANE_ACCESSORY},
   )
-  decoded_summary = _apply_matter_app_decode(
-      proto, desc, decoded.get('plaintext', b''), details
-  )
+  decoded_summary = _apply_matter_app_decode(proto, desc, details)
   encap = [
       'BLE LL (DLT 256)' if evidence == 'wire' else 'BT HCI (DLT 201)',
       'L2CAP ATT ' + ('Write (C1)' if to_peripheral else 'Indication (C2)'),
@@ -1641,6 +1654,7 @@ def _matter_btp_event(
         matter_session_type=session.session_type,
         matter_key_direction=msg['direction'],
         matter_nonce_node_id=f'{msg["nonce_node_id"]:016X}',
+        decrypted_payload_hex=decoded['plaintext'].hex(),
     )
     encap.append(
         f'Matter {session.session_type} session S:{sid}'
@@ -1712,9 +1726,7 @@ def decrypt_matter_udp_event(
       matter_nonce_node_id=f'{msg["nonce_node_id"]:016X}',
       dedup_key=f'MATTER:{hop}:{msg["session_id"]}:{msg["message_counter"]}',
   )
-  decoded_summary = _apply_matter_app_decode(
-      proto, desc, decoded.get('plaintext', b''), details
-  )
+  decoded_summary = _apply_matter_app_decode(proto, desc, details)
   event.layer = 'MATTER'
   event.sublayer = _matter_sublayer(desc)
   event.stage = _matter_wire_stage(desc, details)
@@ -2327,15 +2339,79 @@ _DMG_BLOCK_START_RE = re.compile(
     r'InvokeRequestMessage|InvokeResponseMessage|StatusResponseMessage|'
     r'TimedRequestMessage)\s*='
 )
-_DMG_ENDPOINT_RE = re.compile(r'\bEndpoint\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
-_DMG_CLUSTER_RE = re.compile(r'\bCluster\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
-_DMG_ATTRIBUTE_RE = re.compile(r'\bAttribute\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
-_DMG_COMMAND_ID_RE = re.compile(r'\bCommand\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
+_DMG_ENDPOINT_RE = re.compile(r'\bEndpoint(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
+_DMG_CLUSTER_RE = re.compile(r'\bCluster(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
+_DMG_ATTRIBUTE_RE = re.compile(
+    r'\bAttribute(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)'
+)
+_DMG_COMMAND_ID_RE = re.compile(
+    r'\bCommand(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)'
+)
 _DMG_STATUS_RE = re.compile(
     r'\bstatus\s*=\s*(0x[0-9a-fA-F_]+|\d+)(?:\s*\(([^)]+)\))?', re.IGNORECASE
 )
+_DMG_ERR_KEYWORD_RE = re.compile(
+    r'\b(FAILURE|UNSUPPORTED_\w+|CONSTRAINT_ERROR|INVALID_\w+|TIMEOUT|'
+    r'FAILSAFE_REQUIRED|NOT_FOUND)\b'
+)
 _MAX_DMG_BLOCK_LINES = 200
+_MAX_DMG_BLOCK_BYTES = 32768
 _DMG_ATTACH_WINDOW_SEC = 2.0
+_MAX_TRACE_FILE_BYTES = 64 * 1024 * 1024
+_MAX_LOG_FILE_BYTES = 128 * 1024 * 1024
+
+
+def _is_int(val: Any) -> bool:
+  """Returns True for ints while excluding booleans."""
+  return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_safe_regular_file(
+    path: str, base_dir: Optional[str] = None
+) -> bool:
+  """Rejects symlinks, non-regular files, and paths escaping `base_dir`."""
+  if os.path.islink(path):
+    logger.warning('Skipping symlink %s', path)
+    return False
+  try:
+    st = os.lstat(path)
+  except OSError:
+    return False
+  if not stat.S_ISREG(st.st_mode):
+    logger.warning('Skipping non-regular file %s', path)
+    return False
+  if base_dir is not None:
+    real_base = os.path.realpath(base_dir)
+    real_path = os.path.realpath(path)
+    if real_path != real_base and not real_path.startswith(real_base + os.sep):
+      logger.warning('Skipping path outside base directory: %s', path)
+      return False
+  return True
+
+
+def _brace_delta(text: str) -> Tuple[int, bool]:
+  """Counts `{` minus `}` outside double-quoted string literals."""
+  opens = 0
+  closes = 0
+  in_string = False
+  escaped = False
+  for ch in text:
+    if escaped:
+      escaped = False
+      continue
+    if in_string:
+      if ch == '\\':
+        escaped = True
+      elif ch == '"':
+        in_string = False
+      continue
+    if ch == '"':
+      in_string = True
+    elif ch == '{':
+      opens += 1
+    elif ch == '}':
+      closes += 1
+  return opens - closes, opens > 0
 
 
 def _parse_hex_or_int(token: str) -> Optional[int]:
@@ -2362,11 +2438,13 @@ def _summarize_dmg_block(
 
   matter_status: Optional[str] = None
   is_error = False
+  saw_explicit_status = False
   for m_st in _DMG_STATUS_RE.finditer(block_text):
     code = _parse_hex_or_int(m_st.group(1))
     label = (m_st.group(2) or '').strip()
     if code is None:
       continue
+    saw_explicit_status = True
     resolved = label or IM_STATUS_CODES.get(code, f'STATUS_0x{code:02X}')
     if matter_status is None:
       matter_status = resolved
@@ -2375,16 +2453,8 @@ def _summarize_dmg_block(
       is_error = True
       break
 
-  if not is_error and re.search(
-      r'\b(FAILURE|UNSUPPORTED_\w+|CONSTRAINT_ERROR|INVALID_\w+|TIMEOUT|'
-      r'FAILSAFE_REQUIRED|NOT_FOUND)\b',
-      block_text,
-  ):
-    m_err = re.search(
-        r'\b(FAILURE|UNSUPPORTED_\w+|CONSTRAINT_ERROR|INVALID_\w+|TIMEOUT|'
-        r'FAILSAFE_REQUIRED|NOT_FOUND)\b',
-        block_text,
-    )
+  if not saw_explicit_status:
+    m_err = _DMG_ERR_KEYWORD_RE.search(block_text)
     if m_err:
       matter_status = m_err.group(1)
       is_error = True
@@ -2398,7 +2468,7 @@ def _summarize_dmg_block(
       cmd_name = COMMAND_NAMES.get((cl_val, cmd_val), f'0x{cmd_val:02X}')
       parts.append(f'{cl_name}.{cmd_name}')
     elif attr_val is not None:
-      parts.append(f'{cl_name}.0x{attr_val:04X}')
+      parts.append(f'{cl_name}.{attribute_name(cl_val, attr_val)}')
     else:
       parts.append(cl_name)
   if matter_status:
@@ -2412,24 +2482,48 @@ def _attach_dmg_blocks(
     node_name: str,
 ) -> None:
   """Attaches captured multi-line [DMG] blocks to the nearest matching [EM] event."""
+  indexed: Dict[Tuple[str, str], List[FlowEvent]] = {}
+  for ev in events:
+    d = ev.details
+    if (
+        d.get('chip_tag') == 'EM'
+        and d.get('node') == node_name
+        and d.get('matter_protocol') == 'IM'
+        and d.get('matter_msg_type')
+    ):
+      indexed.setdefault((node_name, d['matter_msg_type']), []).append(ev)
+
+  by_key: Dict[Tuple[str, str], Tuple[List[float], List[FlowEvent]]] = {}
+  for key, ev_list in indexed.items():
+    ev_list.sort(key=lambda e: e.timestamp)
+    by_key[key] = ([e.timestamp for e in ev_list], ev_list)
+
   for block_ts, expected_msg_type, block_text in dmg_blocks:
+    bucket = by_key.get((node_name, expected_msg_type))
+    if not bucket:
+      continue
+    ts_list, ev_list = bucket
+    lo = bisect.bisect_left(ts_list, block_ts - _DMG_ATTACH_WINDOW_SEC)
+    hi = bisect.bisect_right(ts_list, block_ts + _DMG_ATTACH_WINDOW_SEC)
+
     best_ev: Optional[FlowEvent] = None
     best_key = (2, _DMG_ATTACH_WINDOW_SEC + 1.0)
-    for ev in events:
+    for idx in range(lo, hi):
+      ev = ev_list[idx]
       d = ev.details
-      if (
-          d.get('chip_tag') != 'EM'
-          or d.get('node') != node_name
-          or d.get('matter_protocol') != 'IM'
-          or d.get('matter_msg_type') != expected_msg_type
-      ):
+      if 'dmg_payload' in d:
         continue
       delta = abs(ev.timestamp - block_ts)
       if delta > _DMG_ATTACH_WINDOW_SEC:
         continue
-      # Prefer an event that does not already have a DMG block attached.
-      already = 1 if 'dmg_payload' in d else 0
-      key = (already, delta)
+      direction = d.get('direction')
+      if direction == 'RX':
+        order_penalty = 0 if block_ts >= ev.timestamp - 1e-6 else 1
+      elif direction == 'TX':
+        order_penalty = 0 if block_ts <= ev.timestamp + 1e-6 else 1
+      else:
+        order_penalty = 0
+      key = (order_penalty, delta)
       if key < best_key:
         best_key = key
         best_ev = ev
@@ -2447,10 +2541,12 @@ def _attach_dmg_blocks(
       best_ev.details['is_error'] = True
 
 
-def dissect_log_file(log_path: str) -> List[FlowEvent]:
+def dissect_log_file(
+    log_path: str, base_dir: Optional[str] = None
+) -> List[FlowEvent]:
   """Extracts cross-layer protocol milestones from a Cirque device .log file."""
   events: List[FlowEvent] = []
-  if not os.path.isfile(log_path):
+  if not _is_safe_regular_file(log_path, base_dir=base_dir):
     return events
 
   fname = os.path.basename(log_path)
@@ -2469,111 +2565,144 @@ def dissect_log_file(log_path: str) -> List[FlowEvent]:
     fallback_ts = time.time()
 
   otbr_base_ts = fallback_ts
-  try:
-    with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-      lines = f.readlines()
-  except OSError as exc:
-    logger.warning('Failed reading log file %s: %s', log_path, exc)
-    return events
-
   dmg_blocks: List[Tuple[float, str, str]] = []
-  # Active DMG block: [start_ts, expected_msg_type, lines, brace_depth, saw_open]
+  # Active DMG block:
+  # [start_ts, expected_msg_type, lines, brace_depth, saw_open, byte_count, truncated]
   active_dmg: Optional[List[Any]] = None
 
   def _flush_active_dmg() -> None:
     nonlocal active_dmg
     if active_dmg is not None:
-      dmg_blocks.append(
-          (active_dmg[0], active_dmg[1], '\n'.join(active_dmg[2]))
-      )
+      text = '\n'.join(active_dmg[2])
+      if active_dmg[6]:
+        text += '\n... [truncated]'
+      dmg_blocks.append((active_dmg[0], active_dmg[1], text))
       active_dmg = None
 
-  for line_no, raw_line in enumerate(lines, start=1):
-    clean = _ANSI_ESCAPE_RE.sub('', raw_line).strip()
-    if not clean:
-      continue
+  bytes_read = 0
+  try:
+    with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+      for line_no, raw_line in enumerate(f, start=1):
+        bytes_read += len(raw_line.encode('utf-8', errors='ignore'))
+        if bytes_read > _MAX_LOG_FILE_BYTES:
+          logger.warning(
+              'Log file %s exceeded %d bytes; stopping read at line %d',
+              log_path,
+              _MAX_LOG_FILE_BYTES,
+              line_no,
+          )
+          break
+        clean = _ANSI_ESCAPE_RE.sub('', raw_line).strip()
+        if not clean:
+          continue
 
-    m_helper = _HELPER_TS_RE.match(clean)
-    if m_helper:
-      dt_str, ms_str, _, _, msg = m_helper.groups()
-      try:
-        parsed_ts = (
-            float(calendar.timegm(time.strptime(dt_str, '%Y-%m-%d %H:%M:%S')))
-            + int(ms_str) / 1000.0
-        )
-        otbr_base_ts = parsed_ts
-      except ValueError:
-        parsed_ts = otbr_base_ts
-
-      if 'Will run command:' in msg:
-        events.append(
-            FlowEvent(
-                event_id=f'log_{fname}_{line_no}_{int(parsed_ts * 1000)}',
-                timestamp=parsed_ts,
-                layer='THREAD' if 'otbr-agent' in msg else 'GENERAL',
-                sublayer='PROCESS',
-                stage='NETWORK_CONFIG',
-                src='CirqueHelper',
-                dst=node_name,
-                title=f'{node_name}: Launch Daemon',
-                summary=msg[:160],
-                details={
-                    'log_file': fname,
-                    'line_number': line_no,
-                    'node': node_name,
-                },
-                encapsulation=['Container Runtime', node_name],
+        m_helper = _HELPER_TS_RE.match(clean)
+        if m_helper:
+          dt_str, ms_str, _, _, msg = m_helper.groups()
+          try:
+            parsed_ts = (
+                float(
+                    calendar.timegm(time.strptime(dt_str, '%Y-%m-%d %H:%M:%S'))
+                )
+                + int(ms_str) / 1000.0
             )
-        )
-      continue
+            otbr_base_ts = parsed_ts
+          except ValueError:
+            parsed_ts = otbr_base_ts
 
-    m_otbr = _OTBR_LINE_RE.match(clean)
-    if m_otbr:
-      otbr_event = _dissect_otbr_log_line(
-          m_otbr, otbr_base_ts, fname, line_no, node_name
-      )
-      if otbr_event:
-        events.append(otbr_event)
-      continue
+          if 'Will run command:' in msg:
+            events.append(
+                FlowEvent(
+                    event_id=f'log_{fname}_{line_no}_{int(parsed_ts * 1000)}',
+                    timestamp=parsed_ts,
+                    layer='THREAD' if 'otbr-agent' in msg else 'GENERAL',
+                    sublayer='PROCESS',
+                    stage='NETWORK_CONFIG',
+                    src='CirqueHelper',
+                    dst=node_name,
+                    title=f'{node_name}: Launch Daemon',
+                    summary=msg[:160],
+                    details={
+                        'log_file': fname,
+                        'line_number': line_no,
+                        'node': node_name,
+                    },
+                    encapsulation=['Container Runtime', node_name],
+                )
+            )
+          continue
 
-    chip_line = _match_chip_line(clean, fallback_ts)
-    if chip_line:
-      if chip_line.tag == 'DMG':
-        m_start = _DMG_BLOCK_START_RE.match(chip_line.body.strip())
-        if m_start:
-          _flush_active_dmg()
-          expected_msg_type = m_start.group(1)[: -len('Message')]
-          opens = chip_line.body.count('{')
-          closes = chip_line.body.count('}')
-          depth = opens - closes
-          active_dmg = [
-              chip_line.timestamp,
-              expected_msg_type,
-              [chip_line.body],
-              depth,
-              opens > 0,
-          ]
-          if active_dmg[4] and active_dmg[3] <= 0:
-            _flush_active_dmg()
+        m_otbr = _OTBR_LINE_RE.match(clean)
+        if m_otbr:
+          otbr_event = _dissect_otbr_log_line(
+              m_otbr, otbr_base_ts, fname, line_no, node_name
+          )
+          if otbr_event:
+            events.append(otbr_event)
           continue
-        if active_dmg is not None:
-          active_dmg[2].append(chip_line.body)
-          opens = chip_line.body.count('{')
-          closes = chip_line.body.count('}')
-          if opens > 0:
-            active_dmg[4] = True
-          active_dmg[3] += opens - closes
-          if (
-              (active_dmg[4] and active_dmg[3] <= 0)
-              or len(active_dmg[2]) >= _MAX_DMG_BLOCK_LINES
-          ):
-            _flush_active_dmg()
-          continue
-      chip_event = _dissect_chip_log_line(
-          chip_line, fname, line_no, node_name
-      )
-      if chip_event:
-        events.append(chip_event)
+
+        chip_line = _match_chip_line(clean, fallback_ts)
+        if chip_line:
+          if chip_line.tag == 'DMG':
+            m_start = _DMG_BLOCK_START_RE.match(chip_line.body.strip())
+            if m_start:
+              _flush_active_dmg()
+              expected_msg_type = m_start.group(1)[: -len('Message')]
+              delta, saw_open = _brace_delta(chip_line.body)
+              body_line = chip_line.body
+              line_bytes = len(body_line.encode('utf-8', errors='ignore'))
+              truncated = False
+              if line_bytes > _MAX_DMG_BLOCK_BYTES:
+                body_line = body_line[:_MAX_DMG_BLOCK_BYTES]
+                line_bytes = _MAX_DMG_BLOCK_BYTES
+                truncated = True
+              active_dmg = [
+                  chip_line.timestamp,
+                  expected_msg_type,
+                  [body_line],
+                  delta,
+                  saw_open,
+                  line_bytes,
+                  truncated,
+              ]
+              if active_dmg[4] and active_dmg[3] <= 0:
+                _flush_active_dmg()
+              continue
+            if active_dmg is not None:
+              if (
+                  _DMG_COMMAND_RE.search(chip_line.body)
+                  or abs(chip_line.timestamp - active_dmg[0])
+                  > _DMG_ATTACH_WINDOW_SEC
+              ):
+                _flush_active_dmg()
+              else:
+                delta, saw_open = _brace_delta(chip_line.body)
+                if not active_dmg[6]:
+                  line_bytes = (
+                      len(chip_line.body.encode('utf-8', errors='ignore')) + 1
+                  )
+                  if active_dmg[5] + line_bytes > _MAX_DMG_BLOCK_BYTES:
+                    active_dmg[6] = True
+                  else:
+                    active_dmg[2].append(chip_line.body)
+                    active_dmg[5] += line_bytes
+                if saw_open:
+                  active_dmg[4] = True
+                active_dmg[3] += delta
+                if (
+                    (active_dmg[4] and active_dmg[3] <= 0)
+                    or len(active_dmg[2]) >= _MAX_DMG_BLOCK_LINES
+                ):
+                  _flush_active_dmg()
+                continue
+          chip_event = _dissect_chip_log_line(
+              chip_line, fname, line_no, node_name
+          )
+          if chip_event:
+            events.append(chip_event)
+  except OSError as exc:
+    logger.warning('Failed reading log file %s: %s', log_path, exc)
+    return events
 
   _flush_active_dmg()
   _backfill_exchange_peers(events)
@@ -2592,7 +2721,7 @@ def dissect_log_directory(log_dir: str) -> List[FlowEvent]:
   if not os.path.isdir(log_dir):
     return events
   for log_path in list_log_files(log_dir):
-    events.extend(dissect_log_file(log_path))
+    events.extend(dissect_log_file(log_path, base_dir=log_dir))
   return events
 
 
@@ -2623,19 +2752,36 @@ def _parse_int_prefix(value: Any) -> Optional[int]:
   return None
 
 
-def _normalize_trace_ts(obj: Dict[str, Any], fallback_ts: float) -> float:
+def _normalize_trace_ts(
+    obj: Dict[str, Any],
+    fallback_ts: float,
+    monotonic_anchor: Optional[List[Optional[float]]] = None,
+    base_epoch: Optional[float] = None,
+) -> float:
   """Extracts a float timestamp in seconds from an SDK JSON trace record."""
   for key in ('timestamp', 'ts', 'time_s', 'time_ms', 'time_us', 'time_ns'):
     val = obj.get(key)
-    if isinstance(val, (int, float)):
-      fval = float(val)
-      if key == 'time_ns' or fval > 1e17:
-        return fval / 1e9
-      if key == 'time_us' or fval > 1e14:
-        return fval / 1e6
-      if key == 'time_ms' or fval > 1e11:
-        return fval / 1e3
-      return fval
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+      continue
+    fval = float(val)
+    if not math.isfinite(fval):
+      continue
+    if key == 'time_ns' or fval > 1e17:
+      ts_sec = fval / 1e9
+    elif key == 'time_us' or fval > 1e14:
+      ts_sec = fval / 1e6
+    elif key == 'time_ms' or fval > 1e11:
+      ts_sec = fval / 1e3
+    else:
+      ts_sec = fval
+    if abs(ts_sec) < 1e8:
+      anchor_base = base_epoch if base_epoch is not None else fallback_ts
+      if monotonic_anchor is not None:
+        if monotonic_anchor[0] is None:
+          monotonic_anchor[0] = ts_sec
+        return anchor_base + (ts_sec - monotonic_anchor[0])
+      return anchor_base + ts_sec
+    return ts_sec
   return fallback_ts
 
 
@@ -2655,13 +2801,18 @@ def _summarize_sdk_decoded(
         for k, v in node.items():
           kl = str(k).lower()
           if kl in ('status', 'statuscode', 'status_code', 'imstatus'):
-            if isinstance(v, int):
+            if _is_int(v):
               sname = IM_STATUS_CODES.get(v, f'STATUS_0x{v:02X}')
               if matter_status is None or v != 0:
                 matter_status = sname
               if v != 0:
                 is_error = True
-            elif isinstance(v, str) and v.upper() not in ('SUCCESS', 'OK', '0', '0x00'):
+            elif isinstance(v, str) and v.upper() not in (
+                'SUCCESS',
+                'OK',
+                '0',
+                '0X00',
+            ):
               matter_status = v
               is_error = True
           else:
@@ -2682,35 +2833,62 @@ def _summarize_sdk_decoded(
   return f'{proto_name}:{opcode}', None, False
 
 
-def _load_json_trace_records(path: str) -> List[Dict[str, Any]]:
+def _load_json_trace_records(
+    path: str, base_dir: Optional[str] = None
+) -> List[Dict[str, Any]]:
   """Reads JSONL (or JSON array) trace records from `path` safely."""
   records: List[Dict[str, Any]] = []
+  if not _is_safe_regular_file(path, base_dir=base_dir):
+    return records
   try:
+    st = os.lstat(path)
     with open(path, 'r', encoding='utf-8', errors='replace') as f:
-      text = f.read()
+      first_chunk = f.read(1024)
+      stripped_head = first_chunk.lstrip()
+      if not stripped_head:
+        return records
+      if stripped_head.startswith('['):
+        if st.st_size > _MAX_TRACE_FILE_BYTES:
+          logger.warning(
+              'JSON array trace %s exceeds %d bytes; skipping',
+              path,
+              _MAX_TRACE_FILE_BYTES,
+          )
+          return records
+        f.seek(0)
+        try:
+          arr = json.loads(
+              f.read(_MAX_TRACE_FILE_BYTES + 1), parse_constant=lambda _: None
+          )
+          if isinstance(arr, list):
+            return [item for item in arr if isinstance(item, dict)]
+        except json.JSONDecodeError:
+          return records
+        return records
+
+      f.seek(0)
+      bytes_read = 0
+      for line in f:
+        bytes_read += len(line.encode('utf-8', errors='ignore'))
+        if bytes_read > _MAX_TRACE_FILE_BYTES:
+          logger.warning(
+              'JSONL trace %s exceeded %d bytes; stopping read',
+              path,
+              _MAX_TRACE_FILE_BYTES,
+          )
+          break
+        line = line.strip()
+        if not line:
+          continue
+        try:
+          obj = json.loads(line, parse_constant=lambda _: None)
+        except json.JSONDecodeError:
+          continue
+        if isinstance(obj, dict):
+          records.append(obj)
   except OSError as exc:
     logger.warning('Failed reading JSON trace %s: %s', path, exc)
     return records
-  stripped = text.lstrip()
-  if not stripped:
-    return records
-  if stripped.startswith('['):
-    try:
-      arr = json.loads(stripped)
-      if isinstance(arr, list):
-        return [item for item in arr if isinstance(item, dict)]
-    except json.JSONDecodeError:
-      return records
-  for line in text.splitlines():
-    line = line.strip()
-    if not line:
-      continue
-    try:
-      obj = json.loads(line)
-    except json.JSONDecodeError:
-      continue
-    if isinstance(obj, dict):
-      records.append(obj)
   return records
 
 
@@ -2722,8 +2900,8 @@ def dissect_json_trace_directory(
 
   When `existing_events` is provided, trace records matching an existing [EM]
   or wire event by (exchange_id, message_counter) attach
-  `details['sdk_decoded_payload']` (and `decoded_payload` / `decoded_summary`
-  if unset) in place. Unmatched records are returned as new FlowEvents.
+  `details['sdk_decoded_payload']` (and `decoded_summary` if unset) in place.
+  Unmatched records are returned as new FlowEvents.
   """
   if not os.path.isdir(pcap_dir):
     return []
@@ -2739,7 +2917,10 @@ def dissect_json_trace_directory(
 
   # Build lookup index over existing events by (exchange_id, message_counter).
   by_exch_ctr: Dict[Tuple[int, int], List[FlowEvent]] = {}
+  epoch_timestamps: List[float] = []
   for ev in existing_events or []:
+    if isinstance(ev.timestamp, (int, float)) and ev.timestamp >= 1e8:
+      epoch_timestamps.append(float(ev.timestamp))
     d = ev.details or {}
     exch = _parse_int_prefix(
         d.get('matter_exchange_id')
@@ -2753,6 +2934,7 @@ def dissect_json_trace_directory(
     )
     if exch is not None and ctr is not None:
       by_exch_ctr.setdefault((exch, ctr), []).append(ev)
+  base_epoch = min(epoch_timestamps) if epoch_timestamps else None
 
   unmatched_events: List[FlowEvent] = []
   for path in trace_files:
@@ -2761,24 +2943,37 @@ def dissect_json_trace_directory(
       fallback_ts = float(os.path.getmtime(path))
     except OSError:
       fallback_ts = time.time()
-    records = _load_json_trace_records(path)
+    records = _load_json_trace_records(path, base_dir=pcap_dir)
+    monotonic_anchor: List[Optional[float]] = [None]
     for idx, obj in enumerate(records):
       ev_name = obj.get('event')
       if ev_name not in ('MessageSend', 'MessageReceived'):
         continue
       direction = 'TX' if ev_name == 'MessageSend' else 'RX'
-      pkt_hdr = obj.get('packetHeader') or {}
-      pl_hdr = obj.get('payloadHeader') or {}
-      pl_obj = obj.get('payload') or {}
+      raw_pkt_hdr = obj.get('packetHeader')
+      pkt_hdr = raw_pkt_hdr if isinstance(raw_pkt_hdr, dict) else {}
+      raw_pl_hdr = obj.get('payloadHeader')
+      pl_hdr = raw_pl_hdr if isinstance(raw_pl_hdr, dict) else {}
+      pl_obj = obj.get('payload')
       decoded = (
           pl_obj.get('decoded')
           if isinstance(pl_obj, dict) and 'decoded' in pl_obj
           else obj.get('decoded')
       )
       exch_id = _parse_int_prefix(pl_hdr.get('exchangeId'))
-      msg_ctr = _parse_int_prefix(pkt_hdr.get('messageCounter'))
+      raw_msg_ctr = (
+          pkt_hdr.get('msgCounter')
+          if pkt_hdr.get('msgCounter') is not None
+          else pkt_hdr.get('messageCounter')
+      )
+      msg_ctr = _parse_int_prefix(raw_msg_ctr)
       proto_id = _parse_int_prefix(pl_hdr.get('protocolId'))
-      opcode = _parse_int_prefix(pl_hdr.get('protocolOpcode'))
+      raw_opcode = (
+          pl_hdr.get('messageType')
+          if pl_hdr.get('messageType') is not None
+          else pl_hdr.get('protocolOpcode')
+      )
+      opcode = _parse_int_prefix(raw_opcode)
       proto_name = (
           'IM'
           if proto_id == 1
@@ -2797,8 +2992,6 @@ def dissect_json_trace_directory(
         for ev in matched:
           if decoded is not None:
             ev.details['sdk_decoded_payload'] = decoded
-            if 'decoded_payload' not in ev.details:
-              ev.details['decoded_payload'] = decoded
           if summary_str and not ev.details.get('decoded_summary'):
             ev.details['decoded_summary'] = summary_str
           if matter_status and not ev.details.get('matter_status'):
@@ -2807,14 +3000,19 @@ def dissect_json_trace_directory(
             ev.details['is_error'] = True
         continue
 
-      ts = _normalize_trace_ts(obj, fallback_ts)
+      ts = _normalize_trace_ts(
+          obj,
+          fallback_ts,
+          monotonic_anchor=monotonic_anchor,
+          base_epoch=base_epoch,
+      )
       node = str(obj.get('node') or _infer_node_name_from_log(fname))
-      peer = str(
+      raw_peer = (
           pkt_hdr.get('destinationNodeId')
           if direction == 'TX'
           else pkt_hdr.get('sourceNodeId')
-          or 'Peer'
       )
+      peer = str(raw_peer) if raw_peer is not None else 'Peer'
       details: Dict[str, Any] = {
           'trace_file': fname,
           'trace_index': idx,
@@ -2823,6 +3021,10 @@ def dissect_json_trace_directory(
           'evidence': 'sdk_trace',
           'node': node,
       }
+      sess_id = _parse_int_prefix(pkt_hdr.get('sessionId'))
+      if sess_id is not None:
+        details['session_id'] = sess_id
+        details['matter_session_id'] = sess_id
       if exch_id is not None:
         details['matter_exchange_id'] = exch_id
       if msg_ctr is not None:
@@ -2842,7 +3044,6 @@ def dissect_json_trace_directory(
         )
       if decoded is not None:
         details['sdk_decoded_payload'] = decoded
-        details['decoded_payload'] = decoded
       if summary_str:
         details['decoded_summary'] = summary_str
       if matter_status:
@@ -2894,12 +3095,21 @@ def _noise_collapse_key(ev: FlowEvent) -> Optional[Tuple[Any, ...]]:
     pdu_type = d.get('pdu_type')
     if pdu_type in _BLE_NOISE_PDU_TYPES:
       base_title = re.sub(r'\s+\(x\d+\)$', '', ev.title)
+      ad_uuids = tuple(d.get('ad_service_uuids') or ())
+      payload_digest = (
+          hashlib.sha256(
+              (ev.payload_hex or '').encode('ascii', 'ignore')
+          ).hexdigest()[:16]
+          if ad_uuids
+          else ''
+      )
       return (
           'BLE_ADV',
           pdu_type,
           ev.src,
           ev.dst,
-          tuple(d.get('ad_service_uuids') or ()),
+          ad_uuids,
+          payload_digest,
           base_title,
       )
     if ev.sublayer == 'LL_DATA' and _is_empty_ble_ll_data_pdu(ev.payload_hex):
@@ -2958,11 +3168,8 @@ def _collapse_noise_events(events: List[FlowEvent]) -> List[FlowEvent]:
 def dissect_pcap_directory(
     pcap_dir: str,
     plugins: Optional[List[Any]] = None,
-    collapse_noise: bool = True,
-    include_raw_hex: bool = False,
 ) -> List[FlowEvent]:
   """Parses and dissects all PCAP, .log, and SDK JSON trace files in `pcap_dir`."""
-  del include_raw_hex  # Raw hex is preserved for plugins; stripped at serialization.
   events: List[FlowEvent] = []
   if not os.path.isdir(pcap_dir):
     return events
@@ -3054,9 +3261,6 @@ def dissect_pcap_directory(
   # Ingest Matter SDK src/tracing/json traces, correlating with existing events.
   events.extend(dissect_json_trace_directory(pcap_dir, existing_events=events))
 
-  if collapse_noise:
-    events = _collapse_noise_events(events)
-
   return events
 
 
@@ -3085,14 +3289,12 @@ def merge_and_sort_flow_events(
     recorded_events: List[Dict[str, Any]],
     dissectors: Optional[Dict[str, FlowDissector]] = None,
     collapse_noise: bool = True,
-    include_raw_hex: bool = False,
 ) -> List[FlowEvent]:
   """Merges PCAP and recorded events, then runs pluggable dissectors.
 
   Recorded events are copied first, so dissectors never mutate the caller's
   stored events.
   """
-  del include_raw_hex  # Raw hex is preserved for plugins; stripped at serialization.
   combined: List[FlowEvent] = list(pcap_events)
   for item in recorded_events:
     if isinstance(item, FlowEvent):
@@ -3300,7 +3502,7 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
   ctrl_peers = set()
   dev_peers = set()
   for ev in events:
-    details = ev.details
+    details = ev.details or {}
     for name, lane in (details.get('lane_aliases') or {}).items():
       forced[_lane_alias_key(name)] = int(lane)
     if details.get('chip_tag') != 'EM' or 'node' not in details:
@@ -3321,13 +3523,14 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
   # controller; the last hop of a message it received ends there.
   hops: Dict[str, List[FlowEvent]] = {}
   for ev in events:
-    key = ev.details.get('matter_msg_key')
-    if 'pcap_file' in ev.details and key:
+    details = ev.details or {}
+    key = details.get('matter_msg_key')
+    if 'pcap_file' in details and key:
       hops.setdefault(key, []).append(ev)
   controller_ips = set()
   far_ends = set()
   for key, key_hops in hops.items():
-    first, last = key_hops[0].details, key_hops[-1].details
+    first, last = key_hops[0].details or {}, key_hops[-1].details or {}
     src = first.get('src_ip') or first.get('src_ip6')
     dst = last.get('dst_ip') or last.get('dst_ip6')
     if key in ctrl_keys['TX'] and src:
@@ -3342,7 +3545,7 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
   # that runs EAPOL with the most distinct peers.
   eapol_peers: Dict[str, set] = {}
   for ev in events:
-    d = ev.details
+    d = ev.details or {}
     src_ip = d.get('src_ip') or d.get('src_ip6')
     src_mac, dst_mac = d.get('src_mac'), d.get('dst_mac')
     if src_ip and src_mac and src_ip != '0.0.0.0':
@@ -3381,7 +3584,7 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
 
 
 # -----------------------------------------------------------------------------
-# Interactive HTML5 View / Replay / Pause Studio Generator
+# Interactive HTML5 Flow Viewer Generator
 # -----------------------------------------------------------------------------
 
 
@@ -3742,19 +3945,17 @@ def generate_flow_html(
   decrypted_wire_count = sum(
       1
       for ev in events
-      if ev.details.get('decrypted')
+      if (ev.details or {}).get('decrypted')
       or (
           ev.layer == 'MATTER'
-          and ev.details.get('evidence') in ('wire', 'host_hci')
+          and (ev.details or {}).get('evidence') in ('wire', 'host_hci')
       )
   )
   if decrypted_wire_count > 0:
     layer_filter_buttons += f"""
           <button type="button" id="filter-btn-DECRYPTED_WIRE"
             onclick="setLayerFilter('DECRYPTED_WIRE', event)"
-            class="px-2 py-0.5 rounded-md text-xs font-semibold border
-              border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
+            class="decr-filter-pill focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
             Decrypted Wire ({decrypted_wire_count})
           </button>"""
   err_btn_cls = (
@@ -3821,8 +4022,9 @@ def generate_flow_html(
   )
 
   duration_sec = 0.0
-  if events:
-    duration_sec = max(0.0, events[-1].timestamp - events[0].timestamp)
+  valid_ts = [ev.timestamp for ev in events if ev.timestamp is not None]
+  if len(valid_ts) >= 2:
+    duration_sec = max(0.0, valid_ts[-1] - valid_ts[0])
 
   html_content = f"""<!DOCTYPE html>
 <html lang="en">
@@ -3938,13 +4140,43 @@ def generate_flow_html(
     .err-filter-pill:hover {{
       background: rgba(239, 68, 68, 0.2);
     }}
+    .err-filter-pill-active {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid #dc2626;
+      background: #dc2626;
+      color: #ffffff;
+    }}
+    .decr-filter-pill {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      background: rgba(245, 158, 11, 0.1);
+      color: #92400e;
+    }}
+    .decr-filter-pill:hover {{
+      background: rgba(245, 158, 11, 0.2);
+    }}
+    .decr-filter-pill-active {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid #d97706;
+      background: #d97706;
+      color: #ffffff;
+    }}
     .err-jump-btn {{
       padding: 2px 8px;
       border-radius: 6px;
       font-size: 11px;
       font-weight: 600;
       border: 1px solid rgba(220, 38, 38, 0.5);
-      background: #ffffff;
+      background: var(--card, #ffffff);
       color: #991b1b;
     }}
     .err-jump-btn:hover {{
@@ -3996,7 +4228,7 @@ def generate_flow_html(
       background: var(--secondary);
     }}
     .vrow-selected {{
-      background: #e0f2fe;
+      background: var(--secondary, #e0f2fe);
       border-left-color: var(--primary);
       font-weight: 600;
     }}
@@ -4563,7 +4795,9 @@ def generate_flow_html(
 
     // Badge classes are built at runtime; their rules are emitted inline.
     function layerBadgeClass(layer) {{
-      const color = LAYER_COLORS[layer] || 'slate';
+      const color = Object.prototype.hasOwnProperty.call(LAYER_COLORS, layer)
+        ? LAYER_COLORS[layer]
+        : 'slate';
       return `bg-${{color}}-500/20 text-${{color}}-600`;
     }}
 
@@ -4640,12 +4874,19 @@ def generate_flow_html(
     ].join(' ');
 
     function escapeXml(unsafe) {{
-      return String(unsafe || '')
+      return (unsafe == null ? '' : String(unsafe))
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
+    }}
+
+    function normalizeIdToken(raw) {{
+      const s = String(raw).trim();
+      if (/^0x[0-9a-f]+$/i.test(s)) return String(parseInt(s, 16));
+      if (/^\\d+$/.test(s)) return String(parseInt(s, 10));
+      return s;
     }}
 
     function exchangeKeyForEvent(ev) {{
@@ -4654,12 +4895,14 @@ def generate_flow_html(
         ? d.exchange_id
         : ((d.matter_exchange_id !== undefined && d.matter_exchange_id !== null)
             ? d.matter_exchange_id : '');
-      const exNum = String(rawEx).replace(/[ir]$/i, '');
-      if (exNum === '') return '';
-      const sess = (d.session_id !== undefined && d.session_id !== null)
+      const exStripped = String(rawEx).trim().replace(/[ir]$/i, '');
+      if (exStripped === '') return '';
+      const exNum = normalizeIdToken(exStripped);
+      const rawSess = (d.session_id !== undefined && d.session_id !== null)
         ? d.session_id
         : ((d.matter_session_id !== undefined && d.matter_session_id !== null)
             ? d.matter_session_id : 0);
+      const sess = normalizeIdToken(rawSess);
       return `${{sess}}:${{exNum}}`;
     }}
 
@@ -4668,6 +4911,12 @@ def generate_flow_html(
       for (let i = 0; i < ALL_EVENTS.length; i++) {{
         const ev = ALL_EVENTS[i];
         ev._idx = i;
+        ev.layer = ev.layer == null ? '' : ev.layer;
+        ev.title = ev.title == null ? '' : ev.title;
+        ev.src = ev.src == null ? '' : ev.src;
+        ev.dst = ev.dst == null ? '' : ev.dst;
+        ev.sublayer = ev.sublayer == null ? '' : ev.sublayer;
+        ev.stage = ev.stage == null ? '' : ev.stage;
         ev.details = ev.details || {{}};
         ev.encapsulation = ev.encapsulation || [];
         ev.summary = ev.summary || '';
@@ -4807,6 +5056,14 @@ def generate_flow_html(
             prevRect.removeAttribute('stroke-width');
             prevRect.removeAttribute('opacity');
           }}
+          const prevArrow = prevGroup.querySelector('line, path');
+          if (prevArrow) {{
+            prevArrow.setAttribute('stroke-width', '1.6');
+            const defMarker = prevArrow.getAttribute('data-default-marker');
+            if (defMarker) prevArrow.setAttribute('marker-end', defMarker);
+          }}
+          const prevText = prevGroup.querySelector('text.seq-msg-text');
+          if (prevText) prevText.setAttribute("font-weight", "500");
         }}
       }}
       const nextRect = nextGroup.querySelector('rect.seq-row-bg');
@@ -4818,14 +5075,32 @@ def generate_flow_html(
         nextRect.setAttribute('stroke-width', '1.2');
         nextRect.setAttribute('opacity', '0.9');
       }}
+      const nextArrow = nextGroup.querySelector('line, path');
+      if (nextArrow) {{
+        nextArrow.setAttribute('stroke-width', '2.4');
+        nextArrow.setAttribute('marker-end', 'url(#seq-arrow-ACTIVE)');
+      }}
+      const nextText = nextGroup.querySelector('text.seq-msg-text');
+      if (nextText) nextText.setAttribute("font-weight", "600");
       return true;
+    }}
+
+    function lowerBoundIndices(arr, target) {{
+      let lo = 0;
+      let hi = arr.length;
+      while (lo < hi) {{
+        const mid = (lo + hi) >>> 1;
+        if (arr[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }}
+      return lo;
     }}
 
     function renderSequenceDiagram(scrollToSelected) {{
       const svg = document.getElementById('sequence-diagram-svg');
       if (!svg) return;
 
-      const filtered = filteredIndices.map(i => ALL_EVENTS[i]);
+      const filtered = filteredIndices;
       const overlaySummary = document.getElementById('active-overlay-summary');
       if (overlaySummary) {{
         const isAll =
@@ -4840,21 +5115,25 @@ def generate_flow_html(
           `Active Diagram Layers: ${{layerLabelStr}} (${{cntStr}})`;
       }}
 
-      let displayEvents = filtered;
+      let windowIndices = filtered;
       const isAll =
         activeFilter === 'ALL' && activeLayers.size >= ALL_LAYER_NAMES.length;
       if (seqScope === 'WINDOW') {{
         if (!isAll || filtered.length <= 500) {{
-          displayEvents = filtered;
+          windowIndices = filtered;
         }} else if (filtered.length > 150) {{
-          let focusPos = filtered.findIndex(ev => ev._idx >= currentIndex);
-          if (focusPos < 0) focusPos = filtered.length - 1;
+          let focusPos = filteredPosByIdx.get(currentIndex);
+          if (focusPos === undefined) {{
+            const lb = lowerBoundIndices(filtered, currentIndex);
+            focusPos = lb < filtered.length ? lb : filtered.length - 1;
+          }}
           const windowSize = 150;
           const maxStart = filtered.length - windowSize;
           const startPos = Math.max(0, Math.min(focusPos - Math.floor(windowSize / 3), maxStart));
-          displayEvents = filtered.slice(startPos, startPos + windowSize);
+          windowIndices = filtered.slice(startPos, startPos + windowSize);
         }}
       }}
+      const displayEvents = windowIndices.map(i => ALL_EVENTS[i]);
 
       let columns = [];
       if (seqMode === 'CANONICAL') {{
@@ -5012,9 +5291,10 @@ def generate_flow_html(
           const x1 = colX[srcCol];
           const x2 = colX[dstCol];
           const strokeColor = isErr ? '#dc2626' : getLayerStrokeColor(ev.layer);
+          const defaultMarkerId = getLayerMarkerId(ev.layer);
           const markerId = isSelected
             ? 'seq-arrow-ACTIVE'
-            : getLayerMarkerId(ev.layer);
+            : defaultMarkerId;
           const strokeWidth = isSelected ? '2.4' : '1.6';
           const relTs = Math.max(0, (ev.timestamp || 0) - BASE_TS).toFixed(3);
           const layerUpper = String(ev.layer || 'RAW').toUpperCase();
@@ -5076,7 +5356,8 @@ def generate_flow_html(
               `${{x1 + loopW}} ${{y + 8}}, ${{x1 + 4}} ${{y + 4}}`;
             out += `<path d="${{pathD}}" fill="none" ` +
               `stroke="${{strokeColor}}" stroke-width="${{strokeWidth}}"` +
-              `${{dash}} marker-end="url(#${{markerId}})" />` +
+              `${{dash}} data-default-marker="url(#${{defaultMarkerId}})" ` +
+              `marker-end="url(#${{markerId}})" />` +
               `<rect class="seq-pill-bg" x="${{labelX - 4}}" ` +
               `y="${{y - 9}}" width="${{pillW}}" height="15" rx="4" ` +
               `fill="#ffffff" stroke="${{strokeColor}}" ` +
@@ -5093,6 +5374,7 @@ def generate_flow_html(
             out += `<line x1="${{x1}}" y1="${{y + 4}}" x2="${{endX}}" ` +
               `y2="${{y + 4}}" stroke="${{strokeColor}}" ` +
               `stroke-width="${{strokeWidth}}"${{dash}} ` +
+              `data-default-marker="url(#${{defaultMarkerId}})" ` +
               `marker-end="url(#${{markerId}})" />` +
               `<circle cx="${{x1}}" cy="${{y + 4}}" r="2.5" ` +
               `fill="${{strokeColor}}" />` +
@@ -5150,8 +5432,10 @@ def generate_flow_html(
         if (activeFilter === 'DECRYPTED_WIRE') {{
           const isDecr = d.decrypted || (ev.layer === 'MATTER' && (d.evidence === 'wire' || d.evidence === 'host_hci'));
           if (!isDecr) continue;
+          if (activeLayers.size < ALL_LAYER_NAMES.length && !activeLayers.has(ev.layer)) continue;
         }} else if (activeFilter === 'ERRORS') {{
           if (!d.is_error) continue;
+          if (activeLayers.size < ALL_LAYER_NAMES.length && !activeLayers.has(ev.layer)) continue;
         }} else if (!isAllSelected && !activeLayers.has(ev.layer)) {{
           continue;
         }}
@@ -5245,7 +5529,19 @@ def generate_flow_html(
           (btnLayer === 'DECRYPTED_WIRE' && activeFilter === 'DECRYPTED_WIRE') ||
           (btnLayer === 'ERRORS' && activeFilter === 'ERRORS') ||
           (btnLayer !== 'ALL' && btnLayer !== 'DECRYPTED_WIRE' && btnLayer !== 'ERRORS' && !isAll && activeFilter !== 'DECRYPTED_WIRE' && activeFilter !== 'ERRORS' && activeLayers.has(btnLayer));
-        btn.className = isActive ? TOP_FILTER_ACTIVE : TOP_FILTER_IDLE;
+        if (btnLayer === 'ERRORS') {{
+          btn.className = isActive
+            ? 'err-filter-pill-active focus-visible:ring-2 focus-visible:ring-[var(--ring)]'
+            : (FIRST_ERROR_INDEX >= 0
+                ? 'err-filter-pill focus-visible:ring-2 focus-visible:ring-[var(--ring)]'
+                : TOP_FILTER_IDLE);
+        }} else if (btnLayer === 'DECRYPTED_WIRE') {{
+          btn.className = isActive
+            ? 'decr-filter-pill-active focus-visible:ring-2 focus-visible:ring-[var(--ring)]'
+            : 'decr-filter-pill focus-visible:ring-2 focus-visible:ring-[var(--ring)]';
+        }} else {{
+          btn.className = isActive ? TOP_FILTER_ACTIVE : TOP_FILTER_IDLE;
+        }}
       }});
 
       ALL_LAYER_NAMES.forEach(layer => {{
@@ -5307,6 +5603,8 @@ def generate_flow_html(
     }}
 
     function toggleLayerOverlay(layer) {{
+      const isSpecialFilter =
+        activeFilter === 'ERRORS' || activeFilter === 'DECRYPTED_WIRE';
       const allActive =
         activeFilter === 'ALL' && activeLayers.size >= ALL_LAYER_NAMES.length;
       if (allActive) {{
@@ -5317,25 +5615,33 @@ def generate_flow_html(
           activeLayers.delete(layer);
         }} else {{
           activeLayers = new Set(ALL_LAYER_NAMES);
-          activeFilter = 'ALL';
+          if (!isSpecialFilter) activeFilter = 'ALL';
           applyFilterChange();
           return;
         }}
       }} else {{
         activeLayers.add(layer);
       }}
-      if (activeLayers.size >= ALL_LAYER_NAMES.length) {{
-        activeFilter = 'ALL';
-      }} else if (activeLayers.size === 1) {{
-        activeFilter = Array.from(activeLayers)[0];
-      }} else {{
-        activeFilter = 'CUSTOM';
+      if (!isSpecialFilter) {{
+        if (activeLayers.size >= ALL_LAYER_NAMES.length) {{
+          activeFilter = 'ALL';
+        }} else if (activeLayers.size === 1) {{
+          activeFilter = Array.from(activeLayers)[0];
+        }} else {{
+          activeFilter = 'CUSTOM';
+        }}
       }}
       applyFilterChange();
     }}
 
     function formatDecodedPayloadHtml(decoded) {{
-      if (!decoded || typeof decoded !== 'object') return '';
+      if (decoded === null || decoded === undefined) return '';
+      if (typeof decoded !== 'object') {{
+        return `<pre class="insp-pre font-mono">${{escapeXml(String(decoded))}}</pre>`;
+      }}
+      if (Array.isArray(decoded)) {{
+        return `<pre class="insp-pre font-mono">${{escapeXml(JSON.stringify(decoded, null, 2))}}</pre>`;
+      }}
       const copy = Object.assign({{}}, decoded);
       const rawTlv = copy.tlv;
       delete copy.tlv;
@@ -5375,15 +5681,28 @@ def generate_flow_html(
       const exKey = exchangeKeyForEvent(ev);
       const peers = exKey ? (EXCHANGE_INDEX[exKey] || []) : [];
       if (peers.length > 1) {{
+        const maxPeers = 20;
+        let visiblePeers = peers;
+        if (peers.length > maxPeers) {{
+          const curPeerPos = peers.indexOf(idx);
+          const half = Math.floor(maxPeers / 2);
+          const pStart = curPeerPos >= 0
+            ? Math.max(0, Math.min(curPeerPos - half, peers.length - maxPeers))
+            : 0;
+          visiblePeers = peers.slice(pStart, pStart + maxPeers);
+        }}
         let peerHtml = `<span class="text-[11px] font-semibold text-[var(--muted-foreground)] mr-1">Exchange ${{escapeXml(exKey)}}:</span>`;
-        peers.forEach(pIdx => {{
+        visiblePeers.forEach(pIdx => {{
           const pEv = ALL_EVENTS[pIdx];
           const isCur = pIdx === idx;
           const pErr = Boolean(pEv.details && pEv.details.is_error);
           const cls = 'ex-chip' + (isCur ? ' ex-chip-active' : '') + (pErr && !isCur ? ' ex-chip-err' : '');
           const shortLbl = String(pEv.title || '').slice(0, 28);
-          peerHtml += `<button type="button" class="${{cls}}" onclick="selectFrame(${{pIdx}}, {{ scroll: true }})">#${{pIdx + 1}} ${{escapeXml(shortLbl)}}</button>`;
+          peerHtml += `<button type="button" class="${{cls}}" onclick="ensureVisibleAndSelect(${{pIdx}}, {{ scroll: true }})">#${{pIdx + 1}} ${{escapeXml(shortLbl)}}</button>`;
         }});
+        if (peers.length > maxPeers) {{
+          peerHtml += `<span class="text-[11px] text-[var(--muted-foreground)]">(+${{peers.length - maxPeers}} more)</span>`;
+        }}
         peersBox.innerHTML = peerHtml;
       }} else {{
         peersBox.innerHTML = '';
@@ -5403,14 +5722,20 @@ def generate_flow_html(
       if (d.decoded_summary) {{
         decParts.push(`<div class="insp-summary-box">${{escapeXml(String(d.decoded_summary))}}</div>`);
       }}
-      if (d.decoded_payload) {{
-        decParts.push(formatDecodedPayloadHtml(d.decoded_payload));
+      let decJson = null;
+      if (d.decoded_payload !== undefined && d.decoded_payload !== null) {{
+        const formattedDec = formatDecodedPayloadHtml(d.decoded_payload);
+        if (formattedDec) decParts.push(formattedDec);
+        decJson = JSON.stringify(d.decoded_payload);
       }}
       if (d.dmg_payload) {{
         decParts.push(`<pre class="insp-pre font-mono mt-1">${{escapeXml(String(d.dmg_payload))}}</pre>`);
       }}
-      if (d.sdk_decoded_payload) {{
-        decParts.push(`<pre class="insp-pre font-mono mt-1">${{escapeXml(JSON.stringify(d.sdk_decoded_payload, null, 2))}}</pre>`);
+      if (d.sdk_decoded_payload !== undefined && d.sdk_decoded_payload !== null) {{
+        const sdkJson = JSON.stringify(d.sdk_decoded_payload);
+        if (sdkJson !== decJson) {{
+          decParts.push(`<pre class="insp-pre font-mono mt-1">${{escapeXml(JSON.stringify(d.sdk_decoded_payload, null, 2))}}</pre>`);
+        }}
       }}
       if (decParts.length === 0) {{
         const fallback = ev.summary || '(no decoded application payload)';
@@ -5491,7 +5816,7 @@ def generate_flow_html(
 
       // Swap SVG highlight in place if already rendered; rebuild only if outside current window
       if (!updateSequenceSelectionInPlace(prevIdx, idx)) {{
-        renderSequenceDiagram(shouldScroll);
+        renderSequenceDiagram(true);
       }}
     }}
 
@@ -5522,11 +5847,34 @@ def generate_flow_html(
           selectFrame(filteredIndices[nextPos], {{ scroll: true }});
           return;
         }}
+        let pickPos = 0;
+        if (delta > 0) {{
+          const pos = lowerBoundIndices(filteredIndices, currentIndex + 1);
+          pickPos = pos < filteredIndices.length ? pos : 0;
+        }} else {{
+          const pos = lowerBoundIndices(filteredIndices, currentIndex);
+          pickPos = pos > 0 ? pos - 1 : filteredIndices.length - 1;
+        }}
+        selectFrame(filteredIndices[pickPos], {{ scroll: true }});
+        return;
       }}
       const target = currentIndex + delta;
       if (target >= 0 && target < ALL_EVENTS.length) {{
         selectFrame(target, {{ scroll: true }});
       }}
+    }}
+
+    function ensureVisibleAndSelect(idx, opts) {{
+      if (idx < 0 || idx >= ALL_EVENTS.length) return;
+      if (!filteredPosByIdx.has(idx)) {{
+        activeFilter = 'ALL';
+        activeLayers = new Set(ALL_LAYER_NAMES);
+        searchQuery = '';
+        const searchEl = document.getElementById('search-input');
+        if (searchEl) searchEl.value = '';
+        applyFilterChange();
+      }}
+      selectFrame(idx, opts);
     }}
 
     function onScrubInput(val) {{
@@ -5538,7 +5886,7 @@ def generate_flow_html(
         setLayerPreset('ALL');
       }} else if (layer === 'DECRYPTED_WIRE') {{
         activeFilter = 'DECRYPTED_WIRE';
-        activeLayers = new Set(['MATTER']);
+        activeLayers = new Set(ALL_LAYER_NAMES);
         applyFilterChange();
       }} else if (layer === 'ERRORS') {{
         activeFilter = 'ERRORS';
@@ -5559,13 +5907,13 @@ def generate_flow_html(
     function jumpToStage(value) {{
       const idx = parseInt(value, 10);
       if (!isNaN(idx)) {{
-        selectFrame(idx, {{ scroll: true }});
+        ensureVisibleAndSelect(idx, {{ scroll: true }});
       }}
     }}
 
     function jumpToFirstError() {{
       if (FIRST_ERROR_INDEX >= 0) {{
-        selectFrame(FIRST_ERROR_INDEX, {{ scroll: true }});
+        ensureVisibleAndSelect(FIRST_ERROR_INDEX, {{ scroll: true }});
       }}
     }}
 
@@ -5600,6 +5948,13 @@ def generate_flow_html(
       currentIndex = ALL_EVENTS.length > 0
         ? Math.min(INITIAL_INDEX, ALL_EVENTS.length - 1)
         : 0;
+      if (container && currentIndex > 0) {{
+        const initPos = filteredPosByIdx.get(currentIndex);
+        if (initPos !== undefined) {{
+          const viewH = container.clientHeight || 640;
+          container.scrollTop = Math.max(0, initPos * ROW_H - Math.floor(viewH / 3));
+        }}
+      }}
       renderVirtualRows(true);
       renderSequenceDiagram(true);
       if (ALL_EVENTS.length > 0) {{
@@ -5637,7 +5992,7 @@ def main(argv: Optional[List[str]] = None):
       '--pcap-dir', required=True, help='Directory containing PCAP files'
   )
   parser.add_argument(
-      '--output', required=True, help='Output path for interactive HTML studio'
+      '--output', required=True, help='Output path for interactive HTML flow viewer'
   )
   parser.add_argument(
       '--json-output',
@@ -5686,8 +6041,6 @@ def main(argv: Optional[List[str]] = None):
   pcap_events = dissect_pcap_directory(
       args.pcap_dir,
       plugins=args.plugin,
-      collapse_noise=collapse_noise,
-      include_raw_hex=args.include_raw_hex,
   )
   recorded_events = []
   if args.events_jsonl and os.path.isfile(args.events_jsonl):
@@ -5705,7 +6058,6 @@ def main(argv: Optional[List[str]] = None):
       recorded_events,
       dissectors=dissectors,
       collapse_noise=collapse_noise,
-      include_raw_hex=args.include_raw_hex,
   )
   generate_flow_html(
       merged_events,
