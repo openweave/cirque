@@ -11,12 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cross-Layer Message Flow Recorder, PCAP Dissector, and Interactive Studio.
+"""Cross-Layer Message Flow Recorder, PCAP Dissector, and Interactive Viewer.
 
 Dissects PCAP packet captures across Bluetooth (HCI UART DLT 201, LE LL DLT 256),
 Wi-Fi (Ethernet DLT 1, EAPOL, ARP, IPv4/IPv6, UDP, mDNS), and Thread
 (802.15.4, 6LoWPAN), interleaving them with recorded flow events into an
-interactive HTML5 View/Replay/Pause Studio.
+interactive HTML5 flow viewer.
 
 The core is protocol-agnostic below the application layer. Raw facts that an
 application classifier needs are kept on each event: `details['att_handle']`
@@ -62,16 +62,20 @@ details['decrypted'] = True and layer 'MATTER'.
 """
 
 import argparse
+import bisect
 import calendar
 from dataclasses import asdict, dataclass, field, replace
 import glob
+import hashlib
 import html
 import importlib.util
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
+import stat
 import struct
 import sys
 import time
@@ -79,8 +83,6 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from cirque.protocols.matter.session import (
     BTP_FLAG_BEGIN,
-    CLUSTER_NAMES,
-    COMMAND_NAMES,
     BtpReassembler,
     MatterKeyring,
     decrypt_message,
@@ -88,6 +90,13 @@ from cirque.protocols.matter.session import (
     load_matter_session_key_file,
     parse_message_header,
     parse_protocol_header,
+)
+from cirque.protocols.matter.tlv import (
+    CLUSTER_NAMES,
+    COMMAND_NAMES,
+    IM_STATUS_CODES,
+    attribute_name,
+    decode_im_message,
 )
 from cirque.pcap.summarize_pcap import read_pcap_records
 from cirque.pcap.thread_keys import derive_thread_keys, load_thread_key_file
@@ -130,8 +139,44 @@ class FlowEvent:
   channel: Optional[int] = None
   rssi: Optional[int] = None
 
-  def to_dict(self) -> Dict[str, Any]:
-    return asdict(self)
+  def to_dict(
+      self,
+      compact: bool = False,
+      include_raw_hex: bool = True,
+  ) -> Dict[str, Any]:
+    data = asdict(self)
+    if not compact and include_raw_hex:
+      return data
+    details = dict(data.get('details') or {})
+    data['details'] = details
+    # Avoid duplicating raw payload hex when an identical copy already lives
+    # in details, without discarding the only copy of decrypted BTP plaintext.
+    raw_hex = data.get('payload_hex') or ''
+    if raw_hex and raw_hex in (
+        details.get('decrypted_payload_hex'),
+        details.get('udp_payload_hex'),
+        details.get('btp_sdu_hex'),
+    ):
+      data['payload_hex'] = ''
+    if not include_raw_hex:
+      if (
+          details.get('decoded_payload')
+          or details.get('sdk_decoded_payload')
+          or details.get('decrypted')
+      ):
+        data['payload_hex'] = ''
+        if (
+            details.get('decrypted_payload_hex')
+            or details.get('decoded_payload')
+            or details.get('sdk_decoded_payload')
+        ):
+          details.pop('udp_payload_hex', None)
+      elif (
+          data.get('layer') != 'MATTER'
+          and len(data.get('payload_hex') or '') > 128
+      ):
+        data['payload_hex'] = ''
+    return data
 
 
 FlowDissector = Callable[[FlowEvent], Optional[FlowEvent]]
@@ -148,6 +193,37 @@ DEFAULT_FLOW_LAYERS: Dict[str, Dict[str, Any]] = {
 def _json_for_script(obj: Any) -> str:
   """JSON-encodes `obj` for embedding inside an HTML <script> element."""
   return json.dumps(obj).replace('<', '\\u003c')
+
+
+def _compact_json_for_script(obj: Any) -> str:
+  """Compact JSON-encodes `obj` for embedding inside an HTML <script> element."""
+  return json.dumps(obj, separators=(',', ':')).replace('<', '\\u003c')
+
+
+_COMPACT_OPTIONAL_KEYS = (
+    'summary',
+    'payload_hex',
+    'replay_mcp_call',
+    'channel',
+    'rssi',
+    'encapsulation',
+)
+
+
+def _compact_event_for_html(
+    ev: FlowEvent,
+    include_raw_hex: bool = False,
+) -> Dict[str, Any]:
+  """Serializes `ev` compactly for HTML embedding, stripping empty optionals."""
+  data = ev.to_dict(compact=True, include_raw_hex=include_raw_hex)
+  data.pop('replay_mcp_call', None)
+  for key in _COMPACT_OPTIONAL_KEYS:
+    val = data.get(key)
+    if val is None or val == '' or val == []:
+      data.pop(key, None)
+  if not data.get('details'):
+    data.pop('details', None)
+  return data
 
 
 def _format_hex_ascii_dump(data_bytes: bytes) -> str:
@@ -1469,6 +1545,79 @@ def dissect_matter_btp_events(
   return events
 
 
+def _apply_matter_app_decode(
+    proto: Dict[str, Any],
+    desc: Dict[str, Any],
+    details: Dict[str, Any],
+) -> str:
+  """Decodes IM TLV or SecureChannel StatusReport into `details`.
+
+  Returns a concise human-readable summary string, or '' if none decoded.
+  """
+  raw_app = proto.get('app_payload')
+  app_payload = (
+      bytes(raw_app) if isinstance(raw_app, (bytes, bytearray)) else b''
+  )
+
+  if desc.get('protocol') == 'IM' and app_payload:
+    im_decoded = decode_im_message(proto.get('opcode', -1), app_payload)
+    if im_decoded is not None:
+      details['decoded_payload'] = im_decoded
+      details['decoded_summary'] = im_decoded['summary']
+      if im_decoded.get('status_name') is not None:
+        details['matter_status'] = im_decoded['status_name']
+      details['is_error'] = bool(im_decoded.get('is_error', False))
+      return str(im_decoded.get('summary') or '')
+  elif (
+      desc.get('protocol') == 'SecureChannel'
+      and proto.get('opcode') == 0x40
+      and len(app_payload) >= 8
+  ):
+    general_code, sc_proto_id, proto_code = struct.unpack_from(
+        '<HIH', app_payload
+    )
+    # Matter Core Spec 4.11.1.1: kSuccess = 0x0000, kContinue = 0x000A.
+    is_err = general_code not in (0x0000, 0x000A)
+    if general_code == 0x0000:
+      sc_status = 'SUCCESS'
+    elif general_code == 0x000A:
+      sc_status = 'CONTINUE'
+    else:
+      sc_status = f'GENERAL_0x{general_code:04X}'
+    details['status_report_general_code'] = general_code
+    details['status_report_protocol_id'] = sc_proto_id
+    details['status_report_protocol_code'] = proto_code
+    details['matter_status'] = sc_status
+    details['is_error'] = is_err
+    summary_str = (
+        f'StatusReport {sc_status}'
+        f' (proto=0x{sc_proto_id:04X}:0x{proto_code:04X})'
+    )
+    details['decoded_summary'] = summary_str
+    return summary_str
+  return ''
+
+
+def _append_decoded_title(
+    base_title: str,
+    decoded_summary: str,
+    desc: Dict[str, Any],
+    details: Dict[str, Any],
+) -> str:
+  """Appends a concise decoded summary to `base_title` when it adds new info."""
+  if not decoded_summary:
+    return base_title
+  # InvokeRequest/InvokeResponse titles from describe_message() already include
+  # cluster + command names; only append summary on errors to keep them concise
+  # and backward-compatible.
+  if desc.get('commands') and not details.get('is_error'):
+    return base_title
+  combined = f'{base_title} — {decoded_summary}'
+  if len(combined) > 128:
+    return combined[:125] + '...'
+  return combined
+
+
 def _matter_btp_event(
     fname: str,
     indices: List[int],
@@ -1492,6 +1641,7 @@ def _matter_btp_event(
       btp_sdu_hex=sdu.hex(),
       lane_aliases={central: LANE_CONTROLLER, peripheral: LANE_ACCESSORY},
   )
+  decoded_summary = _apply_matter_app_decode(proto, desc, details)
   encap = [
       'BLE LL (DLT 256)' if evidence == 'wire' else 'BT HCI (DLT 201)',
       'L2CAP ATT ' + ('Write (C1)' if to_peripheral else 'Indication (C2)'),
@@ -1504,6 +1654,7 @@ def _matter_btp_event(
         matter_session_type=session.session_type,
         matter_key_direction=msg['direction'],
         matter_nonce_node_id=f'{msg["nonce_node_id"]:016X}',
+        decrypted_payload_hex=decoded['plaintext'].hex(),
     )
     encap.append(
         f'Matter {session.session_type} session S:{sid}'
@@ -1516,6 +1667,13 @@ def _matter_btp_event(
   if desc.get('protocol') == 'IM':
     encap.append('Matter Interaction Model')
   details['dedup_key'] = f'MATTER:btp:{sid}:{ctr}:{int(to_peripheral)}'
+  title = _append_decoded_title(desc['name'], decoded_summary, desc, details)
+  summary = (
+      f'{desc["name"]} E:{proto["exchange_id"]} S:{sid} M:{ctr}'
+      f' over BTP ({how})'
+  )
+  if decoded_summary:
+    summary = f'{summary} | {decoded_summary}'
   return FlowEvent(
       event_id=f'matter_btp_{fname}_{indices[-1]}_{int(ts * 1000)}',
       timestamp=ts,
@@ -1524,11 +1682,8 @@ def _matter_btp_event(
       stage=_matter_wire_stage(desc, details),
       src=src,
       dst=dst,
-      title=desc['name'],
-      summary=(
-          f'{desc["name"]} E:{proto["exchange_id"]} S:{sid} M:{ctr}'
-          f' over BTP ({how})'
-      ),
+      title=title,
+      summary=summary,
       details=details,
       encapsulation=encap,
       payload_hex=decoded['plaintext'].hex(),
@@ -1571,15 +1726,21 @@ def decrypt_matter_udp_event(
       matter_nonce_node_id=f'{msg["nonce_node_id"]:016X}',
       dedup_key=f'MATTER:{hop}:{msg["session_id"]}:{msg["message_counter"]}',
   )
+  decoded_summary = _apply_matter_app_decode(proto, desc, details)
   event.layer = 'MATTER'
   event.sublayer = _matter_sublayer(desc)
   event.stage = _matter_wire_stage(desc, details)
-  event.title = desc['name'] + (' (Thread)' if hop == 'THREAD' else '')
+  base_title = desc['name'] + (' (Thread)' if hop == 'THREAD' else '')
+  event.title = _append_decoded_title(
+      base_title, decoded_summary, desc, details
+  )
   event.summary = (
       f'{desc["name"]} E:{proto["exchange_id"]} S:{msg["session_id"]}'
       f' M:{msg["message_counter"]} {event.src} -> {event.dst} (decrypted'
       f' with {session.session_type} {msg["direction"]} key)'
   )
+  if decoded_summary:
+    event.summary = f'{event.summary} | {decoded_summary}'
   event.encapsulation.append(
       f'Matter {session.session_type} session S:{msg["session_id"]}'
       f' (AES-128-CCM {msg["direction"]}, MIC verified)'
@@ -2172,10 +2333,220 @@ def _backfill_exchange_peers(events: List[FlowEvent]) -> None:
         ev.dst = peer
 
 
-def dissect_log_file(log_path: str) -> List[FlowEvent]:
+_DMG_BLOCK_START_RE = re.compile(
+    r'^(ReadRequestMessage|ReportDataMessage|SubscribeRequestMessage|'
+    r'SubscribeResponseMessage|WriteRequestMessage|WriteResponseMessage|'
+    r'InvokeRequestMessage|InvokeResponseMessage|StatusResponseMessage|'
+    r'TimedRequestMessage)\s*='
+)
+_DMG_ENDPOINT_RE = re.compile(r'\bEndpoint(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
+_DMG_CLUSTER_RE = re.compile(r'\bCluster(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)')
+_DMG_ATTRIBUTE_RE = re.compile(
+    r'\bAttribute(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)'
+)
+_DMG_COMMAND_ID_RE = re.compile(
+    r'\bCommand(?:Id)?\s*=\s*(0x[0-9a-fA-F_]+|\d+)'
+)
+_DMG_STATUS_RE = re.compile(
+    r'\bstatus\s*=\s*(0x[0-9a-fA-F_]+|\d+)(?:\s*\(([^)]+)\))?', re.IGNORECASE
+)
+_DMG_ERR_KEYWORD_RE = re.compile(
+    r'\b(FAILURE|UNSUPPORTED_\w+|CONSTRAINT_ERROR|INVALID_\w+|TIMEOUT|'
+    r'FAILSAFE_REQUIRED|NOT_FOUND)\b'
+)
+_MAX_DMG_BLOCK_LINES = 200
+_MAX_DMG_BLOCK_BYTES = 32768
+_DMG_ATTACH_WINDOW_SEC = 2.0
+_MAX_TRACE_FILE_BYTES = 64 * 1024 * 1024
+_MAX_LOG_FILE_BYTES = 128 * 1024 * 1024
+
+
+def _is_int(val: Any) -> bool:
+  """Returns True for ints while excluding booleans."""
+  return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_safe_regular_file(
+    path: str, base_dir: Optional[str] = None
+) -> bool:
+  """Rejects symlinks, non-regular files, and paths escaping `base_dir`."""
+  if os.path.islink(path):
+    logger.warning('Skipping symlink %s', path)
+    return False
+  try:
+    st = os.lstat(path)
+  except OSError:
+    return False
+  if not stat.S_ISREG(st.st_mode):
+    logger.warning('Skipping non-regular file %s', path)
+    return False
+  if base_dir is not None:
+    real_base = os.path.realpath(base_dir)
+    real_path = os.path.realpath(path)
+    if real_path != real_base and not real_path.startswith(real_base + os.sep):
+      logger.warning('Skipping path outside base directory: %s', path)
+      return False
+  return True
+
+
+def _brace_delta(text: str) -> Tuple[int, bool]:
+  """Counts `{` minus `}` outside double-quoted string literals."""
+  opens = 0
+  closes = 0
+  in_string = False
+  escaped = False
+  for ch in text:
+    if escaped:
+      escaped = False
+      continue
+    if in_string:
+      if ch == '\\':
+        escaped = True
+      elif ch == '"':
+        in_string = False
+      continue
+    if ch == '"':
+      in_string = True
+    elif ch == '{':
+      opens += 1
+    elif ch == '}':
+      closes += 1
+  return opens - closes, opens > 0
+
+
+def _parse_hex_or_int(token: str) -> Optional[int]:
+  try:
+    cleaned = token.replace('_', '')
+    return int(cleaned, 16) if cleaned.lower().startswith('0x') else int(cleaned)
+  except ValueError:
+    return None
+
+
+def _summarize_dmg_block(
+    msg_type: str, block_text: str
+) -> Tuple[str, Optional[str], bool]:
+  """Extracts (summary, matter_status, is_error) from a pretty-printed [DMG] block."""
+  m_ep = _DMG_ENDPOINT_RE.search(block_text)
+  m_cl = _DMG_CLUSTER_RE.search(block_text)
+  m_attr = _DMG_ATTRIBUTE_RE.search(block_text)
+  m_cmd = _DMG_COMMAND_ID_RE.search(block_text)
+
+  ep_val = _parse_hex_or_int(m_ep.group(1)) if m_ep else None
+  cl_val = _parse_hex_or_int(m_cl.group(1)) if m_cl else None
+  attr_val = _parse_hex_or_int(m_attr.group(1)) if m_attr else None
+  cmd_val = _parse_hex_or_int(m_cmd.group(1)) if m_cmd else None
+
+  matter_status: Optional[str] = None
+  is_error = False
+  saw_explicit_status = False
+  for m_st in _DMG_STATUS_RE.finditer(block_text):
+    code = _parse_hex_or_int(m_st.group(1))
+    label = (m_st.group(2) or '').strip()
+    if code is None:
+      continue
+    saw_explicit_status = True
+    resolved = label or IM_STATUS_CODES.get(code, f'STATUS_0x{code:02X}')
+    if matter_status is None:
+      matter_status = resolved
+    if code != 0:
+      matter_status = resolved
+      is_error = True
+      break
+
+  if not saw_explicit_status:
+    m_err = _DMG_ERR_KEYWORD_RE.search(block_text)
+    if m_err:
+      matter_status = m_err.group(1)
+      is_error = True
+
+  parts = [msg_type]
+  if ep_val is not None:
+    parts.append(f'ep={ep_val}')
+  if cl_val is not None:
+    cl_name = CLUSTER_NAMES.get(cl_val, f'0x{cl_val:04X}')
+    if cmd_val is not None:
+      cmd_name = COMMAND_NAMES.get((cl_val, cmd_val), f'0x{cmd_val:02X}')
+      parts.append(f'{cl_name}.{cmd_name}')
+    elif attr_val is not None:
+      parts.append(f'{cl_name}.{attribute_name(cl_val, attr_val)}')
+    else:
+      parts.append(cl_name)
+  if matter_status:
+    parts.append(f'-> {matter_status}')
+  return ' '.join(parts), matter_status, is_error
+
+
+def _attach_dmg_blocks(
+    events: List[FlowEvent],
+    dmg_blocks: List[Tuple[float, str, str]],
+    node_name: str,
+) -> None:
+  """Attaches captured multi-line [DMG] blocks to the nearest matching [EM] event."""
+  indexed: Dict[Tuple[str, str], List[FlowEvent]] = {}
+  for ev in events:
+    d = ev.details
+    if (
+        d.get('chip_tag') == 'EM'
+        and d.get('node') == node_name
+        and d.get('matter_protocol') == 'IM'
+        and d.get('matter_msg_type')
+    ):
+      indexed.setdefault((node_name, d['matter_msg_type']), []).append(ev)
+
+  by_key: Dict[Tuple[str, str], Tuple[List[float], List[FlowEvent]]] = {}
+  for key, ev_list in indexed.items():
+    ev_list.sort(key=lambda e: e.timestamp)
+    by_key[key] = ([e.timestamp for e in ev_list], ev_list)
+
+  for block_ts, expected_msg_type, block_text in dmg_blocks:
+    bucket = by_key.get((node_name, expected_msg_type))
+    if not bucket:
+      continue
+    ts_list, ev_list = bucket
+    lo = bisect.bisect_left(ts_list, block_ts - _DMG_ATTACH_WINDOW_SEC)
+    hi = bisect.bisect_right(ts_list, block_ts + _DMG_ATTACH_WINDOW_SEC)
+
+    best_ev: Optional[FlowEvent] = None
+    best_key = (2, _DMG_ATTACH_WINDOW_SEC + 1.0)
+    for idx in range(lo, hi):
+      ev = ev_list[idx]
+      d = ev.details
+      if 'dmg_payload' in d:
+        continue
+      delta = abs(ev.timestamp - block_ts)
+      if delta > _DMG_ATTACH_WINDOW_SEC:
+        continue
+      direction = d.get('direction')
+      if direction == 'RX':
+        order_penalty = 0 if block_ts >= ev.timestamp - 1e-6 else 1
+      elif direction == 'TX':
+        order_penalty = 0 if block_ts <= ev.timestamp + 1e-6 else 1
+      else:
+        order_penalty = 0
+      key = (order_penalty, delta)
+      if key < best_key:
+        best_key = key
+        best_ev = ev
+    if best_ev is None:
+      continue
+    best_ev.details['dmg_payload'] = block_text
+    summary_str, matter_status, is_error = _summarize_dmg_block(
+        expected_msg_type, block_text
+    )
+    if summary_str and not best_ev.details.get('decoded_summary'):
+      best_ev.details['decoded_summary'] = summary_str
+    if matter_status and not best_ev.details.get('matter_status'):
+      best_ev.details['matter_status'] = matter_status
+    if is_error:
+      best_ev.details['is_error'] = True
+
+
+def dissect_log_file(
+    log_path: str, base_dir: Optional[str] = None
+) -> List[FlowEvent]:
   """Extracts cross-layer protocol milestones from a Cirque device .log file."""
   events: List[FlowEvent] = []
-  if not os.path.isfile(log_path):
+  if not _is_safe_regular_file(log_path, base_dir=base_dir):
     return events
 
   fname = os.path.basename(log_path)
@@ -2194,70 +2565,149 @@ def dissect_log_file(log_path: str) -> List[FlowEvent]:
     fallback_ts = time.time()
 
   otbr_base_ts = fallback_ts
+  dmg_blocks: List[Tuple[float, str, str]] = []
+  # Active DMG block:
+  # [start_ts, expected_msg_type, lines, brace_depth, saw_open, byte_count, truncated]
+  active_dmg: Optional[List[Any]] = None
+
+  def _flush_active_dmg() -> None:
+    nonlocal active_dmg
+    if active_dmg is not None:
+      text = '\n'.join(active_dmg[2])
+      if active_dmg[6]:
+        text += '\n... [truncated]'
+      dmg_blocks.append((active_dmg[0], active_dmg[1], text))
+      active_dmg = None
+
+  bytes_read = 0
   try:
     with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-      lines = f.readlines()
+      for line_no, raw_line in enumerate(f, start=1):
+        bytes_read += len(raw_line.encode('utf-8', errors='ignore'))
+        if bytes_read > _MAX_LOG_FILE_BYTES:
+          logger.warning(
+              'Log file %s exceeded %d bytes; stopping read at line %d',
+              log_path,
+              _MAX_LOG_FILE_BYTES,
+              line_no,
+          )
+          break
+        clean = _ANSI_ESCAPE_RE.sub('', raw_line).strip()
+        if not clean:
+          continue
+
+        m_helper = _HELPER_TS_RE.match(clean)
+        if m_helper:
+          dt_str, ms_str, _, _, msg = m_helper.groups()
+          try:
+            parsed_ts = (
+                float(
+                    calendar.timegm(time.strptime(dt_str, '%Y-%m-%d %H:%M:%S'))
+                )
+                + int(ms_str) / 1000.0
+            )
+            otbr_base_ts = parsed_ts
+          except ValueError:
+            parsed_ts = otbr_base_ts
+
+          if 'Will run command:' in msg:
+            events.append(
+                FlowEvent(
+                    event_id=f'log_{fname}_{line_no}_{int(parsed_ts * 1000)}',
+                    timestamp=parsed_ts,
+                    layer='THREAD' if 'otbr-agent' in msg else 'GENERAL',
+                    sublayer='PROCESS',
+                    stage='NETWORK_CONFIG',
+                    src='CirqueHelper',
+                    dst=node_name,
+                    title=f'{node_name}: Launch Daemon',
+                    summary=msg[:160],
+                    details={
+                        'log_file': fname,
+                        'line_number': line_no,
+                        'node': node_name,
+                    },
+                    encapsulation=['Container Runtime', node_name],
+                )
+            )
+          continue
+
+        m_otbr = _OTBR_LINE_RE.match(clean)
+        if m_otbr:
+          otbr_event = _dissect_otbr_log_line(
+              m_otbr, otbr_base_ts, fname, line_no, node_name
+          )
+          if otbr_event:
+            events.append(otbr_event)
+          continue
+
+        chip_line = _match_chip_line(clean, fallback_ts)
+        if chip_line:
+          if chip_line.tag == 'DMG':
+            m_start = _DMG_BLOCK_START_RE.match(chip_line.body.strip())
+            if m_start:
+              _flush_active_dmg()
+              expected_msg_type = m_start.group(1)[: -len('Message')]
+              delta, saw_open = _brace_delta(chip_line.body)
+              body_line = chip_line.body
+              line_bytes = len(body_line.encode('utf-8', errors='ignore'))
+              truncated = False
+              if line_bytes > _MAX_DMG_BLOCK_BYTES:
+                body_line = body_line[:_MAX_DMG_BLOCK_BYTES]
+                line_bytes = _MAX_DMG_BLOCK_BYTES
+                truncated = True
+              active_dmg = [
+                  chip_line.timestamp,
+                  expected_msg_type,
+                  [body_line],
+                  delta,
+                  saw_open,
+                  line_bytes,
+                  truncated,
+              ]
+              if active_dmg[4] and active_dmg[3] <= 0:
+                _flush_active_dmg()
+              continue
+            if active_dmg is not None:
+              if (
+                  _DMG_COMMAND_RE.search(chip_line.body)
+                  or abs(chip_line.timestamp - active_dmg[0])
+                  > _DMG_ATTACH_WINDOW_SEC
+              ):
+                _flush_active_dmg()
+              else:
+                delta, saw_open = _brace_delta(chip_line.body)
+                if not active_dmg[6]:
+                  line_bytes = (
+                      len(chip_line.body.encode('utf-8', errors='ignore')) + 1
+                  )
+                  if active_dmg[5] + line_bytes > _MAX_DMG_BLOCK_BYTES:
+                    active_dmg[6] = True
+                  else:
+                    active_dmg[2].append(chip_line.body)
+                    active_dmg[5] += line_bytes
+                if saw_open:
+                  active_dmg[4] = True
+                active_dmg[3] += delta
+                if (
+                    (active_dmg[4] and active_dmg[3] <= 0)
+                    or len(active_dmg[2]) >= _MAX_DMG_BLOCK_LINES
+                ):
+                  _flush_active_dmg()
+                continue
+          chip_event = _dissect_chip_log_line(
+              chip_line, fname, line_no, node_name
+          )
+          if chip_event:
+            events.append(chip_event)
   except OSError as exc:
     logger.warning('Failed reading log file %s: %s', log_path, exc)
     return events
 
-  for line_no, raw_line in enumerate(lines, start=1):
-    clean = _ANSI_ESCAPE_RE.sub('', raw_line).strip()
-    if not clean:
-      continue
-
-    m_helper = _HELPER_TS_RE.match(clean)
-    if m_helper:
-      dt_str, ms_str, _, _, msg = m_helper.groups()
-      try:
-        parsed_ts = (
-            float(calendar.timegm(time.strptime(dt_str, '%Y-%m-%d %H:%M:%S')))
-            + int(ms_str) / 1000.0
-        )
-        otbr_base_ts = parsed_ts
-      except ValueError:
-        parsed_ts = otbr_base_ts
-
-      if 'Will run command:' in msg:
-        events.append(
-            FlowEvent(
-                event_id=f'log_{fname}_{line_no}_{int(parsed_ts * 1000)}',
-                timestamp=parsed_ts,
-                layer='THREAD' if 'otbr-agent' in msg else 'GENERAL',
-                sublayer='PROCESS',
-                stage='NETWORK_CONFIG',
-                src='CirqueHelper',
-                dst=node_name,
-                title=f'{node_name}: Launch Daemon',
-                summary=msg[:160],
-                details={
-                    'log_file': fname,
-                    'line_number': line_no,
-                    'node': node_name,
-                },
-                encapsulation=['Container Runtime', node_name],
-            )
-        )
-      continue
-
-    m_otbr = _OTBR_LINE_RE.match(clean)
-    if m_otbr:
-      otbr_event = _dissect_otbr_log_line(
-          m_otbr, otbr_base_ts, fname, line_no, node_name
-      )
-      if otbr_event:
-        events.append(otbr_event)
-      continue
-
-    chip_line = _match_chip_line(clean, fallback_ts)
-    if chip_line:
-      chip_event = _dissect_chip_log_line(
-          chip_line, fname, line_no, node_name
-      )
-      if chip_event:
-        events.append(chip_event)
-
+  _flush_active_dmg()
   _backfill_exchange_peers(events)
+  if dmg_blocks:
+    _attach_dmg_blocks(events, dmg_blocks, node_name)
   return events
 
 
@@ -2271,7 +2721,7 @@ def dissect_log_directory(log_dir: str) -> List[FlowEvent]:
   if not os.path.isdir(log_dir):
     return events
   for log_path in list_log_files(log_dir):
-    events.extend(dissect_log_file(log_path))
+    events.extend(dissect_log_file(log_path, base_dir=log_dir))
   return events
 
 
@@ -2289,11 +2739,437 @@ def list_log_files(log_dir: str) -> List[str]:
   ]
 
 
+def _parse_int_prefix(value: Any) -> Optional[int]:
+  """Parses an integer or leading digits (e.g. '5440r' -> 5440)."""
+  if isinstance(value, bool):
+    return None
+  if isinstance(value, int):
+    return value
+  if isinstance(value, str):
+    m = re.match(r'\s*(\d+)', value)
+    if m:
+      return int(m.group(1))
+  return None
+
+
+def _normalize_trace_ts(
+    obj: Dict[str, Any],
+    fallback_ts: float,
+    monotonic_anchor: Optional[List[Optional[float]]] = None,
+    base_epoch: Optional[float] = None,
+) -> float:
+  """Extracts a float timestamp in seconds from an SDK JSON trace record."""
+  for key in ('timestamp', 'ts', 'time_s', 'time_ms', 'time_us', 'time_ns'):
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+      continue
+    fval = float(val)
+    if not math.isfinite(fval):
+      continue
+    if key == 'time_ns' or fval > 1e17:
+      ts_sec = fval / 1e9
+    elif key == 'time_us' or fval > 1e14:
+      ts_sec = fval / 1e6
+    elif key == 'time_ms' or fval > 1e11:
+      ts_sec = fval / 1e3
+    else:
+      ts_sec = fval
+    if abs(ts_sec) < 1e8:
+      anchor_base = base_epoch if base_epoch is not None else fallback_ts
+      if monotonic_anchor is not None:
+        if monotonic_anchor[0] is None:
+          monotonic_anchor[0] = ts_sec
+        return anchor_base + (ts_sec - monotonic_anchor[0])
+      return anchor_base + ts_sec
+    return ts_sec
+  return fallback_ts
+
+
+def _summarize_sdk_decoded(
+    decoded: Any, proto_name: str, opcode: Any
+) -> Tuple[str, Optional[str], bool]:
+  """Builds a concise single-line summary and error flag from SDK decoded JSON."""
+  is_error = False
+  matter_status: Optional[str] = None
+  if isinstance(decoded, dict):
+    # Check common status fields recursively (bounded depth).
+    def _find_status(node: Any, depth: int = 0) -> None:
+      nonlocal is_error, matter_status
+      if depth > 6:
+        return
+      if isinstance(node, dict):
+        for k, v in node.items():
+          kl = str(k).lower()
+          if kl in ('status', 'statuscode', 'status_code', 'imstatus'):
+            if _is_int(v):
+              sname = IM_STATUS_CODES.get(v, f'STATUS_0x{v:02X}')
+              if matter_status is None or v != 0:
+                matter_status = sname
+              if v != 0:
+                is_error = True
+            elif isinstance(v, str) and v.upper() not in (
+                'SUCCESS',
+                'OK',
+                '0',
+                '0X00',
+            ):
+              matter_status = v
+              is_error = True
+          else:
+            _find_status(v, depth + 1)
+      elif isinstance(node, list):
+        for item in node[:16]:
+          _find_status(item, depth + 1)
+
+    _find_status(decoded)
+    msg_type = decoded.get('messageType') or decoded.get('type') or ''
+    summary = str(msg_type or f'{proto_name}:{opcode}')
+    if matter_status:
+      summary = f'{summary} -> {matter_status}'
+    return summary, matter_status, is_error
+  if isinstance(decoded, str):
+    first_line = decoded.strip().splitlines()[0][:100] if decoded.strip() else ''
+    return first_line or f'{proto_name}:{opcode}', None, False
+  return f'{proto_name}:{opcode}', None, False
+
+
+def _load_json_trace_records(
+    path: str, base_dir: Optional[str] = None
+) -> List[Dict[str, Any]]:
+  """Reads JSONL (or JSON array) trace records from `path` safely."""
+  records: List[Dict[str, Any]] = []
+  if not _is_safe_regular_file(path, base_dir=base_dir):
+    return records
+  try:
+    st = os.lstat(path)
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+      first_chunk = f.read(1024)
+      stripped_head = first_chunk.lstrip()
+      if not stripped_head:
+        return records
+      if stripped_head.startswith('['):
+        if st.st_size > _MAX_TRACE_FILE_BYTES:
+          logger.warning(
+              'JSON array trace %s exceeds %d bytes; skipping',
+              path,
+              _MAX_TRACE_FILE_BYTES,
+          )
+          return records
+        f.seek(0)
+        try:
+          arr = json.loads(
+              f.read(_MAX_TRACE_FILE_BYTES + 1), parse_constant=lambda _: None
+          )
+          if isinstance(arr, list):
+            return [item for item in arr if isinstance(item, dict)]
+        except json.JSONDecodeError:
+          return records
+        return records
+
+      f.seek(0)
+      bytes_read = 0
+      for line in f:
+        bytes_read += len(line.encode('utf-8', errors='ignore'))
+        if bytes_read > _MAX_TRACE_FILE_BYTES:
+          logger.warning(
+              'JSONL trace %s exceeded %d bytes; stopping read',
+              path,
+              _MAX_TRACE_FILE_BYTES,
+          )
+          break
+        line = line.strip()
+        if not line:
+          continue
+        try:
+          obj = json.loads(line, parse_constant=lambda _: None)
+        except json.JSONDecodeError:
+          continue
+        if isinstance(obj, dict):
+          records.append(obj)
+  except OSError as exc:
+    logger.warning('Failed reading JSON trace %s: %s', path, exc)
+    return records
+  return records
+
+
+def dissect_json_trace_directory(
+    pcap_dir: str,
+    existing_events: Optional[List[FlowEvent]] = None,
+) -> List[FlowEvent]:
+  """Ingests Matter SDK src/tracing/json (*trace*.json / *trace*.jsonl) files.
+
+  When `existing_events` is provided, trace records matching an existing [EM]
+  or wire event by (exchange_id, message_counter) attach
+  `details['sdk_decoded_payload']` (and `decoded_summary` if unset) in place.
+  Unmatched records are returned as new FlowEvents.
+  """
+  if not os.path.isdir(pcap_dir):
+    return []
+  candidates = sorted(
+      set(glob.glob(os.path.join(pcap_dir, '*trace*.json')))
+      | set(glob.glob(os.path.join(pcap_dir, '*trace*.jsonl')))
+  )
+  trace_files = [
+      p for p in candidates if os.path.basename(p) != 'cirque_flow_trace.json'
+  ]
+  if not trace_files:
+    return []
+
+  # Build lookup index over existing events by (exchange_id, message_counter).
+  by_exch_ctr: Dict[Tuple[int, int], List[FlowEvent]] = {}
+  epoch_timestamps: List[float] = []
+  for ev in existing_events or []:
+    if isinstance(ev.timestamp, (int, float)) and ev.timestamp >= 1e8:
+      epoch_timestamps.append(float(ev.timestamp))
+    d = ev.details or {}
+    exch = _parse_int_prefix(
+        d.get('matter_exchange_id')
+        if d.get('matter_exchange_id') is not None
+        else d.get('exchange_id')
+    )
+    ctr = _parse_int_prefix(
+        d.get('matter_message_counter')
+        if d.get('matter_message_counter') is not None
+        else d.get('message_counter')
+    )
+    if exch is not None and ctr is not None:
+      by_exch_ctr.setdefault((exch, ctr), []).append(ev)
+  base_epoch = min(epoch_timestamps) if epoch_timestamps else None
+
+  unmatched_events: List[FlowEvent] = []
+  for path in trace_files:
+    fname = os.path.basename(path)
+    try:
+      fallback_ts = float(os.path.getmtime(path))
+    except OSError:
+      fallback_ts = time.time()
+    records = _load_json_trace_records(path, base_dir=pcap_dir)
+    monotonic_anchor: List[Optional[float]] = [None]
+    for idx, obj in enumerate(records):
+      ev_name = obj.get('event')
+      if ev_name not in ('MessageSend', 'MessageReceived'):
+        continue
+      direction = 'TX' if ev_name == 'MessageSend' else 'RX'
+      raw_pkt_hdr = obj.get('packetHeader')
+      pkt_hdr = raw_pkt_hdr if isinstance(raw_pkt_hdr, dict) else {}
+      raw_pl_hdr = obj.get('payloadHeader')
+      pl_hdr = raw_pl_hdr if isinstance(raw_pl_hdr, dict) else {}
+      pl_obj = obj.get('payload')
+      decoded = (
+          pl_obj.get('decoded')
+          if isinstance(pl_obj, dict) and 'decoded' in pl_obj
+          else obj.get('decoded')
+      )
+      exch_id = _parse_int_prefix(pl_hdr.get('exchangeId'))
+      raw_msg_ctr = (
+          pkt_hdr.get('msgCounter')
+          if pkt_hdr.get('msgCounter') is not None
+          else pkt_hdr.get('messageCounter')
+      )
+      msg_ctr = _parse_int_prefix(raw_msg_ctr)
+      proto_id = _parse_int_prefix(pl_hdr.get('protocolId'))
+      raw_opcode = (
+          pl_hdr.get('messageType')
+          if pl_hdr.get('messageType') is not None
+          else pl_hdr.get('protocolOpcode')
+      )
+      opcode = _parse_int_prefix(raw_opcode)
+      proto_name = (
+          'IM'
+          if proto_id == 1
+          else ('SecureChannel' if proto_id == 0 else f'0x{proto_id or 0:04X}')
+      )
+      summary_str, matter_status, is_err = _summarize_sdk_decoded(
+          decoded, proto_name, opcode if opcode is not None else ''
+      )
+
+      matched = (
+          by_exch_ctr.get((exch_id, msg_ctr))
+          if exch_id is not None and msg_ctr is not None
+          else None
+      )
+      if matched:
+        for ev in matched:
+          if decoded is not None:
+            ev.details['sdk_decoded_payload'] = decoded
+          if summary_str and not ev.details.get('decoded_summary'):
+            ev.details['decoded_summary'] = summary_str
+          if matter_status and not ev.details.get('matter_status'):
+            ev.details['matter_status'] = matter_status
+          if is_err:
+            ev.details['is_error'] = True
+        continue
+
+      ts = _normalize_trace_ts(
+          obj,
+          fallback_ts,
+          monotonic_anchor=monotonic_anchor,
+          base_epoch=base_epoch,
+      )
+      node = str(obj.get('node') or _infer_node_name_from_log(fname))
+      raw_peer = (
+          pkt_hdr.get('destinationNodeId')
+          if direction == 'TX'
+          else pkt_hdr.get('sourceNodeId')
+      )
+      peer = str(raw_peer) if raw_peer is not None else 'Peer'
+      details: Dict[str, Any] = {
+          'trace_file': fname,
+          'trace_index': idx,
+          'trace_event': ev_name,
+          'direction': direction,
+          'evidence': 'sdk_trace',
+          'node': node,
+      }
+      sess_id = _parse_int_prefix(pkt_hdr.get('sessionId'))
+      if sess_id is not None:
+        details['session_id'] = sess_id
+        details['matter_session_id'] = sess_id
+      if exch_id is not None:
+        details['matter_exchange_id'] = exch_id
+      if msg_ctr is not None:
+        details['matter_message_counter'] = msg_ctr
+      if proto_id is not None:
+        details['matter_protocol_id'] = proto_id
+      if opcode is not None:
+        details['matter_opcode'] = opcode
+      if (
+          msg_ctr is not None
+          and exch_id is not None
+          and proto_id is not None
+          and opcode is not None
+      ):
+        details['matter_msg_key'] = matter_message_key(
+            msg_ctr, exch_id, proto_id, opcode
+        )
+      if decoded is not None:
+        details['sdk_decoded_payload'] = decoded
+      if summary_str:
+        details['decoded_summary'] = summary_str
+      if matter_status:
+        details['matter_status'] = matter_status
+      if is_err:
+        details['is_error'] = True
+
+      unmatched_events.append(
+          FlowEvent(
+              event_id=f'sdk_trace_{fname}_{idx}_{int(ts * 1000)}',
+              timestamp=ts,
+              layer='MATTER',
+              sublayer=proto_name,
+              stage='CLUSTER_CONTROL' if proto_id == 1 else 'NETWORK_CONFIG',
+              src=node if direction == 'TX' else peer,
+              dst=peer if direction == 'TX' else node,
+              title=f'{summary_str} ({direction})',
+              summary=f'SDK Trace {ev_name} {summary_str}',
+              details=details,
+              encapsulation=['Matter SDK Trace', proto_name],
+          )
+      )
+  return unmatched_events
+
+
+_BLE_NOISE_PDU_TYPES = frozenset({
+    'ADV_IND',
+    'ADV_NONCONN_IND',
+    'SCAN_REQ',
+    'SCAN_RSP',
+})
+
+
+def _is_empty_ble_ll_data_pdu(payload_hex: str) -> bool:
+  """Returns True when `payload_hex` is an empty/poll BLE LL Data PDU."""
+  if not payload_hex:
+    return True
+  try:
+    raw = bytes.fromhex(payload_hex)
+  except ValueError:
+    return False
+  return len(raw) <= 2 or raw[1] == 0
+
+
+def _noise_collapse_key(ev: FlowEvent) -> Optional[Tuple[Any, ...]]:
+  """Returns a grouping key for collapsible low-value noise frames, else None."""
+  d = ev.details or {}
+  if ev.layer == 'BT':
+    pdu_type = d.get('pdu_type')
+    if pdu_type in _BLE_NOISE_PDU_TYPES:
+      base_title = re.sub(r'\s+\(x\d+\)$', '', ev.title)
+      ad_uuids = tuple(d.get('ad_service_uuids') or ())
+      payload_digest = (
+          hashlib.sha256(
+              (ev.payload_hex or '').encode('ascii', 'ignore')
+          ).hexdigest()[:16]
+          if ad_uuids
+          else ''
+      )
+      return (
+          'BLE_ADV',
+          pdu_type,
+          ev.src,
+          ev.dst,
+          ad_uuids,
+          payload_digest,
+          base_title,
+      )
+    if ev.sublayer == 'LL_DATA' and _is_empty_ble_ll_data_pdu(ev.payload_hex):
+      return ('BLE_LL_EMPTY', d.get('access_address', ''), ev.src, ev.dst)
+  elif ev.layer == 'WIFI':
+    if ev.sublayer == 'Beacon' or 'beacon' in ev.title.lower():
+      base_title = re.sub(r'\s+\(x\d+\)$', '', ev.title)
+      return ('WIFI_BEACON', ev.src, ev.dst, base_title)
+  return None
+
+
+def _collapse_noise_events(events: List[FlowEvent]) -> List[FlowEvent]:
+  """Collapses consecutive identical BLE ADV/SCAN/empty-LL & Wi-Fi beacons."""
+  if len(events) < 2:
+    return events
+  out: List[FlowEvent] = []
+  idx = 0
+  n = len(events)
+  while idx < n:
+    first = events[idx]
+    key = _noise_collapse_key(first)
+    if key is None:
+      out.append(first)
+      idx += 1
+      continue
+    end = idx + 1
+    while end < n and _noise_collapse_key(events[end]) == key:
+      end += 1
+    run_len = end - idx
+    if run_len == 1:
+      out.append(first)
+    else:
+      total_count = sum(
+          int(ev.details.get('collapsed_count', 1)) for ev in events[idx:end]
+      )
+      first_ts = events[idx].details.get('first_timestamp', first.timestamp)
+      last_ts = events[end - 1].details.get(
+          'last_timestamp', events[end - 1].timestamp
+      )
+      base_title = re.sub(r'\s+\(x\d+\)$', '', first.title)
+      new_details = dict(first.details)
+      new_details['collapsed_count'] = total_count
+      new_details['first_timestamp'] = first_ts
+      new_details['last_timestamp'] = last_ts
+      out.append(
+          replace(
+              first,
+              title=f'{base_title} (x{total_count})',
+              details=new_details,
+          )
+      )
+    idx = end
+  return out
+
+
 def dissect_pcap_directory(
     pcap_dir: str,
     plugins: Optional[List[Any]] = None,
 ) -> List[FlowEvent]:
-  """Parses and dissects all PCAP and container .log files in `pcap_dir` into FlowEvents."""
+  """Parses and dissects all PCAP, .log, and SDK JSON trace files in `pcap_dir`."""
   events: List[FlowEvent] = []
   if not os.path.isdir(pcap_dir):
     return events
@@ -2382,6 +3258,9 @@ def dissect_pcap_directory(
   else:
     events.extend(dissect_log_directory(pcap_dir))
 
+  # Ingest Matter SDK src/tracing/json traces, correlating with existing events.
+  events.extend(dissect_json_trace_directory(pcap_dir, existing_events=events))
+
   return events
 
 
@@ -2409,6 +3288,7 @@ def merge_and_sort_flow_events(
     pcap_events: List[FlowEvent],
     recorded_events: List[Dict[str, Any]],
     dissectors: Optional[Dict[str, FlowDissector]] = None,
+    collapse_noise: bool = True,
 ) -> List[FlowEvent]:
   """Merges PCAP and recorded events, then runs pluggable dissectors.
 
@@ -2455,6 +3335,8 @@ def merge_and_sort_flow_events(
   _stage_connect_network_by_added_network(combined)
   combined = _dedup_flow_events(combined)
   _join_message_events(combined)
+  if collapse_noise:
+    combined = _collapse_noise_events(combined)
   return combined
 
 
@@ -2620,7 +3502,7 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
   ctrl_peers = set()
   dev_peers = set()
   for ev in events:
-    details = ev.details
+    details = ev.details or {}
     for name, lane in (details.get('lane_aliases') or {}).items():
       forced[_lane_alias_key(name)] = int(lane)
     if details.get('chip_tag') != 'EM' or 'node' not in details:
@@ -2641,13 +3523,14 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
   # controller; the last hop of a message it received ends there.
   hops: Dict[str, List[FlowEvent]] = {}
   for ev in events:
-    key = ev.details.get('matter_msg_key')
-    if 'pcap_file' in ev.details and key:
+    details = ev.details or {}
+    key = details.get('matter_msg_key')
+    if 'pcap_file' in details and key:
       hops.setdefault(key, []).append(ev)
   controller_ips = set()
   far_ends = set()
   for key, key_hops in hops.items():
-    first, last = key_hops[0].details, key_hops[-1].details
+    first, last = key_hops[0].details or {}, key_hops[-1].details or {}
     src = first.get('src_ip') or first.get('src_ip6')
     dst = last.get('dst_ip') or last.get('dst_ip6')
     if key in ctrl_keys['TX'] and src:
@@ -2662,7 +3545,7 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
   # that runs EAPOL with the most distinct peers.
   eapol_peers: Dict[str, set] = {}
   for ev in events:
-    d = ev.details
+    d = ev.details or {}
     src_ip = d.get('src_ip') or d.get('src_ip6')
     src_mac, dst_mac = d.get('src_mac'), d.get('dst_mac')
     if src_ip and src_mac and src_ip != '0.0.0.0':
@@ -2701,7 +3584,7 @@ def infer_lane_aliases(events: List[FlowEvent]) -> Dict[str, int]:
 
 
 # -----------------------------------------------------------------------------
-# Interactive HTML5 View / Replay / Pause Studio Generator
+# Interactive HTML5 Flow Viewer Generator
 # -----------------------------------------------------------------------------
 
 
@@ -2976,34 +3859,37 @@ def _layer_badge_css(colors) -> str:
 def generate_flow_html(
     events: List[FlowEvent],
     output_path: str,
-    title: str = 'Cirque Cross-Layer Flow Studio',
+    title: str = 'Cirque Cross-Layer Flow',
     layers: Optional[Dict[str, Dict[str, Any]]] = None,
+    include_raw_hex: bool = False,
 ) -> str:
-  """Generates a self-contained interactive HTML5 Studio with Play/Pause/Scrub.
+  """Generates a compact, self-contained, offline interactive HTML flow viewer.
 
   Layer filter pills, counts and badge colors are derived from the layers
   present in `events` plus the display metadata in DEFAULT_FLOW_LAYERS and
   `layers` (see the module docstring).
 
-  Meets all ui_taste_auditor.py craft invariants:
+  Meets all craft invariants:
     - No external scripts or stylesheets (all CSS is inline)
     - 3-tier semantic token variables (var(--card), var(--background), etc.)
-    - No local :root color overrides
-    - No gradient headline text or uncalibrated purple/violet accents
-    - Max card nesting <= 2
-    - Semantic headings <h1>-<h4>
-    - Tabular numbers on quantitative metrics
-    - Native <button type="button"> with focus-visible:ring-2
-    - Action-oriented button labels
+    - Compact serialized JSON with optional raw hex omission
+    - Virtualized fixed-height event list with scroll preservation
+    - Error-first banner, filter, and decoded-payload-first inspector
   """
-  events_data = [ev.to_dict() for ev in events]
-  json_events_embedded = _json_for_script(events_data)
+  events_data = [
+      _compact_event_for_html(ev, include_raw_hex=include_raw_hex)
+      for ev in events
+  ]
+  json_events_embedded = _compact_json_for_script(events_data)
 
   # Calculate metrics for scorecard
   total_events = len(events)
   layer_counts: Dict[str, int] = {}
+  error_count = 0
   for ev in events:
     layer_counts[ev.layer] = layer_counts.get(ev.layer, 0) + 1
+    if (ev.details or {}).get('is_error'):
+      error_count += 1
 
   layer_meta: Dict[str, Dict[str, Any]] = dict(DEFAULT_FLOW_LAYERS)
   layer_meta.update(layers or {})
@@ -3033,7 +3919,7 @@ def generate_flow_html(
     layer_filter_buttons += f"""
           <button type="button" id="filter-btn-{esc_name}"
             onclick="setLayerFilter({js_name}, event)"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
+            class="px-2 py-0.5 rounded-md text-xs font-medium border
               border-[var(--border)] bg-[var(--background)]
               text-[var(--foreground)] hover:bg-[var(--secondary)]
               focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
@@ -3042,7 +3928,7 @@ def generate_flow_html(
     overlay_toggle_pills += f"""
           <button type="button" id="overlay-toggle-{esc_name}"
             onclick="toggleLayerOverlay({js_name})"
-            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md
+            class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md
               text-xs font-medium border border-[var(--primary)]
               bg-[var(--secondary)] text-[var(--foreground)]
               hover:bg-[var(--accent)] focus-visible:ring-2
@@ -3059,21 +3945,55 @@ def generate_flow_html(
   decrypted_wire_count = sum(
       1
       for ev in events
-      if ev.details.get('decrypted')
+      if (ev.details or {}).get('decrypted')
       or (
           ev.layer == 'MATTER'
-          and ev.details.get('evidence') in ('wire', 'host_hci')
+          and (ev.details or {}).get('evidence') in ('wire', 'host_hci')
       )
   )
   if decrypted_wire_count > 0:
     layer_filter_buttons += f"""
           <button type="button" id="filter-btn-DECRYPTED_WIRE"
             onclick="setLayerFilter('DECRYPTED_WIRE', event)"
-            class="px-2.5 py-1 rounded-md text-xs font-semibold border
-              border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
+            class="decr-filter-pill focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
             Decrypted Wire ({decrypted_wire_count})
           </button>"""
+  err_btn_cls = (
+      'err-filter-pill' if error_count > 0 else
+      'px-2 py-0.5 rounded-md text-xs font-medium border '
+      'border-[var(--border)] bg-[var(--background)] '
+      'text-[var(--muted-foreground)] hover:bg-[var(--secondary)] '
+      'focus-visible:ring-2 focus-visible:ring-[var(--ring)]'
+  )
+  layer_filter_buttons += f"""
+          <button type="button" id="filter-btn-ERRORS"
+            onclick="setLayerFilter('ERRORS', event)"
+            class="{err_btn_cls}">
+            Errors ({error_count})
+          </button>"""
+
+  error_banner_html = ''
+  if error_count > 0:
+    error_banner_html = f"""
+    <div id="error-summary-banner" class="error-banner">
+      <div class="flex items-center gap-2">
+        <span class="err-badge">ERROR</span>
+        <span class="text-xs font-semibold">{error_count} error event(s) detected in capture</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button type="button" id="btn-jump-first-error"
+          onclick="jumpToFirstError()"
+          class="err-jump-btn focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
+          Jump to first error
+        </button>
+        <button type="button"
+          onclick="setLayerFilter('ERRORS', event)"
+          class="err-jump-btn focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
+          Filter errors
+        </button>
+      </div>
+    </div>"""
+
   layer_colors = {}
   for name in shown_layers:
     color = str(layer_meta.get(name, {}).get('color', 'slate'))
@@ -3102,8 +4022,9 @@ def generate_flow_html(
   )
 
   duration_sec = 0.0
-  if events:
-    duration_sec = max(0.0, events[-1].timestamp - events[0].timestamp)
+  valid_ts = [ev.timestamp for ev in events if ev.timestamp is not None]
+  if len(valid_ts) >= 2:
+    duration_sec = max(0.0, valid_ts[-1] - valid_ts[0])
 
   html_content = f"""<!DOCTYPE html>
 <html lang="en">
@@ -3151,6 +4072,9 @@ def generate_flow_html(
       fill: var(--card, #ffffff);
       stroke: var(--border, #cbd5e1);
     }}
+    .seq-row-bg {{
+      fill: transparent;
+    }}
     .seq-row-selected {{
       fill: var(--secondary, #e0f2fe);
       stroke: var(--primary, #0284c7);
@@ -3161,95 +4085,333 @@ def generate_flow_html(
     .seq-ts-text {{
       fill: var(--muted-foreground, #475569);
     }}
+    .loading-banner {{
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--secondary);
+      color: var(--foreground);
+      font-size: 12px;
+      font-weight: 500;
+    }}
+    .error-banner {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(220, 38, 38, 0.45);
+      background: rgba(239, 68, 68, 0.08);
+      color: #991b1b;
+    }}
+    .err-badge {{
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(220, 38, 38, 0.16);
+      color: #b91c1c;
+      border: 1px solid rgba(220, 38, 38, 0.4);
+      white-space: nowrap;
+    }}
+    .ok-badge {{
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      background: rgba(16, 185, 129, 0.14);
+      color: #047857;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      white-space: nowrap;
+    }}
+    .err-filter-pill {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid rgba(220, 38, 38, 0.5);
+      background: rgba(239, 68, 68, 0.1);
+      color: #991b1b;
+    }}
+    .err-filter-pill:hover {{
+      background: rgba(239, 68, 68, 0.2);
+    }}
+    .err-filter-pill-active {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid #dc2626;
+      background: #dc2626;
+      color: #ffffff;
+    }}
+    .decr-filter-pill {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      background: rgba(245, 158, 11, 0.1);
+      color: #92400e;
+    }}
+    .decr-filter-pill:hover {{
+      background: rgba(245, 158, 11, 0.2);
+    }}
+    .decr-filter-pill-active {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid #d97706;
+      background: #d97706;
+      color: #ffffff;
+    }}
+    .err-jump-btn {{
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid rgba(220, 38, 38, 0.5);
+      background: var(--card, #ffffff);
+      color: #991b1b;
+    }}
+    .err-jump-btn:hover {{
+      background: rgba(239, 68, 68, 0.12);
+    }}
+    .overlay-details {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--background);
+      padding: 4px 10px;
+    }}
+    .overlay-details summary {{
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted-foreground);
+      user-select: none;
+      padding: 2px 0;
+    }}
+    .vlist-viewport {{
+      position: relative;
+      flex: 1 1 0%;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }}
+    .vlist-spacer {{
+      position: relative;
+      width: 100%;
+    }}
+    .vrow {{
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 30px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 8px;
+      border-bottom: 1px solid var(--border);
+      border-left: 3px solid transparent;
+      cursor: pointer;
+      font-size: 11px;
+      white-space: nowrap;
+      overflow: hidden;
+      color: var(--foreground);
+      background: var(--card);
+    }}
+    .vrow:hover {{
+      background: var(--secondary);
+    }}
+    .vrow-selected {{
+      background: var(--secondary, #e0f2fe);
+      border-left-color: var(--primary);
+      font-weight: 600;
+    }}
+    .vrow-error {{
+      background: rgba(239, 68, 68, 0.06);
+      border-left-color: #dc2626;
+    }}
+    .vrow-error.vrow-selected {{
+      background: rgba(239, 68, 68, 0.14);
+      border-left-color: #b91c1c;
+    }}
+    .vrow-ts {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      color: var(--muted-foreground);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+      width: 54px;
+    }}
+    .vrow-title {{
+      flex: 1 1 auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--foreground);
+    }}
+    .vrow-dec {{
+      color: var(--muted-foreground);
+      font-weight: 400;
+      margin-left: 4px;
+    }}
+    .vrow-route {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      color: var(--muted-foreground);
+      max-width: 145px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 0;
+    }}
+    .vrow-sub {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 9px;
+      color: var(--muted-foreground);
+      flex-shrink: 0;
+    }}
+    .insp-section {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--background);
+      padding: 6px 10px;
+    }}
+    .insp-section > summary {{
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted-foreground);
+      user-select: none;
+    }}
+    .insp-body {{
+      margin-top: 8px;
+    }}
+    .insp-pre {{
+      padding: 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-size: 11px;
+      line-height: 1.45;
+      overflow-x: auto;
+      color: var(--foreground);
+      max-height: 240px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }}
+    .insp-summary-box {{
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--foreground);
+      margin-bottom: 6px;
+    }}
+    .ex-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      margin-bottom: 6px;
+    }}
+    .ex-chip {{
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--foreground);
+    }}
+    .ex-chip:hover {{
+      background: var(--secondary);
+    }}
+    .ex-chip-active {{
+      border-color: var(--primary);
+      background: var(--primary);
+      color: var(--primary-foreground);
+      font-weight: 600;
+    }}
+    .ex-chip-err {{
+      border-color: rgba(220, 38, 38, 0.55);
+      color: #b91c1c;
+    }}
+    .tlv-details {{
+      margin-top: 6px;
+      font-size: 11px;
+    }}
+    .tlv-details summary {{
+      cursor: pointer;
+      color: var(--muted-foreground);
+      font-weight: 500;
+    }}
   </style>
 </head>
-<body class="bg-[var(--background)] text-[var(--foreground)] min-h-screen p-4 sm:p-6 antialiased">
-  <div class="max-w-7xl mx-auto space-y-6">
+<body class="bg-[var(--background)] text-[var(--foreground)] min-h-screen p-3 antialiased">
+  <div class="max-w-7xl mx-auto space-y-3">
 
-    <!-- Top Navigation & Title Header -->
-    <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-[var(--border)]">
-      <div>
-        <div class="flex items-center gap-3">
-          <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-sm font-semibold">
-            CL
-          </span>
-          <h1 class="text-xl sm:text-2xl font-semibold tracking-tight text-[var(--foreground)]">
+    <div id="boot-loading" class="loading-banner">Loading events...</div>
+
+    <!-- Compact Top Header -->
+    <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2 border-b border-[var(--border)]">
+      <div class="flex items-center gap-2">
+        <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold">
+          CL
+        </span>
+        <div>
+          <h1 class="text-sm sm:text-sm font-semibold tracking-tight text-[var(--foreground)]">
             {html.escape(title)}
           </h1>
+          <p class="text-[11px] text-[var(--muted-foreground)]">
+            Cross-Layer Protocol Dissection: {html.escape(layers_sentence)}
+          </p>
         </div>
-        <p class="mt-1 text-sm text-[var(--muted-foreground)]">
-          Real-time Cross-Layer Protocol Dissection across {html.escape(layers_sentence)}.
-        </p>
       </div>
 
-      <!-- Quick Summary Stats -->
-      <div class="flex flex-wrap items-center gap-3 text-xs sm:text-sm">
-        <div class="px-3 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
-          <span class="text-[var(--muted-foreground)]">Total Frames:</span>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <div class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">
+          <span class="text-[var(--muted-foreground)]">Frames:</span>
           <span class="ml-1.5 font-medium tabular-nums text-[var(--foreground)]">{total_events}</span>
         </div>
-        <div class="px-3 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+        <div class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">
           <span class="text-[var(--muted-foreground)]">Duration:</span>
           <span class="ml-1.5 font-medium tabular-nums text-[var(--foreground)]">{duration_sec:.2f}s</span>
         </div>
       </div>
     </header>
+    {error_banner_html}
 
-    <!-- Legend -->
-    <div class="flex flex-wrap items-center gap-4 text-xs mt-2 px-2">
-      <div class="flex items-center gap-1.5"><svg width="24" height="6"><line x1="0" y1="3" x2="24" y2="3" stroke="currentColor" stroke-width="2"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Over-the-Air (Wire)</span></div>
-      <div class="flex items-center gap-1.5"><svg width="24" height="6"><line x1="0" y1="3" x2="24" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="6 3"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Host HCI (Host-Controller)</span></div>
-      <div class="flex items-center gap-1.5"><svg width="24" height="6"><line x1="0" y1="3" x2="24" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Device Log</span></div>
-      <div class="flex items-center gap-1.5"><svg width="24" height="6"><line x1="0" y1="3" x2="24" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="4 2 1 2" opacity="0.8"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Relay/Proxy</span></div>
-      <div class="flex items-center gap-1.5"><svg width="24" height="6"><line x1="0" y1="3" x2="24" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="8 8" opacity="0.6"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Controller Intent</span></div>
-    </div>
-
-    <!-- Studio Playback Controls & Timeline Bar -->
-    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 shadow-sm space-y-4">
-      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <!-- Play / Pause / Step Actions -->
-        <div class="flex flex-wrap items-center gap-2">
-          <button type="button" id="btn-replay" onclick="replayFlow()"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-foreground)] hover:bg-[var(--accent)] font-medium text-xs sm:text-sm border border-[var(--border)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-            Replay Flow
-          </button>
-
-          <button type="button" id="btn-play-pause" onclick="togglePlay()"
-            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 font-medium text-xs sm:text-sm focus-visible:ring-2 focus-visible:ring-[var(--ring)] transition-opacity">
-            <span id="play-pause-icon">▶</span>
-            <span id="play-pause-label">Play Stream</span>
-          </button>
-
-          <button type="button" id="btn-step-back" onclick="stepFlow(-1)"
-            class="inline-flex items-center px-2.5 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-foreground)] hover:bg-[var(--accent)] text-xs border border-[var(--border)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] transition-colors"
-            title="Step Back">
-            ◀ Step Back
-          </button>
-
-          <button type="button" id="btn-step-forward" onclick="stepFlow(1)"
-            class="inline-flex items-center px-2.5 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-foreground)] hover:bg-[var(--accent)] text-xs border border-[var(--border)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] transition-colors"
-            title="Step Forward">
-            Step Forward ▶
-          </button>
+    <!-- Compact Filter, Search & Frame Navigation Bar -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 shadow-sm space-y-2">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1" id="layer-filter-buttons">
+          <button type="button" id="filter-btn-ALL"
+            onclick="setLayerFilter('ALL', event)"
+            class="px-2 py-0.5 rounded-md text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
+            All Layers ({total_events})
+          </button>{layer_filter_buttons}
         </div>
 
-        <!-- Speed & Current Index Status -->
-        <div class="flex items-center gap-4 text-xs sm:text-sm">
-          <div class="flex items-center gap-1.5">
-            <label for="speed-select" class="text-[var(--muted-foreground)]">Speed:</label>
-            <select id="speed-select" onchange="setPlaybackSpeed(this.value)"
-              class="px-2 py-1 rounded bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] text-xs focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
-              <option value="0.25">0.25x</option>
-              <option value="0.5">0.5x</option>
-              <option value="1" selected>1.0x</option>
-              <option value="2">2.0x</option>
-              <option value="4">4.0x</option>
-            </select>
-          </div>
-
-          <div class="px-2.5 py-1 rounded bg-[var(--background)] border border-[var(--border)]">
-            <span class="text-[var(--muted-foreground)]">Frame:</span>
+        <div class="flex items-center gap-2">
+          <input type="text" id="search-input" placeholder="Filter title, src, dst, decoded..."
+            oninput="onSearchInput(this.value)"
+            class="w-full sm:w-64 px-2.5 py-0.5 rounded-md bg-[var(--background)] border border-[var(--border)] text-xs text-[var(--foreground)] placeholder-[var(--muted-foreground)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus:outline-none">
+          <button type="button" id="btn-step-back" onclick="stepFlow(-1)"
+            class="inline-flex items-center px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-foreground)] hover:bg-[var(--accent)] text-xs border border-[var(--border)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] transition-colors"
+            title="Previous Frame (ArrowUp)">◀</button>
+          <button type="button" id="btn-step-forward" onclick="stepFlow(1)"
+            class="inline-flex items-center px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-foreground)] hover:bg-[var(--accent)] text-xs border border-[var(--border)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] transition-colors"
+            title="Next Frame (ArrowDown)">▶</button>
+          <div class="px-2 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] text-xs">
             <span id="label-current-idx" class="font-medium tabular-nums text-[var(--foreground)]">0</span>
             <span class="text-[var(--muted-foreground)]">/</span>
             <span id="label-total-idx" class="tabular-nums text-[var(--muted-foreground)]">{total_events}</span>
@@ -3257,219 +4419,192 @@ def generate_flow_html(
         </div>
       </div>
 
-      <!-- Scrubbable Range Timeline Slider -->
-      <div class="space-y-1.5">
-        <div class="flex justify-between text-xs text-[var(--muted-foreground)]">
-          <span id="time-elapsed" class="tabular-nums">0.00s</span>
-          <span id="time-total" class="tabular-nums">{duration_sec:.2f}s</span>
-        </div>
-        <input type="range" id="timeline-slider" min="0" max="{max(0, total_events - 1)}" value="0"
-          oninput="onScrubInput(this.value)"
-          class="w-full h-2 rounded-lg appearance-none cursor-pointer bg-[var(--secondary)] accent-[var(--primary)] focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
-      </div>
-
-      <!-- Layer Filters & Search Bar -->
-      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2 border-t border-[var(--border)]">
-        <div class="flex flex-wrap items-center gap-1.5" id="layer-filter-buttons">
-          <button type="button" id="filter-btn-ALL"
-            onclick="setLayerFilter('ALL', event)"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
-            All Layers ({total_events})
-          </button>{layer_filter_buttons}
+      <!-- Compact Scrub Timeline + Evidence Legend -->
+      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2 pt-2 border-t border-[var(--border)]">
+        <div class="flex items-center gap-2 flex-1">
+          <span id="time-elapsed" class="text-[11px] tabular-nums text-[var(--muted-foreground)]">0.00s</span>
+          <input type="range" id="timeline-slider" min="0" max="{max(0, total_events - 1)}" value="0"
+            oninput="onScrubInput(this.value)"
+            class="w-full h-2 rounded-lg appearance-none cursor-pointer bg-[var(--secondary)] accent-[var(--primary)] focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
+          <span id="time-total" class="text-[11px] tabular-nums text-[var(--muted-foreground)]">{duration_sec:.2f}s</span>
         </div>
 
-        <div class="w-full sm:w-64">
-          <input type="text" id="search-input" placeholder="Filter title, src, dst, opcode..."
-            oninput="onSearchInput(this.value)"
-            class="w-full px-3 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] text-xs text-[var(--foreground)] placeholder-[var(--muted-foreground)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus:outline-none">
+        <div class="flex flex-wrap items-center gap-3 text-[11px]">
+          <div class="flex items-center gap-1"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="currentColor" stroke-width="2"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Over-the-Air (Wire)</span></div>
+          <div class="flex items-center gap-1"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="6 3"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Host HCI (Host-Controller)</span></div>
+          <div class="flex items-center gap-1"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="2 2"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Device Log</span></div>
+          <div class="flex items-center gap-1"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="4 2 1 2" opacity="0.8"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Relay/Proxy</span></div>
+          <div class="flex items-center gap-1"><svg width="18" height="6"><line x1="0" y1="3" x2="18" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="8 8" opacity="0.6"/></svg> <span class="text-[var(--muted-foreground)] font-medium">Controller Intent</span></div>
         </div>
       </div>
     </div>
 
-    <!-- Animated Multi-Node & Multi-Layer Swimlane Sequence Diagram -->
-    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 shadow-sm space-y-4">
-      <div class="flex flex-col lg:flex-row lg:items-center
-        lg:justify-between gap-3">
-        <div>
-          <div class="flex flex-wrap items-center gap-2">
-            <h2 class="text-sm font-semibold tracking-tight
-              text-[var(--foreground)]">
-              Cross-Layer Swimlane Sequence
-            </h2>
-            <span id="active-overlay-summary"
-              class="px-2 py-0.5 rounded-md text-[11px] font-medium
-                tabular-nums bg-[var(--secondary)] text-[var(--foreground)]
-                border border-[var(--border)]">
-              Active Diagram Layers: ALL ({total_events} frames)
-            </span>
-          </div>
-          <p class="mt-0.5 text-xs text-[var(--muted-foreground)]">
-            Select a single protocol layer or combine multi-layer overlays
-            to trace cross-stack handshakes
-          </p>
+    <!-- Compact Multi-Node & Multi-Layer Swimlane Sequence Diagram -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 shadow-sm space-y-2">
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="text-xs font-semibold tracking-tight text-[var(--foreground)]">
+            Cross-Layer Swimlane Sequence
+          </h2>
+          <span id="active-overlay-summary"
+            class="px-2 py-0.5 rounded-md text-[11px] font-medium
+              tabular-nums bg-[var(--secondary)] text-[var(--foreground)]
+              border border-[var(--border)]">
+            Active Diagram Layers: ALL ({total_events} frames)
+          </span>
         </div>
 
-        <!-- Sequence Diagram Mode & Scope Controls -->
         <div class="flex flex-wrap items-center gap-2">
           <label for="stage-jump-select"
             class="text-xs text-[var(--muted-foreground)]">
-            Jump to stage:
+            Stage:
           </label>
           <select id="stage-jump-select" onchange="jumpToStage(this.value)"
-            class="px-2 py-1 rounded-lg bg-[var(--background)] border
+            class="px-2 py-0.5 rounded-md bg-[var(--background)] border
               border-[var(--border)] text-xs text-[var(--foreground)]
               focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
-            <option value="">Select a stage</option>{stage_options}
+            <option value="">Jump to stage</option>{stage_options}
           </select>
-          <div class="inline-flex items-center rounded-lg border
+          <div class="inline-flex items-center rounded-md border
             border-[var(--border)] bg-[var(--background)] p-0.5">
             <button type="button" id="btn-seq-mode-canonical"
               onclick="setSeqMode('CANONICAL')"
-              class="px-2.5 py-1 rounded-md text-xs font-medium
+              class="px-2 py-0.5 rounded-md text-xs font-medium
                 bg-[var(--primary)] text-[var(--primary-foreground)]
                 focus-visible:ring-2 focus-visible:ring-[var(--ring)]
                 transition-colors">
-              Role Lane View
+              Role Lane
             </button>
             <button type="button" id="btn-seq-mode-dynamic"
               onclick="setSeqMode('DYNAMIC')"
-              class="px-2.5 py-1 rounded-md text-xs font-medium
+              class="px-2 py-0.5 rounded-md text-xs font-medium
                 text-[var(--muted-foreground)] hover:text-[var(--foreground)]
                 focus-visible:ring-2 focus-visible:ring-[var(--ring)]
                 transition-colors">
-              Dynamic Node View
+              Dynamic Node
             </button>
           </div>
 
-          <div class="inline-flex items-center rounded-lg border
+          <div class="inline-flex items-center rounded-md border
             border-[var(--border)] bg-[var(--background)] p-0.5">
             <button type="button" id="btn-seq-scope-window"
               onclick="setSeqScope('WINDOW')"
-              class="px-2.5 py-1 rounded-md text-xs font-medium
+              class="px-2 py-0.5 rounded-md text-xs font-medium
                 bg-[var(--primary)] text-[var(--primary-foreground)]
                 focus-visible:ring-2 focus-visible:ring-[var(--ring)]
                 transition-colors">
-              Windowed (60 Frames)
+              Windowed (150)
             </button>
             <button type="button" id="btn-seq-scope-all"
               onclick="setSeqScope('ALL')"
-              class="px-2.5 py-1 rounded-md text-xs font-medium
+              class="px-2 py-0.5 rounded-md text-xs font-medium
                 text-[var(--muted-foreground)] hover:text-[var(--foreground)]
                 focus-visible:ring-2 focus-visible:ring-[var(--ring)]
                 transition-colors">
-              All Filtered Frames
+              All Filtered
             </button>
           </div>
         </div>
       </div>
 
-      <!-- Multi-Layer Overlay & Single-Layer Selection Toolbar -->
-      <div class="p-3 rounded-lg bg-[var(--background)] border
-        border-[var(--border)] space-y-2.5">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="text-[11px] font-semibold uppercase tracking-wider
-            text-[var(--muted-foreground)] mr-1">
-            Quick Layer &amp; Overlay Presets:
+      <!-- Collapsible Quick Layer Presets & Overlay Toggles -->
+      <details class="overlay-details">
+        <summary>Quick Layer Presets &amp; Overlay Toggles</summary>
+        <div class="mt-2 space-y-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" id="btn-preset-all"
+              onclick="setLayerPreset('ALL')"
+              class="px-2 py-0.5 rounded-md text-xs font-medium border
+                border-[var(--primary)] bg-[var(--primary)]
+                text-[var(--primary-foreground)] focus-visible:ring-2
+                focus-visible:ring-[var(--ring)] transition-colors">
+              Overlay All Layers
+            </button>
+            <button type="button" id="btn-preset-matter"
+              onclick="setLayerPreset(['MATTER'])"
+              class="px-2 py-0.5 rounded-md text-xs font-medium border
+                border-[var(--border)] bg-[var(--secondary)]
+                text-[var(--foreground)] hover:bg-[var(--accent)]
+                focus-visible:ring-2 focus-visible:ring-[var(--ring)]
+                transition-colors">
+              Matter Only
+            </button>
+            <button type="button" id="btn-preset-thread"
+              onclick="setLayerPreset(['THREAD'])"
+              class="px-2 py-0.5 rounded-md text-xs font-medium border
+                border-[var(--border)] bg-[var(--secondary)]
+                text-[var(--foreground)] hover:bg-[var(--accent)]
+                focus-visible:ring-2 focus-visible:ring-[var(--ring)]
+                transition-colors">
+              Thread Only
+            </button>
+            <button type="button" id="btn-preset-bt"
+              onclick="setLayerPreset(['BT'])"
+              class="px-2 py-0.5 rounded-md text-xs font-medium border
+                border-[var(--border)] bg-[var(--secondary)]
+                text-[var(--foreground)] hover:bg-[var(--accent)]
+                focus-visible:ring-2 focus-visible:ring-[var(--ring)]
+                transition-colors">
+              Bluetooth Only
+            </button>
+            <button type="button" id="btn-preset-wifi"
+              onclick="setLayerPreset(['WIFI'])"
+              class="px-2 py-0.5 rounded-md text-xs font-medium border
+                border-[var(--border)] bg-[var(--secondary)]
+                text-[var(--foreground)] hover:bg-[var(--accent)]
+                focus-visible:ring-2 focus-visible:ring-[var(--ring)]
+                transition-colors">
+              Wi-Fi / mDNS Only
+            </button>
+            <button type="button" id="btn-preset-ble-matter"
+              onclick="setLayerPreset(['BT', 'MATTER'])"
+              class="px-2 py-0.5 rounded-md text-xs font-medium border
+                border-[var(--border)] bg-[var(--secondary)]
+                text-[var(--foreground)] hover:bg-[var(--accent)]
+                focus-visible:ring-2 focus-visible:ring-[var(--ring)]
+                transition-colors">
+              BLE + Matter
+            </button>
+            <button type="button" id="btn-preset-thread-matter"
+              onclick="setLayerPreset(['THREAD', 'MATTER'])"
+              class="px-2 py-0.5 rounded-md text-xs font-medium border
+                border-[var(--border)] bg-[var(--secondary)]
+                text-[var(--foreground)] hover:bg-[var(--accent)]
+                focus-visible:ring-2 focus-visible:ring-[var(--ring)]
+                transition-colors">
+              Thread + Matter
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 pt-2 border-t
+            border-[var(--border)]" id="overlay-toggle-bar">
+            <span class="text-[11px] font-semibold uppercase tracking-wider
+              text-[var(--muted-foreground)] mr-1">
+              Overlays:
+            </span>{overlay_toggle_pills}
+          </div>
+        </div>
+      </details>
+
+      <!-- Compact Active Frame Strip -->
+      <div id="swimlane-active-card" class="px-3 py-1.5 rounded-md bg-[var(--background)] border border-[var(--border)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <span id="active-badge-layer" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">
+            LAYER
           </span>
-          <button type="button" id="btn-preset-all"
-            onclick="setLayerPreset('ALL')"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
-              border-[var(--primary)] bg-[var(--primary)]
-              text-[var(--primary-foreground)] focus-visible:ring-2
-              focus-visible:ring-[var(--ring)] transition-colors">
-            Overlay All Layers
-          </button>
-          <button type="button" id="btn-preset-matter"
-            onclick="setLayerPreset(['MATTER'])"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
-              border-[var(--border)] bg-[var(--secondary)]
-              text-[var(--foreground)] hover:bg-[var(--accent)]
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]
-              transition-colors">
-            Matter Layer Only
-          </button>
-          <button type="button" id="btn-preset-thread"
-            onclick="setLayerPreset(['THREAD'])"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
-              border-[var(--border)] bg-[var(--secondary)]
-              text-[var(--foreground)] hover:bg-[var(--accent)]
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]
-              transition-colors">
-            Thread Layer Only
-          </button>
-          <button type="button" id="btn-preset-bt"
-            onclick="setLayerPreset(['BT'])"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
-              border-[var(--border)] bg-[var(--secondary)]
-              text-[var(--foreground)] hover:bg-[var(--accent)]
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]
-              transition-colors">
-            Bluetooth Layer Only
-          </button>
-          <button type="button" id="btn-preset-wifi"
-            onclick="setLayerPreset(['WIFI'])"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
-              border-[var(--border)] bg-[var(--secondary)]
-              text-[var(--foreground)] hover:bg-[var(--accent)]
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]
-              transition-colors">
-            Wi-Fi / mDNS Only
-          </button>
-          <button type="button" id="btn-preset-ble-matter"
-            onclick="setLayerPreset(['BT', 'MATTER'])"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
-              border-[var(--border)] bg-[var(--secondary)]
-              text-[var(--foreground)] hover:bg-[var(--accent)]
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]
-              transition-colors">
-            BLE + Matter Overlay
-          </button>
-          <button type="button" id="btn-preset-thread-matter"
-            onclick="setLayerPreset(['THREAD', 'MATTER'])"
-            class="px-2.5 py-1 rounded-md text-xs font-medium border
-              border-[var(--border)] bg-[var(--secondary)]
-              text-[var(--foreground)] hover:bg-[var(--accent)]
-              focus-visible:ring-2 focus-visible:ring-[var(--ring)]
-              transition-colors">
-            Thread + Matter Overlay
-          </button>
+          <span id="active-badge-stage" class="text-[11px] text-[var(--muted-foreground)] font-mono">
+            STAGE
+          </span>
+          <span id="active-title" class="text-xs font-semibold text-[var(--foreground)]">
+            Select a frame to inspect
+          </span>
+          <span id="active-summary" class="text-[11px] text-[var(--muted-foreground)]"></span>
         </div>
 
-        <div class="flex flex-wrap items-center gap-1.5 pt-2 border-t
-          border-[var(--border)]" id="overlay-toggle-bar">
-          <span class="text-[11px] font-semibold uppercase tracking-wider
-            text-[var(--muted-foreground)] mr-1">
-            Toggle Overlay Layers:
-          </span>{overlay_toggle_pills}
-        </div>
-      </div>
-
-      <!-- Active Frame Banner in Swimlane -->
-      <div id="swimlane-active-card" class="p-4 rounded-lg bg-[var(--background)] border border-[var(--border)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 transition-all duration-150">
-        <div class="space-y-1">
-          <div class="flex items-center gap-2">
-            <span id="active-badge-layer" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">
-              LAYER
-            </span>
-            <span id="active-badge-stage" class="text-xs text-[var(--muted-foreground)] font-mono">
-              STAGE_1
-            </span>
-          </div>
-          <div id="active-title" class="text-sm font-semibold text-[var(--foreground)]">
-            Select or play a message to begin
-          </div>
-          <div id="active-summary" class="text-xs text-[var(--muted-foreground)]">
-            Detailed packet trajectory will appear here
-          </div>
-        </div>
-
-        <div class="flex flex-col items-end gap-1 text-xs">
-          <div class="flex items-center gap-2 font-mono">
-            <span id="active-src" class="px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--foreground)]">Host</span>
-            <span>➔</span>
-            <span id="active-dst" class="px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--foreground)]">Device</span>
-          </div>
-          <div id="active-timestamp" class="text-[var(--muted-foreground)] tabular-nums">0.000s</div>
+        <div class="flex items-center gap-2 text-[11px] font-mono">
+          <span id="active-src" class="px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--foreground)]">Host</span>
+          <span>➔</span>
+          <span id="active-dst" class="px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--foreground)]">Device</span>
+          <span id="active-timestamp" class="text-[var(--muted-foreground)] tabular-nums">0.000s</span>
         </div>
       </div>
 
@@ -3537,12 +4672,12 @@ def generate_flow_html(
               stroke-dasharray="4 4" />
           </g>
           <g class="stage-divider">
-            <rect class="seq-stage-box" x="108" y="54" width="836" height="22"
+            <rect class="seq-stage-box" x="108" y="54" width="836" height="20"
               rx="4" fill="#f1f5f9" stroke="#cbd5e1"
               style="fill: var(--secondary, #f1f5f9);
                 stroke: var(--border, #cbd5e1);"
               stroke-width="1" />
-            <text class="seq-stage-text" x="526" y="69" text-anchor="middle"
+            <text class="seq-stage-text" x="526" y="68" text-anchor="middle"
               font-size="10" font-weight="600" font-family="monospace"
               fill="#1e293b" style="fill: var(--foreground, #1e293b);">
               INITIALIZING_SEQUENCE_LADDER
@@ -3558,53 +4693,53 @@ def generate_flow_html(
       </div>
     </div>
 
-    <!-- Main 2-Column Section: Event List (Left) + 3-Pane Deep Inspector (Right) -->
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+    <!-- Main 2-Column Section: Virtualized Event List (Left) + Error-First Inspector (Right) -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
 
-      <!-- Left Column: Filterable Event List Table (5 cols) -->
-      <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 shadow-sm space-y-3 flex flex-col h-[680px]">
+      <!-- Left Column: Virtualized Dense Single-Line Event List (5 cols) -->
+      <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 shadow-sm space-y-2 flex flex-col h-[680px]">
         <div class="flex items-center justify-between pb-2 border-b border-[var(--border)]">
-          <h3 class="text-sm font-semibold tracking-tight text-[var(--foreground)]">
+          <h3 class="text-xs font-semibold tracking-tight text-[var(--foreground)]">
             Timeline Messages
           </h3>
-          <span id="event-list-counter" class="text-xs tabular-nums text-[var(--muted-foreground)]">
+          <span id="event-list-counter" class="text-[11px] tabular-nums text-[var(--muted-foreground)]">
             Showing {total_events} frames
           </span>
         </div>
 
-        <div class="flex-1 overflow-y-auto divide-y divide-[var(--border)] pr-1 space-y-1" id="events-container">
-          <!-- Event rows rendered by JavaScript -->
+        <div class="vlist-viewport" id="events-container">
+          <div class="vlist-spacer" id="events-spacer"></div>
         </div>
       </div>
 
-      <!-- Right Column: Wireshark-Style 3-Pane Deep Inspector (7 cols) -->
-      <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 shadow-sm space-y-4 flex flex-col h-[680px]">
+      <!-- Right Column: Error-First Collapsible Deep Inspector (7 cols) -->
+      <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 shadow-sm space-y-2 flex flex-col h-[680px]">
         <div class="flex items-center justify-between pb-2 border-b border-[var(--border)]">
-          <h3 class="text-sm font-semibold tracking-tight text-[var(--foreground)]">
-            Wireshark-Style Deep Inspector
+          <h3 class="text-xs font-semibold tracking-tight text-[var(--foreground)]">
+            Deep Inspector
           </h3>
-          <span id="inspector-status" class="text-xs text-[var(--muted-foreground)]">
+          <span id="inspector-status" class="text-[11px] text-[var(--muted-foreground)]">
             Frame Details
           </span>
         </div>
 
-        <div class="flex-1 overflow-y-auto space-y-4 pr-1">
-          <!-- Pane 1: Cross-Layer Encapsulation Stack -->
-          <div class="space-y-2">
-            <h4 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-              1. Cross-Layer Encapsulation Stack
-            </h4>
-            <div id="inspector-encapsulation" class="flex flex-wrap items-center gap-1.5 p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] text-xs font-mono">
-              <span class="text-[var(--muted-foreground)]">No frame selected</span>
+        <div class="flex-1 overflow-y-auto space-y-2 pr-1">
+          <!-- Section 1 (Open by default): Decoded Payload & Exchange -->
+          <details open class="insp-section">
+            <summary>1. Decoded Payload &amp; Exchange</summary>
+            <div class="insp-body">
+              <div id="inspector-exchange-peers" class="ex-bar"></div>
+              <div id="inspector-error-badge" style="margin-bottom: 4px;"></div>
+              <div id="inspector-decoded-body" class="text-xs text-[var(--muted-foreground)]">
+                Select a frame from the timeline
+              </div>
             </div>
-          </div>
+          </details>
 
-          <!-- Pane 2: Decoded Protocol Fields Table -->
-          <div class="space-y-2">
-            <h4 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-              2. Decoded Protocol Fields
-            </h4>
-            <div class="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--background)]">
+          <!-- Section 2 (Collapsed by default): Protocol Fields & Metadata -->
+          <details class="insp-section">
+            <summary>2. Protocol Fields &amp; Metadata</summary>
+            <div class="insp-body overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--card)]">
               <table class="w-full text-left text-xs">
                 <thead class="border-b border-[var(--border)] text-[var(--muted-foreground)] bg-[var(--secondary)]">
                   <tr>
@@ -3620,45 +4755,27 @@ def generate_flow_html(
                 </tbody>
               </table>
             </div>
-          </div>
+          </details>
 
-          <!-- Pane 3: Hex + ASCII Payload & Interactive Replay via MCP Panel -->
-          <div class="space-y-2">
-            <div class="flex items-center justify-between">
-              <h4 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-                3. Raw Payload & Replay Action
-              </h4>
-              <button type="button" id="btn-copy-mcp" onclick="copyMcpReplayCall()"
-                class="inline-flex items-center px-2 py-0.5 rounded text-[11px] bg-[var(--secondary)] text-[var(--secondary-foreground)] hover:bg-[var(--accent)] border border-[var(--border)] focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
-                Copy MCP Call
-              </button>
+          <!-- Section 3 (Collapsed by default): Encapsulation Stack -->
+          <details class="insp-section">
+            <summary>3. Encapsulation Stack</summary>
+            <div id="inspector-encapsulation" class="insp-body flex flex-wrap items-center gap-1.5 p-2 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs font-mono">
+              <span class="text-[var(--muted-foreground)]">No frame selected</span>
             </div>
+          </details>
 
-            <!-- Hex + ASCII Dump Box -->
-            <pre id="inspector-hex-dump" class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] text-[11px] font-mono leading-relaxed overflow-x-auto text-[var(--foreground)] h-36">
-0000   (empty payload)
-            </pre>
-
-            <!-- Replay via MCP Action Box -->
-            <div id="inspector-mcp-panel" class="p-3 rounded-lg bg-[var(--background)] border border-[var(--border)] space-y-2">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-medium text-[var(--foreground)]">Execute Replay via MCP:</span>
-                <button type="button" id="btn-execute-replay-step" onclick="executeReplayStep()"
-                  class="px-2.5 py-1 rounded bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-medium hover:opacity-90 focus-visible:ring-2 focus-visible:ring-[var(--ring)] transition-opacity">
-                  Replay Message Step
-                </button>
-              </div>
-              <code id="inspector-mcp-code" class="block p-2 rounded bg-[var(--card)] border border-[var(--border)] text-[11px] font-mono text-[var(--muted-foreground)] break-all">
-// MCP call payload will appear here
-              </code>
-            </div>
-          </div>
+          <!-- Section 4 (Collapsed by default): Raw Payload Hex -->
+          <details class="insp-section">
+            <summary>4. Raw Payload Hex</summary>
+            <pre id="inspector-hex-dump" class="insp-body insp-pre font-mono">0000   (empty payload)</pre>
+          </details>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Studio JavaScript Runtime -->
+  <!-- Compact Offline Flow Viewer Runtime -->
   <script>
     const ALL_EVENTS = {json_events_embedded};
     const LAYER_COLORS = {json_layer_colors};
@@ -3672,22 +4789,29 @@ def generate_flow_html(
         ...ALL_EVENTS.map(ev => ev.layer).filter(Boolean),
       ])
     );
+    const EXCHANGE_INDEX = Object.create(null);
+    let FIRST_ERROR_INDEX = -1;
+    let BASE_TS = 0;
+
     // Badge classes are built at runtime; their rules are emitted inline.
     function layerBadgeClass(layer) {{
-      const color = LAYER_COLORS[layer] || 'slate';
+      const color = Object.prototype.hasOwnProperty.call(LAYER_COLORS, layer)
+        ? LAYER_COLORS[layer]
+        : 'slate';
       return `bg-${{color}}-500/20 text-${{color}}-600`;
     }}
+
+    const ROW_H = 30;
     let currentIndex = 0;
-    let isPlaying = false;
-    let playTimer = null;
-    let playbackSpeed = 1.0;
     let activeFilter = 'ALL';
     let activeLayers = new Set(ALL_LAYER_NAMES);
     let searchQuery = '';
     let seqMode = 'CANONICAL';
-    // Typical Wi-Fi/Thread commissioning captures (a few thousand frames)
-    // render in full so provisioning frames far from PASE stay visible.
-    let seqScope = (ALL_EVENTS.length <= 5000) ? 'ALL' : 'WINDOW';
+    let seqScope = (ALL_EVENTS.length > 1000) ? 'WINDOW' : 'ALL';
+    let filteredIndices = [];
+    let filteredPosByIdx = new Map();
+    let lastRenderedRange = [-1, -1];
+    let scrollRafPending = false;
 
     const CANONICAL_LANES = [
       'Controller / Mobile',
@@ -3697,52 +4821,52 @@ def generate_flow_html(
       'Wi-Fi AP',
     ];
     const SEQ_BTN_ACTIVE = [
-      'px-2.5 py-1 rounded-md text-xs font-medium',
+      'px-2 py-0.5 rounded-md text-xs font-medium',
       'bg-[var(--primary)] text-[var(--primary-foreground)]',
       'focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
       'transition-colors',
     ].join(' ');
     const SEQ_BTN_IDLE = [
-      'px-2.5 py-1 rounded-md text-xs font-medium',
+      'px-2 py-0.5 rounded-md text-xs font-medium',
       'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
       'focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
       'transition-colors',
     ].join(' ');
     const PRESET_BTN_ACTIVE = [
-      'px-2.5 py-1 rounded-md text-xs font-medium border',
+      'px-2 py-0.5 rounded-md text-xs font-medium border',
       'border-[var(--primary)] bg-[var(--primary)]',
       'text-[var(--primary-foreground)]',
       'focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
       'transition-colors',
     ].join(' ');
     const PRESET_BTN_IDLE = [
-      'px-2.5 py-1 rounded-md text-xs font-medium border',
+      'px-2 py-0.5 rounded-md text-xs font-medium border',
       'border-[var(--border)] bg-[var(--secondary)]',
       'text-[var(--foreground)] hover:bg-[var(--accent)]',
       'focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
       'transition-colors',
     ].join(' ');
     const TOP_FILTER_ACTIVE = [
-      'px-2.5 py-1 rounded-md text-xs font-medium border',
+      'px-2 py-0.5 rounded-md text-xs font-medium border',
       'border-[var(--primary)] bg-[var(--primary)]',
       'text-[var(--primary-foreground)]',
       'focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
     ].join(' ');
     const TOP_FILTER_IDLE = [
-      'px-2.5 py-1 rounded-md text-xs font-medium border',
+      'px-2 py-0.5 rounded-md text-xs font-medium border',
       'border-[var(--border)] bg-[var(--background)]',
       'text-[var(--foreground)] hover:bg-[var(--secondary)]',
       'focus-visible:ring-2 focus-visible:ring-[var(--ring)]',
     ].join(' ');
     const OVERLAY_PILL_ON = [
-      'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md',
+      'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md',
       'text-xs font-medium border border-[var(--primary)]',
       'bg-[var(--secondary)] text-[var(--foreground)]',
       'hover:bg-[var(--accent)] focus-visible:ring-2',
       'focus-visible:ring-[var(--ring)] transition-colors',
     ].join(' ');
     const OVERLAY_PILL_OFF = [
-      'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md',
+      'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md',
       'text-xs font-medium border border-[var(--border)]',
       'bg-[var(--background)] text-[var(--muted-foreground)]',
       'hover:bg-[var(--secondary)] focus-visible:ring-2',
@@ -3750,12 +4874,62 @@ def generate_flow_html(
     ].join(' ');
 
     function escapeXml(unsafe) {{
-      return String(unsafe || '')
+      return (unsafe == null ? '' : String(unsafe))
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
+    }}
+
+    function normalizeIdToken(raw) {{
+      const s = String(raw).trim();
+      if (/^0x[0-9a-f]+$/i.test(s)) return String(parseInt(s, 16));
+      if (/^\\d+$/.test(s)) return String(parseInt(s, 10));
+      return s;
+    }}
+
+    function exchangeKeyForEvent(ev) {{
+      const d = ev.details || {{}};
+      const rawEx = (d.exchange_id !== undefined && d.exchange_id !== null)
+        ? d.exchange_id
+        : ((d.matter_exchange_id !== undefined && d.matter_exchange_id !== null)
+            ? d.matter_exchange_id : '');
+      const exStripped = String(rawEx).trim().replace(/[ir]$/i, '');
+      if (exStripped === '') return '';
+      const exNum = normalizeIdToken(exStripped);
+      const rawSess = (d.session_id !== undefined && d.session_id !== null)
+        ? d.session_id
+        : ((d.matter_session_id !== undefined && d.matter_session_id !== null)
+            ? d.matter_session_id : 0);
+      const sess = normalizeIdToken(rawSess);
+      return `${{sess}}:${{exNum}}`;
+    }}
+
+    function hydrateEvents() {{
+      BASE_TS = ALL_EVENTS.length > 0 ? (ALL_EVENTS[0].timestamp || 0) : 0;
+      for (let i = 0; i < ALL_EVENTS.length; i++) {{
+        const ev = ALL_EVENTS[i];
+        ev._idx = i;
+        ev.layer = ev.layer == null ? '' : ev.layer;
+        ev.title = ev.title == null ? '' : ev.title;
+        ev.src = ev.src == null ? '' : ev.src;
+        ev.dst = ev.dst == null ? '' : ev.dst;
+        ev.sublayer = ev.sublayer == null ? '' : ev.sublayer;
+        ev.stage = ev.stage == null ? '' : ev.stage;
+        ev.details = ev.details || {{}};
+        ev.encapsulation = ev.encapsulation || [];
+        ev.summary = ev.summary || '';
+        ev.payload_hex = ev.payload_hex || '';
+        if (FIRST_ERROR_INDEX < 0 && ev.details.is_error) {{
+          FIRST_ERROR_INDEX = i;
+        }}
+        const exKey = exchangeKeyForEvent(ev);
+        if (exKey) {{
+          if (!EXCHANGE_INDEX[exKey]) EXCHANGE_INDEX[exKey] = [];
+          EXCHANGE_INDEX[exKey].push(i);
+        }}
+      }}
     }}
 
     function mapEndpointToCanonicalLane(name, isDst, srcLaneIdx) {{
@@ -3837,6 +5011,16 @@ def generate_flow_html(
       return 'arrowhead';
     }}
 
+    function syncSeqScopeButtons() {{
+      const btnWin = document.getElementById('btn-seq-scope-window');
+      const btnAll = document.getElementById('btn-seq-scope-all');
+      if (btnWin && btnAll) {{
+        const isWin = seqScope === 'WINDOW';
+        btnWin.className = isWin ? SEQ_BTN_ACTIVE : SEQ_BTN_IDLE;
+        btnAll.className = isWin ? SEQ_BTN_IDLE : SEQ_BTN_ACTIVE;
+      }}
+    }}
+
     function setSeqMode(mode) {{
       seqMode = mode;
       const btnCan = document.getElementById('btn-seq-mode-canonical');
@@ -3846,55 +5030,110 @@ def generate_flow_html(
         btnCan.className = isCan ? SEQ_BTN_ACTIVE : SEQ_BTN_IDLE;
         btnDyn.className = isCan ? SEQ_BTN_IDLE : SEQ_BTN_ACTIVE;
       }}
-      renderSequenceDiagram();
+      renderSequenceDiagram(true);
     }}
 
     function setSeqScope(scope) {{
       seqScope = scope;
-      const btnWin = document.getElementById('btn-seq-scope-window');
-      const btnAll = document.getElementById('btn-seq-scope-all');
-      if (btnWin && btnAll) {{
-        const isWin = scope === 'WINDOW';
-        btnWin.className = isWin ? SEQ_BTN_ACTIVE : SEQ_BTN_IDLE;
-        btnAll.className = isWin ? SEQ_BTN_IDLE : SEQ_BTN_ACTIVE;
-      }}
-      renderSequenceDiagram();
+      syncSeqScopeButtons();
+      renderSequenceDiagram(true);
     }}
 
-    function renderSequenceDiagram() {{
+    function updateSequenceSelectionInPlace(prevIdx, nextIdx) {{
+      const svg = document.getElementById('sequence-diagram-svg');
+      if (!svg) return false;
+      const nextGroup = svg.querySelector(`[data-seq-idx="${{nextIdx}}"]`);
+      if (!nextGroup) return false;
+      if (prevIdx !== nextIdx) {{
+        const prevGroup = svg.querySelector(`[data-seq-idx="${{prevIdx}}"]`);
+        if (prevGroup) {{
+          const prevRect = prevGroup.querySelector('rect.seq-row-bg');
+          if (prevRect) {{
+            prevRect.setAttribute('class', 'seq-row-bg');
+            prevRect.setAttribute('fill', 'transparent');
+            prevRect.removeAttribute('stroke');
+            prevRect.removeAttribute('style');
+            prevRect.removeAttribute('stroke-width');
+            prevRect.removeAttribute('opacity');
+          }}
+          const prevArrow = prevGroup.querySelector('line, path');
+          if (prevArrow) {{
+            prevArrow.setAttribute('stroke-width', '1.6');
+            const defMarker = prevArrow.getAttribute('data-default-marker');
+            if (defMarker) prevArrow.setAttribute('marker-end', defMarker);
+          }}
+          const prevText = prevGroup.querySelector('text.seq-msg-text');
+          if (prevText) prevText.setAttribute("font-weight", "500");
+        }}
+      }}
+      const nextRect = nextGroup.querySelector('rect.seq-row-bg');
+      if (nextRect) {{
+        nextRect.setAttribute('class', 'seq-row-bg seq-row-selected');
+        nextRect.setAttribute('fill', '#e0f2fe');
+        nextRect.setAttribute('stroke', '#0284c7');
+        nextRect.setAttribute('style', 'fill: var(--secondary, #e0f2fe); stroke: var(--primary, #0284c7);');
+        nextRect.setAttribute('stroke-width', '1.2');
+        nextRect.setAttribute('opacity', '0.9');
+      }}
+      const nextArrow = nextGroup.querySelector('line, path');
+      if (nextArrow) {{
+        nextArrow.setAttribute('stroke-width', '2.4');
+        nextArrow.setAttribute('marker-end', 'url(#seq-arrow-ACTIVE)');
+      }}
+      const nextText = nextGroup.querySelector('text.seq-msg-text');
+      if (nextText) nextText.setAttribute("font-weight", "600");
+      return true;
+    }}
+
+    function lowerBoundIndices(arr, target) {{
+      let lo = 0;
+      let hi = arr.length;
+      while (lo < hi) {{
+        const mid = (lo + hi) >>> 1;
+        if (arr[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }}
+      return lo;
+    }}
+
+    function renderSequenceDiagram(scrollToSelected) {{
       const svg = document.getElementById('sequence-diagram-svg');
       if (!svg) return;
 
-      const filtered = getFilteredEvents();
+      const filtered = filteredIndices;
       const overlaySummary = document.getElementById('active-overlay-summary');
       if (overlaySummary) {{
         const isAll =
           activeFilter === 'ALL' && activeLayers.size >= ALL_LAYER_NAMES.length;
         const layerLabelStr = activeFilter === 'DECRYPTED_WIRE'
           ? 'Decrypted Wire'
-          : (isAll ? 'ALL' : Array.from(activeLayers).join(' + '));
+          : (activeFilter === 'ERRORS'
+              ? 'Errors'
+              : (isAll ? 'ALL' : Array.from(activeLayers).join(' + ')));
         const cntStr = `${{filtered.length}} frames`;
         overlaySummary.innerText =
           `Active Diagram Layers: ${{layerLabelStr}} (${{cntStr}})`;
       }}
 
-      let displayEvents = filtered;
+      let windowIndices = filtered;
       const isAll =
         activeFilter === 'ALL' && activeLayers.size >= ALL_LAYER_NAMES.length;
       if (seqScope === 'WINDOW') {{
         if (!isAll || filtered.length <= 500) {{
-          displayEvents = filtered;
+          windowIndices = filtered;
         }} else if (filtered.length > 150) {{
-          let focusPos = filtered.findIndex(
-            ev => ALL_EVENTS.indexOf(ev) >= currentIndex
-          );
-          if (focusPos < 0) focusPos = filtered.length - 1;
+          let focusPos = filteredPosByIdx.get(currentIndex);
+          if (focusPos === undefined) {{
+            const lb = lowerBoundIndices(filtered, currentIndex);
+            focusPos = lb < filtered.length ? lb : filtered.length - 1;
+          }}
           const windowSize = 150;
           const maxStart = filtered.length - windowSize;
           const startPos = Math.max(0, Math.min(focusPos - Math.floor(windowSize / 3), maxStart));
-          displayEvents = filtered.slice(startPos, startPos + windowSize);
+          windowIndices = filtered.slice(startPos, startPos + windowSize);
         }}
       }}
+      const displayEvents = windowIndices.map(i => ALL_EVENTS[i]);
 
       let columns = [];
       if (seqMode === 'CANONICAL') {{
@@ -3922,8 +5161,8 @@ def generate_flow_html(
           : Math.round((leftMarginX + svgWidth - rightMarginX) / 2)
       );
 
-      const headerHeight = 52;
-      let curY = headerHeight + 18;
+      const headerHeight = 44;
+      let curY = headerHeight + 14;
       let lastStage = null;
       const renderItems = [];
 
@@ -3931,20 +5170,19 @@ def generate_flow_html(
         const stg = ev.stage || 'PROTOCOL_FLOW';
         if (stg !== lastStage) {{
           renderItems.push({{ type: 'stage', stage: stg, y: curY }});
-          curY += 32;
+          curY += 24;
           lastStage = stg;
         }}
-        const realIdx = ALL_EVENTS.indexOf(ev);
+        const realIdx = ev._idx;
         renderItems.push({{ type: 'msg', ev, realIdx, y: curY }});
-        curY += 44;
+        curY += 32;
       }});
 
-      const svgHeight = Math.max(220, curY + 24);
+      const svgHeight = Math.max(180, curY + 20);
       svg.setAttribute('viewBox', `0 0 ${{svgWidth}} ${{svgHeight}}`);
       svg.setAttribute('height', String(svgHeight));
       svg.style.height = svgHeight + 'px';
 
-      const baseTs = ALL_EVENTS.length > 0 ? ALL_EVENTS[0].timestamp : 0;
       const mkMarker = (id, fill, sz) =>
         `<marker id="${{id}}" viewBox="0 0 10 10" refX="8" refY="5" ` +
         `markerWidth="${{sz}}" markerHeight="${{sz}}" ` +
@@ -3962,7 +5200,6 @@ def generate_flow_html(
         mkMarker('seq-arrow-ACTIVE', '#0284c7', 7) +
         '</defs>';
 
-      // Left Timestamp & Frame Gutter header + vertical divider line at x=100
       const stageStyle =
         'fill: var(--secondary, #f1f5f9); stroke: var(--border, #cbd5e1);';
       const tsStyle =
@@ -3974,13 +5211,13 @@ def generate_flow_html(
       const stgTxtStyle = 'fill: var(--foreground, #1e293b);';
 
       out += `<g class="seq-gutter">` +
-        `<rect class="seq-stage-box" x="8" y="8" width="86" height="30" ` +
-        `rx="6" fill="#f1f5f9" stroke="#cbd5e1" style="${{stageStyle}}" ` +
+        `<rect class="seq-stage-box" x="8" y="6" width="86" height="26" ` +
+        `rx="5" fill="#f1f5f9" stroke="#cbd5e1" style="${{stageStyle}}" ` +
         `stroke-width="1" />` +
-        `<text class="seq-ts-text" x="51" y="27" text-anchor="middle" ` +
-        `font-size="10" font-weight="600" font-family="monospace" ` +
+        `<text class="seq-ts-text" x="51" y="23" text-anchor="middle" ` +
+        `font-size="9.5" font-weight="600" font-family="monospace" ` +
         `fill="#475569" style="${{tsStyle}}">#SEQ / +TIME</text>` +
-        `<line x1="100" y1="8" x2="100" y2="${{svgHeight - 12}}" ` +
+        `<line x1="100" y1="6" x2="100" y2="${{svgHeight - 10}}" ` +
         `stroke="#cbd5e1" style="stroke: var(--border, #cbd5e1);" ` +
         `stroke-width="1" />` +
         `</g>`;
@@ -3992,14 +5229,14 @@ def generate_flow_html(
           : colName;
         out += `<g class="participant-column">` +
           `<line class="participant-lifeline" x1="${{x}}" ` +
-          `y1="${{headerHeight - 6}}" x2="${{x}}" y2="${{svgHeight - 12}}" ` +
+          `y1="${{headerHeight - 6}}" x2="${{x}}" y2="${{svgHeight - 10}}" ` +
           `stroke="#cbd5e1" style="stroke: var(--border, #cbd5e1);" ` +
           `stroke-width="1.5" stroke-dasharray="4 4" />` +
-          `<rect class="seq-participant-box" x="${{x - 84}}" y="8" ` +
-          `width="168" height="30" rx="6" fill="#ffffff" stroke="#cbd5e1" ` +
+          `<rect class="seq-participant-box" x="${{x - 84}}" y="6" ` +
+          `width="168" height="26" rx="5" fill="#ffffff" stroke="#cbd5e1" ` +
           `style="${{cardStyle}}" stroke-width="1.2" />` +
-          `<text class="seq-participant-text" x="${{x}}" y="27" ` +
-          `text-anchor="middle" font-size="11" font-weight="600" ` +
+          `<text class="seq-participant-text" x="${{x}}" y="23" ` +
+          `text-anchor="middle" font-size="10.5" font-weight="600" ` +
           `fill="#0f172a" style="${{fgStyle}}">` +
           `${{escapeXml(label)}}</text></g>`;
       }});
@@ -4007,11 +5244,11 @@ def generate_flow_html(
       if (renderItems.length === 0) {{
         const midW = Math.round((108 + svgWidth - 16) / 2);
         out += `<g class="stage-divider">` +
-          `<rect class="seq-stage-box" x="108" y="70" ` +
-          `width="${{svgWidth - 124}}" height="28" rx="6" fill="#f1f5f9" ` +
+          `<rect class="seq-stage-box" x="108" y="64" ` +
+          `width="${{svgWidth - 124}}" height="24" rx="5" fill="#f1f5f9" ` +
           `stroke="#cbd5e1" style="${{stageStyle}}" />` +
-          `<text class="seq-stage-text" x="${{midW}}" y="88" ` +
-          `text-anchor="middle" font-size="11" font-family="monospace" ` +
+          `<text class="seq-stage-text" x="${{midW}}" y="80" ` +
+          `text-anchor="middle" font-size="10.5" font-family="monospace" ` +
           `fill="#1e293b" style="${{stgTxtStyle}}">` +
           `No matching frames in sequence view</text></g>`;
         svg.innerHTML = out;
@@ -4025,17 +5262,18 @@ def generate_flow_html(
           const midW = Math.round(stageX + stageW / 2);
           out += `<g class="stage-divider">` +
             `<rect class="seq-stage-box" x="${{stageX}}" ` +
-            `y="${{item.y - 12}}" width="${{stageW}}" height="22" rx="4" ` +
+            `y="${{item.y - 10}}" width="${{stageW}}" height="18" rx="4" ` +
             `fill="#f1f5f9" stroke="#cbd5e1" style="${{stageStyle}}" ` +
             `stroke-width="1" />` +
             `<text class="seq-stage-text" x="${{midW}}" y="${{item.y + 3}}" ` +
-            `text-anchor="middle" font-size="10" font-weight="600" ` +
+            `text-anchor="middle" font-size="9.5" font-weight="600" ` +
             `font-family="monospace" fill="#1e293b" style="${{stgTxtStyle}}">` +
             `STAGE: ${{escapeXml(item.stage)}}</text></g>`;
         }} else if (item.type === 'msg') {{
           const ev = item.ev;
           const realIdx = item.realIdx;
           const isSelected = realIdx === currentIndex;
+          const isErr = Boolean(ev.details && ev.details.is_error);
           const y = item.y;
 
           let srcCol = 0;
@@ -4052,31 +5290,28 @@ def generate_flow_html(
 
           const x1 = colX[srcCol];
           const x2 = colX[dstCol];
-          const strokeColor = getLayerStrokeColor(ev.layer);
+          const strokeColor = isErr ? '#dc2626' : getLayerStrokeColor(ev.layer);
+          const defaultMarkerId = getLayerMarkerId(ev.layer);
           const markerId = isSelected
             ? 'seq-arrow-ACTIVE'
-            : getLayerMarkerId(ev.layer);
-          const strokeWidth = isSelected ? '2.6' : '1.7';
-          const relTs = Math.max(0, (ev.timestamp || 0) - baseTs).toFixed(3);
+            : defaultMarkerId;
+          const strokeWidth = isSelected ? '2.4' : '1.6';
+          const relTs = Math.max(0, (ev.timestamp || 0) - BASE_TS).toFixed(3);
           const layerUpper = String(ev.layer || 'RAW').toUpperCase();
           const sub = ev.sublayer && ev.sublayer !== ev.layer
             ? `${{layerUpper}} • ${{ev.sublayer}}`
             : layerUpper;
-          // The frame number is already in the left gutter. Long titles keep
-          // their head and tail, where command names such as
-          // AddOrUpdateWiFiNetwork sit.
           const rawTitle = `[${{sub}}] ${{ev.title || ''}}`;
-          const compactTitle = rawTitle.length > 48
+          const compactTitle = rawTitle.length > 52
             ? rawTitle.replace(/\\(0x[0-9a-fA-F]+\\)/g, '')
                 .replace(/\\s+/g, ' ')
             : rawTitle;
-          const shortTitle = compactTitle.length > 48
-            ? compactTitle.slice(0, 18) + '…' + compactTitle.slice(-29)
+          const shortTitle = compactTitle.length > 52
+            ? compactTitle.slice(0, 20) + '…' + compactTitle.slice(-31)
             : compactTitle;
           const isIntent = ev.details && ev.details.evidence === 'controller_intent';
           const isRelay = ev.details && ev.details.evidence === 'relay';
           const isLog = ev.details && ev.details.evidence === 'device_log';
-          const isWire = ev.details && ev.details.evidence === 'wire';
           const isHostHci = ev.details && ev.details.evidence === 'host_hci';
           let dash = '';
           if (isIntent) dash = ' stroke-dasharray="8 8" opacity="0.6"';
@@ -4085,50 +5320,50 @@ def generate_flow_html(
           else if (isHostHci) dash = ' stroke-dasharray="6 3"';
           const fw = isSelected ? '600' : '500';
           const pillW = Math.max(
-            128,
-            Math.min(340, shortTitle.length * 6.2 + 16)
+            124,
+            Math.min(350, shortTitle.length * 6.0 + 14)
           );
           const pillStyle =
             `fill: var(--card, #ffffff); stroke: ${{strokeColor}};`;
           const selStyle =
             'fill: var(--secondary, #e0f2fe); stroke: var(--primary, #0284c7);';
 
-          out += `<g id="seq-row-${{realIdx}}" ` +
+          out += `<g id="seq-row-${{realIdx}}" data-seq-idx="${{realIdx}}" ` +
             `class="message-arrow-group cursor-pointer" ` +
             `onclick="selectFrame(${{realIdx}})">`;
           if (isSelected) {{
-            out += `<rect class="seq-row-selected" x="6" y="${{y - 22}}" ` +
-              `width="${{svgWidth - 12}}" height="36" rx="6" ` +
+            out += `<rect class="seq-row-bg seq-row-selected" x="6" y="${{y - 16}}" ` +
+              `width="${{svgWidth - 12}}" height="28" rx="5" ` +
               `fill="#e0f2fe" stroke="#0284c7" style="${{selStyle}}" ` +
               `stroke-width="1.2" opacity="0.9" />`;
           }} else {{
-            out += `<rect x="6" y="${{y - 22}}" width="${{svgWidth - 12}}" ` +
-              `height="36" rx="6" fill="transparent" />`;
+            out += `<rect class="seq-row-bg" x="6" y="${{y - 16}}" width="${{svgWidth - 12}}" ` +
+              `height="28" rx="5" fill="transparent" />`;
           }}
 
-          // Dedicated Left Timestamp & Frame Gutter (x = 0..96px)
-          out += `<text class="seq-ts-text" x="12" y="${{y - 5}}" ` +
-            `font-size="9.5" font-weight="600" font-family="monospace" ` +
+          out += `<text class="seq-ts-text" x="12" y="${{y - 3}}" ` +
+            `font-size="9" font-weight="600" font-family="monospace" ` +
             `fill="#475569" style="${{tsStyle}}">#${{realIdx + 1}}</text>` +
-            `<text class="seq-ts-text" x="12" y="${{y + 8}}" ` +
-            `font-size="9.5" font-family="monospace" fill="#475569" ` +
+            `<text class="seq-ts-text" x="12" y="${{y + 7}}" ` +
+            `font-size="9" font-family="monospace" fill="#475569" ` +
             `style="${{tsStyle}}">+${{relTs}}s</text>`;
 
           if (srcCol === dstCol) {{
-            const loopW = 42;
+            const loopW = 36;
             const labelX = x1 + loopW + 8;
-            const pathD = `M ${{x1}} ${{y - 5}} ` +
-              `C ${{x1 + loopW}} ${{y - 14}}, ` +
-              `${{x1 + loopW}} ${{y + 10}}, ${{x1 + 4}} ${{y + 5}}`;
+            const pathD = `M ${{x1}} ${{y - 4}} ` +
+              `C ${{x1 + loopW}} ${{y - 11}}, ` +
+              `${{x1 + loopW}} ${{y + 8}}, ${{x1 + 4}} ${{y + 4}}`;
             out += `<path d="${{pathD}}" fill="none" ` +
               `stroke="${{strokeColor}}" stroke-width="${{strokeWidth}}"` +
-              `${{dash}} marker-end="url(#${{markerId}})" />` +
+              `${{dash}} data-default-marker="url(#${{defaultMarkerId}})" ` +
+              `marker-end="url(#${{markerId}})" />` +
               `<rect class="seq-pill-bg" x="${{labelX - 4}}" ` +
-              `y="${{y - 11}}" width="${{pillW}}" height="16" rx="4" ` +
+              `y="${{y - 9}}" width="${{pillW}}" height="15" rx="4" ` +
               `fill="#ffffff" stroke="${{strokeColor}}" ` +
               `style="${{pillStyle}}" stroke-width="0.9" />` +
               `<text class="seq-msg-text" x="${{labelX + 2}}" ` +
-              `y="${{y + 1}}" font-size="10" font-weight="${{fw}}" ` +
+              `y="${{y + 2}}" font-size="9.5" font-weight="${{fw}}" ` +
               `fill="#0f172a" style="${{fgStyle}}">` +
               `${{escapeXml(shortTitle)}}</text>`;
           }} else {{
@@ -4139,26 +5374,18 @@ def generate_flow_html(
             out += `<line x1="${{x1}}" y1="${{y + 4}}" x2="${{endX}}" ` +
               `y2="${{y + 4}}" stroke="${{strokeColor}}" ` +
               `stroke-width="${{strokeWidth}}"${{dash}} ` +
+              `data-default-marker="url(#${{defaultMarkerId}})" ` +
               `marker-end="url(#${{markerId}})" />` +
-              `<circle cx="${{x1}}" cy="${{y + 4}}" r="3" ` +
+              `<circle cx="${{x1}}" cy="${{y + 4}}" r="2.5" ` +
               `fill="${{strokeColor}}" />` +
-              `<rect class="seq-pill-bg" x="${{pillX}}" y="${{y - 17}}" ` +
-              `width="${{pillW}}" height="16" rx="4" fill="#ffffff" ` +
+              `<rect class="seq-pill-bg" x="${{pillX}}" y="${{y - 13}}" ` +
+              `width="${{pillW}}" height="14" rx="4" fill="#ffffff" ` +
               `stroke="${{strokeColor}}" style="${{pillStyle}}" ` +
               `stroke-width="0.9" />` +
-              `<text class="seq-msg-text" x="${{midX}}" y="${{y - 5}}" ` +
-              `text-anchor="middle" font-size="10" font-weight="${{fw}}" ` +
+              `<text class="seq-msg-text" x="${{midX}}" y="${{y - 3}}" ` +
+              `text-anchor="middle" font-size="9.5" font-weight="${{fw}}" ` +
               `fill="#0f172a" style="${{fgStyle}}">` +
               `${{escapeXml(shortTitle)}}</text>`;
-            if (isSelected) {{
-              out += `<circle r="4.5" fill="#0284c7" ` +
-                `style="fill: var(--primary, #0284c7);">` +
-                `<animate attributeName="cx" from="${{x1}}" to="${{endX}}" ` +
-                `dur="0.9s" repeatCount="indefinite" />` +
-                `<animate attributeName="cy" from="${{y + 4}}" ` +
-                `to="${{y + 4}}" dur="0.9s" repeatCount="indefinite" />` +
-                `</circle>`;
-            }}
           }}
           out += `</g>`;
         }}
@@ -4166,61 +5393,127 @@ def generate_flow_html(
 
       svg.innerHTML = out;
 
-      const activeRowEl = document.getElementById(`seq-row-${{currentIndex}}`);
-      const seqBox = document.getElementById('sequence-diagram-container');
-      if (activeRowEl && seqBox) {{
-        const rowBBox = activeRowEl.getBBox ? activeRowEl.getBBox() : null;
-        if (rowBBox) {{
-          const halfH = seqBox.clientHeight / 2;
-          const targetTop = Math.max(0, rowBBox.y - halfH + 24);
-          seqBox.scrollTop = targetTop;
+      if (scrollToSelected) {{
+        const activeRowEl = document.getElementById(`seq-row-${{currentIndex}}`);
+        const seqBox = document.getElementById('sequence-diagram-container');
+        if (activeRowEl && seqBox) {{
+          const rowBBox = activeRowEl.getBBox ? activeRowEl.getBBox() : null;
+          if (rowBBox) {{
+            const halfH = seqBox.clientHeight / 2;
+            seqBox.scrollTop = Math.max(0, rowBBox.y - halfH + 16);
+          }}
         }}
       }}
     }}
 
-    function getFilteredEvents() {{
-      if (activeFilter === 'DECRYPTED_WIRE') {{
-        return ALL_EVENTS.filter((ev) => {{
-          const d = ev.details || {{}};
-          const isDecr = d.decrypted || (ev.layer === 'MATTER' && (d.evidence === 'wire' || d.evidence === 'host_hci'));
-          if (!isDecr) return false;
-          if (searchQuery) {{
-            const q = searchQuery.toLowerCase();
-            const matchTitle = (ev.title || '').toLowerCase().includes(q);
-            const matchSrc = (ev.src || '').toLowerCase().includes(q);
-            const matchDst = (ev.dst || '').toLowerCase().includes(q);
-            const matchSummary = (ev.summary || '').toLowerCase().includes(q);
-            const matchSublayer = (ev.sublayer || '').toLowerCase().includes(q);
-            if (!matchTitle && !matchSrc && !matchDst && !matchSummary && !matchSublayer) {{
-              return false;
-            }}
-          }}
-          return true;
-        }});
-      }}
+    function matchesSearch(ev, q) {{
+      if (!q) return true;
+      if ((ev.title || '').toLowerCase().includes(q)) return true;
+      if ((ev.src || '').toLowerCase().includes(q)) return true;
+      if ((ev.dst || '').toLowerCase().includes(q)) return true;
+      if ((ev.summary || '').toLowerCase().includes(q)) return true;
+      if ((ev.sublayer || '').toLowerCase().includes(q)) return true;
+      const dec = ev.details && ev.details.decoded_summary;
+      if (dec && String(dec).toLowerCase().includes(q)) return true;
+      const st = ev.details && ev.details.matter_status;
+      if (st && String(st).toLowerCase().includes(q)) return true;
+      return false;
+    }}
+
+    function rebuildFilteredIndices() {{
+      const q = searchQuery.toLowerCase();
+      const next = [];
+      const posMap = new Map();
       const isAllSelected =
         activeFilter === 'ALL' && activeLayers.size >= ALL_LAYER_NAMES.length;
-      return ALL_EVENTS.filter((ev) => {{
-        if (!isAllSelected && !activeLayers.has(ev.layer)) return false;
-        if (searchQuery) {{
-          const q = searchQuery.toLowerCase();
-          const matchTitle = (ev.title || '').toLowerCase().includes(q);
-          const matchSrc = (ev.src || '').toLowerCase().includes(q);
-          const matchDst = (ev.dst || '').toLowerCase().includes(q);
-          const matchSummary = (ev.summary || '').toLowerCase().includes(q);
-          const matchSublayer = (ev.sublayer || '').toLowerCase().includes(q);
-          if (
-            !matchTitle &&
-            !matchSrc &&
-            !matchDst &&
-            !matchSummary &&
-            !matchSublayer
-          ) {{
-            return false;
-          }}
+      for (let i = 0; i < ALL_EVENTS.length; i++) {{
+        const ev = ALL_EVENTS[i];
+        const d = ev.details || {{}};
+        if (activeFilter === 'DECRYPTED_WIRE') {{
+          const isDecr = d.decrypted || (ev.layer === 'MATTER' && (d.evidence === 'wire' || d.evidence === 'host_hci'));
+          if (!isDecr) continue;
+          if (activeLayers.size < ALL_LAYER_NAMES.length && !activeLayers.has(ev.layer)) continue;
+        }} else if (activeFilter === 'ERRORS') {{
+          if (!d.is_error) continue;
+          if (activeLayers.size < ALL_LAYER_NAMES.length && !activeLayers.has(ev.layer)) continue;
+        }} else if (!isAllSelected && !activeLayers.has(ev.layer)) {{
+          continue;
         }}
-        return true;
-      }});
+        if (q && !matchesSearch(ev, q)) continue;
+        posMap.set(i, next.length);
+        next.push(i);
+      }}
+      filteredIndices = next;
+      filteredPosByIdx = posMap;
+      lastRenderedRange = [-1, -1];
+      const counter = document.getElementById('event-list-counter');
+      if (counter) {{
+        counter.innerText = `Showing ${{filteredIndices.length}} of ${{ALL_EVENTS.length}} frames`;
+      }}
+    }}
+
+    function buildVirtualRow(realIdx, pos) {{
+      const ev = ALL_EVENTS[realIdx];
+      const d = ev.details || {{}};
+      const isSelected = realIdx === currentIndex;
+      const isErr = Boolean(d.is_error);
+      const row = document.createElement('div');
+      row.setAttribute('data-idx', String(realIdx));
+      row.className = 'vrow' + (isErr ? ' vrow-error' : '') + (isSelected ? ' vrow-selected' : '');
+      row.style.top = `${{pos * ROW_H}}px`;
+      row.onclick = () => selectFrame(realIdx, {{ scroll: false }});
+
+      const relTs = Math.max(0, (ev.timestamp || 0) - BASE_TS).toFixed(3);
+      const isDecr = d.decrypted || (ev.layer === 'MATTER' && (d.evidence === 'wire' || d.evidence === 'host_hci'));
+      const decrBadge = isDecr
+        ? '<span class="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-700 border border-amber-500/40">DECRYPTED</span>'
+        : '';
+      const errLabel = d.matter_status ? String(d.matter_status) : 'ERROR';
+      const errBadge = isErr
+        ? `<span class="err-badge">${{escapeXml(errLabel)}}</span>`
+        : '';
+      const decSum = d.decoded_summary ? String(d.decoded_summary) : '';
+      const titleStr = String(ev.title || '');
+      const decHtml = (decSum && !titleStr.includes(decSum))
+        ? `<span class="vrow-dec">— ${{escapeXml(decSum)}}</span>`
+        : '';
+
+      row.innerHTML =
+        `<span class="vrow-ts">+${{relTs}}s</span>` +
+        `<span class="px-1 py-0.2 rounded text-[9px] font-semibold uppercase ${{layerBadgeClass(ev.layer)}}">${{escapeXml(String(ev.layer))}}</span>` +
+        `${{decrBadge}}${{errBadge}}` +
+        `<span class="vrow-title">${{escapeXml(String(ev.title))}}${{decHtml}}</span>` +
+        `<span class="vrow-route">${{escapeXml(String(ev.src))}} ➔ ${{escapeXml(String(ev.dst))}}</span>` +
+        `<span class="vrow-sub">${{escapeXml(String(ev.sublayer))}}</span>`;
+      return row;
+    }}
+
+    function renderVirtualRows(force) {{
+      const container = document.getElementById('events-container');
+      const spacer = document.getElementById('events-spacer');
+      if (!container || !spacer) return;
+      const total = filteredIndices.length;
+      if (total === 0) {{
+        spacer.style.height = '40px';
+        spacer.innerHTML = '<div class="p-4 text-center text-xs text-[var(--muted-foreground)]">No matching frames found</div>';
+        lastRenderedRange = [0, 0];
+        return;
+      }}
+      spacer.style.height = `${{total * ROW_H}}px`;
+      const scrollTop = container.scrollTop || 0;
+      const viewH = container.clientHeight || 640;
+      const first = Math.max(0, Math.floor(scrollTop / ROW_H) - 10);
+      const last = Math.min(total, Math.ceil((scrollTop + viewH) / ROW_H) + 10);
+      if (!force && first === lastRenderedRange[0] && last === lastRenderedRange[1]) {{
+        return;
+      }}
+      lastRenderedRange = [first, last];
+      const frag = document.createDocumentFragment();
+      for (let pos = first; pos < last; pos++) {{
+        frag.appendChild(buildVirtualRow(filteredIndices[pos], pos));
+      }}
+      spacer.innerHTML = '';
+      spacer.appendChild(frag);
     }}
 
     function syncLayerControlStyles() {{
@@ -4232,16 +5525,29 @@ def generate_flow_html(
       topButtons.forEach(btn => {{
         const btnLayer = btn.id.replace('filter-btn-', '');
         const isActive =
-          (btnLayer === 'ALL' && isAll && activeFilter !== 'DECRYPTED_WIRE') ||
+          (btnLayer === 'ALL' && isAll && activeFilter !== 'DECRYPTED_WIRE' && activeFilter !== 'ERRORS') ||
           (btnLayer === 'DECRYPTED_WIRE' && activeFilter === 'DECRYPTED_WIRE') ||
-          (btnLayer !== 'ALL' && btnLayer !== 'DECRYPTED_WIRE' && !isAll && activeFilter !== 'DECRYPTED_WIRE' && activeLayers.has(btnLayer));
-        btn.className = isActive ? TOP_FILTER_ACTIVE : TOP_FILTER_IDLE;
+          (btnLayer === 'ERRORS' && activeFilter === 'ERRORS') ||
+          (btnLayer !== 'ALL' && btnLayer !== 'DECRYPTED_WIRE' && btnLayer !== 'ERRORS' && !isAll && activeFilter !== 'DECRYPTED_WIRE' && activeFilter !== 'ERRORS' && activeLayers.has(btnLayer));
+        if (btnLayer === 'ERRORS') {{
+          btn.className = isActive
+            ? 'err-filter-pill-active focus-visible:ring-2 focus-visible:ring-[var(--ring)]'
+            : (FIRST_ERROR_INDEX >= 0
+                ? 'err-filter-pill focus-visible:ring-2 focus-visible:ring-[var(--ring)]'
+                : TOP_FILTER_IDLE);
+        }} else if (btnLayer === 'DECRYPTED_WIRE') {{
+          btn.className = isActive
+            ? 'decr-filter-pill-active focus-visible:ring-2 focus-visible:ring-[var(--ring)]'
+            : 'decr-filter-pill focus-visible:ring-2 focus-visible:ring-[var(--ring)]';
+        }} else {{
+          btn.className = isActive ? TOP_FILTER_ACTIVE : TOP_FILTER_IDLE;
+        }}
       }});
 
       ALL_LAYER_NAMES.forEach(layer => {{
         const pill = document.getElementById(`overlay-toggle-${{layer}}`);
         const chk = document.getElementById(`overlay-check-${{layer}}`);
-        const on = (isAll && activeFilter !== 'DECRYPTED_WIRE') || activeLayers.has(layer);
+        const on = (isAll && activeFilter !== 'DECRYPTED_WIRE' && activeFilter !== 'ERRORS') || activeLayers.has(layer);
         if (chk) {{
           chk.innerText = on ? '[✓]' : '[ ]';
           chk.className = on
@@ -4255,10 +5561,12 @@ def generate_flow_html(
 
       const hasSet = (targets) =>
         !isAll &&
+        activeFilter !== 'DECRYPTED_WIRE' &&
+        activeFilter !== 'ERRORS' &&
         activeLayers.size === targets.length &&
         targets.every(t => activeLayers.has(t));
       const presetMap = [
-        ['btn-preset-all', isAll],
+        ['btn-preset-all', isAll && activeFilter === 'ALL'],
         ['btn-preset-matter', hasSet(['MATTER'])],
         ['btn-preset-thread', hasSet(['THREAD'])],
         ['btn-preset-bt', hasSet(['BT'])],
@@ -4274,6 +5582,15 @@ def generate_flow_html(
       }});
     }}
 
+    function applyFilterChange() {{
+      syncLayerControlStyles();
+      rebuildFilteredIndices();
+      const container = document.getElementById('events-container');
+      if (container) container.scrollTop = 0;
+      renderVirtualRows(true);
+      renderSequenceDiagram(false);
+    }}
+
     function setLayerPreset(preset) {{
       if (preset === 'ALL') {{
         activeFilter = 'ALL';
@@ -4282,12 +5599,12 @@ def generate_flow_html(
         activeLayers = new Set(preset);
         activeFilter = preset.length === 1 ? preset[0] : 'CUSTOM';
       }}
-      syncLayerControlStyles();
-      renderEventsList();
-      renderSequenceDiagram();
+      applyFilterChange();
     }}
 
     function toggleLayerOverlay(layer) {{
+      const isSpecialFilter =
+        activeFilter === 'ERRORS' || activeFilter === 'DECRYPTED_WIRE';
       const allActive =
         activeFilter === 'ALL' && activeLayers.size >= ALL_LAYER_NAMES.length;
       if (allActive) {{
@@ -4298,110 +5615,139 @@ def generate_flow_html(
           activeLayers.delete(layer);
         }} else {{
           activeLayers = new Set(ALL_LAYER_NAMES);
-          activeFilter = 'ALL';
-          syncLayerControlStyles();
-          renderEventsList();
-          renderSequenceDiagram();
+          if (!isSpecialFilter) activeFilter = 'ALL';
+          applyFilterChange();
           return;
         }}
       }} else {{
         activeLayers.add(layer);
       }}
-      if (activeLayers.size >= ALL_LAYER_NAMES.length) {{
-        activeFilter = 'ALL';
-      }} else if (activeLayers.size === 1) {{
-        activeFilter = Array.from(activeLayers)[0];
-      }} else {{
-        activeFilter = 'CUSTOM';
+      if (!isSpecialFilter) {{
+        if (activeLayers.size >= ALL_LAYER_NAMES.length) {{
+          activeFilter = 'ALL';
+        }} else if (activeLayers.size === 1) {{
+          activeFilter = Array.from(activeLayers)[0];
+        }} else {{
+          activeFilter = 'CUSTOM';
+        }}
       }}
-      syncLayerControlStyles();
-      renderEventsList();
-      renderSequenceDiagram();
+      applyFilterChange();
     }}
 
-    function renderEventsList() {{
-      const container = document.getElementById('events-container');
-      const filtered = getFilteredEvents();
-      document.getElementById('event-list-counter').innerText = `Showing ${{filtered.length}} of ${{ALL_EVENTS.length}} frames`;
-      container.innerHTML = '';
-
-      if (filtered.length === 0) {{
-        container.innerHTML = '<div class="p-4 text-center text-xs text-[var(--muted-foreground)]">No matching frames found</div>';
-        return;
+    function formatDecodedPayloadHtml(decoded) {{
+      if (decoded === null || decoded === undefined) return '';
+      if (typeof decoded !== 'object') {{
+        return `<pre class="insp-pre font-mono">${{escapeXml(String(decoded))}}</pre>`;
       }}
-
-      filtered.forEach((ev) => {{
-        const originalIdx = ALL_EVENTS.indexOf(ev);
-        const isSelected = originalIdx === currentIndex;
-        const row = document.createElement('div');
-        row.className = `p-2.5 rounded-lg cursor-pointer transition-colors border ${{
-          isSelected
-            ? 'bg-[var(--secondary)] border-[var(--primary)] text-[var(--foreground)]'
-            : 'border-transparent hover:bg-[var(--secondary)] text-[var(--muted-foreground)]'
-        }}`;
-        row.onclick = () => selectFrame(originalIdx);
-
-        const isDecr = ev.details && (ev.details.decrypted || (ev.layer === 'MATTER' && (ev.details.evidence === 'wire' || ev.details.evidence === 'host_hci')));
-        const decrBadge = isDecr
-          ? '<span class="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-700 border border-amber-500/40">DECRYPTED</span>'
-          : '';
-        row.innerHTML = `
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${{layerBadgeClass(ev.layer)}}">${{escapeXml(String(ev.layer))}}</span>
-              ${{decrBadge}}
-              <span class="text-xs font-medium text-[var(--foreground)] truncate max-w-[180px]">${{escapeXml(String(ev.title))}}</span>
-            </div>
-            <span class="text-[11px] tabular-nums font-mono">${{ev.timestamp.toFixed(3)}}s</span>
-          </div>
-          <div class="mt-1 flex items-center justify-between text-[11px]">
-            <span class="font-mono text-[10px] text-[var(--muted-foreground)]">${{escapeXml(String(ev.src))}} ➔ ${{escapeXml(String(ev.dst))}}</span>
-            <span class="text-[10px] text-[var(--muted-foreground)] font-mono">${{escapeXml(String(ev.sublayer))}}</span>
-          </div>
-        `;
-        container.appendChild(row);
-      }});
+      if (Array.isArray(decoded)) {{
+        return `<pre class="insp-pre font-mono">${{escapeXml(JSON.stringify(decoded, null, 2))}}</pre>`;
+      }}
+      const copy = Object.assign({{}}, decoded);
+      const rawTlv = copy.tlv;
+      delete copy.tlv;
+      let htmlOut = `<pre class="insp-pre font-mono">${{escapeXml(JSON.stringify(copy, null, 2))}}</pre>`;
+      if (rawTlv !== undefined) {{
+        htmlOut +=
+          `<details class="tlv-details"><summary>Raw TLV structure</summary>` +
+          `<pre class="insp-pre font-mono mt-1">${{escapeXml(JSON.stringify(rawTlv, null, 2))}}</pre>` +
+          `</details>`;
+      }}
+      return htmlOut;
     }}
 
-    function selectFrame(idx) {{
-      if (idx < 0 || idx >= ALL_EVENTS.length) return;
-      currentIndex = idx;
+    function updateInspectorAndHeader(idx) {{
       const ev = ALL_EVENTS[idx];
+      if (!ev) return;
+      const d = ev.details || {{}};
 
-      // Update Slider and Counter
       const slider = document.getElementById('timeline-slider');
-      slider.value = idx;
-      document.getElementById('label-current-idx').innerText = idx + 1;
-      if (ALL_EVENTS.length > 0) {{
-        const baseTs = ALL_EVENTS[0].timestamp;
-        const curTs = ev.timestamp;
-        document.getElementById('time-elapsed').innerText = `${{(curTs - baseTs).toFixed(2)}}s`;
-      }}
+      if (slider) slider.value = idx;
+      const lblIdx = document.getElementById('label-current-idx');
+      if (lblIdx) lblIdx.innerText = idx + 1;
+      const elTime = document.getElementById('time-elapsed');
+      if (elTime) elTime.innerText = `${{Math.max(0, (ev.timestamp || 0) - BASE_TS).toFixed(2)}}s`;
 
-      // Update Swimlane Card
       document.getElementById('active-badge-layer').innerText = ev.layer;
       document.getElementById('active-badge-stage').innerText = ev.stage || 'STAGE';
       document.getElementById('active-title').innerText = ev.title;
-      document.getElementById('active-summary').innerText = ev.summary;
+      document.getElementById('active-summary').innerText = d.decoded_summary || ev.summary || '';
       document.getElementById('active-src').innerText = ev.src;
       document.getElementById('active-dst').innerText = ev.dst;
-      document.getElementById('active-timestamp').innerText = `${{ev.timestamp.toFixed(3)}}s`;
+      document.getElementById('active-timestamp').innerText = `+${{Math.max(0, (ev.timestamp || 0) - BASE_TS).toFixed(3)}}s`;
+      document.getElementById('inspector-status').innerText = `#${{idx + 1}} • ${{ev.layer}}`;
 
-      // Update Inspector Pane 1: Encapsulation Stack
-      const encapBox = document.getElementById('inspector-encapsulation');
-      if (ev.encapsulation && ev.encapsulation.length > 0) {{
-        encapBox.innerHTML = ev.encapsulation
-          .map((layer, i) => `<span class="px-2 py-1 rounded bg-[var(--secondary)] border border-[var(--border)]">${{escapeXml(String(layer))}}</span>${{i < ev.encapsulation.length - 1 ? '<span class="text-[var(--muted-foreground)]">➔</span>' : ''}}`)
-          .join(' ');
+      // Section 1: Exchange Peers + Status + Decoded Payload
+      const peersBox = document.getElementById('inspector-exchange-peers');
+      const exKey = exchangeKeyForEvent(ev);
+      const peers = exKey ? (EXCHANGE_INDEX[exKey] || []) : [];
+      if (peers.length > 1) {{
+        const maxPeers = 20;
+        let visiblePeers = peers;
+        if (peers.length > maxPeers) {{
+          const curPeerPos = peers.indexOf(idx);
+          const half = Math.floor(maxPeers / 2);
+          const pStart = curPeerPos >= 0
+            ? Math.max(0, Math.min(curPeerPos - half, peers.length - maxPeers))
+            : 0;
+          visiblePeers = peers.slice(pStart, pStart + maxPeers);
+        }}
+        let peerHtml = `<span class="text-[11px] font-semibold text-[var(--muted-foreground)] mr-1">Exchange ${{escapeXml(exKey)}}:</span>`;
+        visiblePeers.forEach(pIdx => {{
+          const pEv = ALL_EVENTS[pIdx];
+          const isCur = pIdx === idx;
+          const pErr = Boolean(pEv.details && pEv.details.is_error);
+          const cls = 'ex-chip' + (isCur ? ' ex-chip-active' : '') + (pErr && !isCur ? ' ex-chip-err' : '');
+          const shortLbl = String(pEv.title || '').slice(0, 28);
+          peerHtml += `<button type="button" class="${{cls}}" onclick="ensureVisibleAndSelect(${{pIdx}}, {{ scroll: true }})">#${{pIdx + 1}} ${{escapeXml(shortLbl)}}</button>`;
+        }});
+        if (peers.length > maxPeers) {{
+          peerHtml += `<span class="text-[11px] text-[var(--muted-foreground)]">(+${{peers.length - maxPeers}} more)</span>`;
+        }}
+        peersBox.innerHTML = peerHtml;
       }} else {{
-        encapBox.innerHTML = '<span class="text-[var(--muted-foreground)]">Raw Frame</span>';
+        peersBox.innerHTML = '';
       }}
 
-      // Update Inspector Pane 2: Decoded Protocol Fields Table
+      const errBox = document.getElementById('inspector-error-badge');
+      if (d.is_error || d.matter_status) {{
+        const stText = d.matter_status ? String(d.matter_status) : 'ERROR';
+        const badgeCls = d.is_error ? 'err-badge' : 'ok-badge';
+        errBox.innerHTML = `<span class="${{badgeCls}}">Status: ${{escapeXml(stText)}}</span>`;
+      }} else {{
+        errBox.innerHTML = '';
+      }}
+
+      const decBox = document.getElementById('inspector-decoded-body');
+      let decParts = [];
+      if (d.decoded_summary) {{
+        decParts.push(`<div class="insp-summary-box">${{escapeXml(String(d.decoded_summary))}}</div>`);
+      }}
+      let decJson = null;
+      if (d.decoded_payload !== undefined && d.decoded_payload !== null) {{
+        const formattedDec = formatDecodedPayloadHtml(d.decoded_payload);
+        if (formattedDec) decParts.push(formattedDec);
+        decJson = JSON.stringify(d.decoded_payload);
+      }}
+      if (d.dmg_payload) {{
+        decParts.push(`<pre class="insp-pre font-mono mt-1">${{escapeXml(String(d.dmg_payload))}}</pre>`);
+      }}
+      if (d.sdk_decoded_payload !== undefined && d.sdk_decoded_payload !== null) {{
+        const sdkJson = JSON.stringify(d.sdk_decoded_payload);
+        if (sdkJson !== decJson) {{
+          decParts.push(`<pre class="insp-pre font-mono mt-1">${{escapeXml(JSON.stringify(d.sdk_decoded_payload, null, 2))}}</pre>`);
+        }}
+      }}
+      if (decParts.length === 0) {{
+        const fallback = ev.summary || '(no decoded application payload)';
+        decParts.push(`<div class="text-xs text-[var(--muted-foreground)]">${{escapeXml(String(fallback))}}</div>`);
+      }}
+      decBox.innerHTML = decParts.join('');
+
+      // Section 2: Protocol Fields Table
       const fieldsTable = document.getElementById('inspector-fields-table');
       const rows = [
         ['Event ID', ev.event_id],
-        ['Timestamp', `${{ev.timestamp.toFixed(6)}} s`],
+        ['Timestamp', `${{(ev.timestamp || 0).toFixed(6)}} s`],
         ['Layer', ev.layer],
         ['Sublayer', ev.sublayer],
         ['Stage', ev.stage],
@@ -4410,39 +5756,68 @@ def generate_flow_html(
       ];
       if (ev.channel !== null && ev.channel !== undefined) rows.push(['RF Channel', ev.channel]);
       if (ev.rssi !== null && ev.rssi !== undefined) rows.push(['RSSI', `${{ev.rssi}} dBm`]);
-      if (ev.details) {{
-        for (const [k, v] of Object.entries(ev.details)) {{
-          rows.push([k, typeof v === 'object' ? JSON.stringify(v) : String(v)]);
-        }}
+      for (const [k, v] of Object.entries(d)) {{
+        rows.push([k, typeof v === 'object' ? JSON.stringify(v) : String(v)]);
       }}
       fieldsTable.innerHTML = rows
         .map(([k, v]) => `<tr><td class="p-2 font-medium text-[var(--muted-foreground)]">${{escapeXml(String(k))}}</td><td class="p-2 text-[var(--foreground)] break-all">${{escapeXml(String(v))}}</td></tr>`)
         .join('');
 
-      // Update Inspector Pane 3: Hex Dump and Replay Call
+      // Section 3: Encapsulation Stack
+      const encapBox = document.getElementById('inspector-encapsulation');
+      if (ev.encapsulation && ev.encapsulation.length > 0) {{
+        encapBox.innerHTML = ev.encapsulation
+          .map((layer, i) => `<span class="px-2 py-0.5 rounded bg-[var(--secondary)] border border-[var(--border)]">${{escapeXml(String(layer))}}</span>${{i < ev.encapsulation.length - 1 ? '<span class="text-[var(--muted-foreground)]">➔</span>' : ''}}`)
+          .join(' ');
+      }} else {{
+        encapBox.innerHTML = '<span class="text-[var(--muted-foreground)]">Raw Frame</span>';
+      }}
+
+      // Section 4: Raw Payload Hex
       const hexDumpBox = document.getElementById('inspector-hex-dump');
       if (ev.payload_hex) {{
         hexDumpBox.innerText = formatHexDump(ev.payload_hex);
+      }} else if (d.decoded_payload || d.dmg_payload || d.sdk_decoded_payload) {{
+        hexDumpBox.innerText = '(decoded payload shown above; pass --include-raw-hex to capture raw link-layer bytes)';
       }} else {{
-        hexDumpBox.innerText = '0000   (no payload recorded)';
+        hexDumpBox.innerText = '(no payload recorded — check container log line)';
       }}
+    }}
 
-      const mcpCode = document.getElementById('inspector-mcp-code');
-      if (ev.replay_mcp_call) {{
-        mcpCode.innerText = JSON.stringify(ev.replay_mcp_call, null, 2);
-      }} else {{
-        mcpCode.innerText = JSON.stringify({{
-          tool: "cirque_execute_device_cmd",
-          arguments: {{
-            stage: ev.stage,
-            layer: ev.layer,
-            event_id: ev.event_id
+    function selectFrame(idx, opts) {{
+      if (idx < 0 || idx >= ALL_EVENTS.length) return;
+      const shouldScroll = Boolean(opts && opts.scroll === true);
+      const prevIdx = currentIndex;
+      currentIndex = idx;
+
+      updateInspectorAndHeader(idx);
+
+      // Toggle selection class in place on virtualized event list (zero scroll reset)
+      const container = document.getElementById('events-container');
+      if (container) {{
+        if (prevIdx !== idx) {{
+          const prevEl = container.querySelector(`[data-idx="${{prevIdx}}"]`);
+          if (prevEl) prevEl.classList.remove('vrow-selected');
+        }}
+        const nextEl = container.querySelector(`[data-idx="${{idx}}"]`);
+        if (nextEl) nextEl.classList.add('vrow-selected');
+        if (shouldScroll) {{
+          const pos = filteredPosByIdx.get(idx);
+          if (pos !== undefined) {{
+            const rowTop = pos * ROW_H;
+            const rowBottom = rowTop + ROW_H;
+            if (rowTop < container.scrollTop || rowBottom > container.scrollTop + container.clientHeight) {{
+              container.scrollTop = Math.max(0, rowTop - Math.floor(container.clientHeight / 3));
+              renderVirtualRows(true);
+            }}
           }}
-        }}, null, 2);
+        }}
       }}
 
-      renderEventsList();
-      renderSequenceDiagram();
+      // Swap SVG highlight in place if already rendered; rebuild only if outside current window
+      if (!updateSequenceSelectionInPlace(prevIdx, idx)) {{
+        renderSequenceDiagram(true);
+      }}
     }}
 
     function formatHexDump(hexString) {{
@@ -4464,67 +5839,46 @@ def generate_flow_html(
       return lines.join('\\n');
     }}
 
-    function togglePlay() {{
-      if (isPlaying) {{
-        pauseFlow();
-      }} else {{
-        playFlow();
-      }}
-    }}
-
-    function playFlow() {{
-      if (ALL_EVENTS.length === 0) return;
-      isPlaying = true;
-      document.getElementById('play-pause-icon').innerText = '⏸';
-      document.getElementById('play-pause-label').innerText = 'Pause Stream';
-
-      if (currentIndex >= ALL_EVENTS.length - 1) {{
-        currentIndex = 0;
-      }}
-
-      const intervalMs = Math.max(50, Math.floor(400 / playbackSpeed));
-      clearInterval(playTimer);
-      playTimer = setInterval(() => {{
-        if (currentIndex < ALL_EVENTS.length - 1) {{
-          selectFrame(currentIndex + 1);
-        }} else {{
-          pauseFlow();
-        }}
-      }}, intervalMs);
-    }}
-
-    function pauseFlow() {{
-      isPlaying = false;
-      clearInterval(playTimer);
-      playTimer = null;
-      document.getElementById('play-pause-icon').innerText = '▶';
-      document.getElementById('play-pause-label').innerText = 'Play Stream';
-    }}
-
-    function replayFlow() {{
-      pauseFlow();
-      selectFrame(0);
-      playFlow();
-    }}
-
     function stepFlow(delta) {{
-      pauseFlow();
+      if (filteredIndices.length > 0) {{
+        const curPos = filteredPosByIdx.get(currentIndex);
+        if (curPos !== undefined) {{
+          const nextPos = Math.max(0, Math.min(filteredIndices.length - 1, curPos + delta));
+          selectFrame(filteredIndices[nextPos], {{ scroll: true }});
+          return;
+        }}
+        let pickPos = 0;
+        if (delta > 0) {{
+          const pos = lowerBoundIndices(filteredIndices, currentIndex + 1);
+          pickPos = pos < filteredIndices.length ? pos : 0;
+        }} else {{
+          const pos = lowerBoundIndices(filteredIndices, currentIndex);
+          pickPos = pos > 0 ? pos - 1 : filteredIndices.length - 1;
+        }}
+        selectFrame(filteredIndices[pickPos], {{ scroll: true }});
+        return;
+      }}
       const target = currentIndex + delta;
       if (target >= 0 && target < ALL_EVENTS.length) {{
-        selectFrame(target);
+        selectFrame(target, {{ scroll: true }});
       }}
+    }}
+
+    function ensureVisibleAndSelect(idx, opts) {{
+      if (idx < 0 || idx >= ALL_EVENTS.length) return;
+      if (!filteredPosByIdx.has(idx)) {{
+        activeFilter = 'ALL';
+        activeLayers = new Set(ALL_LAYER_NAMES);
+        searchQuery = '';
+        const searchEl = document.getElementById('search-input');
+        if (searchEl) searchEl.value = '';
+        applyFilterChange();
+      }}
+      selectFrame(idx, opts);
     }}
 
     function onScrubInput(val) {{
-      pauseFlow();
-      selectFrame(parseInt(val, 10));
-    }}
-
-    function setPlaybackSpeed(val) {{
-      playbackSpeed = parseFloat(val) || 1.0;
-      if (isPlaying) {{
-        playFlow();
-      }}
+      selectFrame(parseInt(val, 10), {{ scroll: true }});
     }}
 
     function setLayerFilter(layer, evt) {{
@@ -4532,10 +5886,12 @@ def generate_flow_html(
         setLayerPreset('ALL');
       }} else if (layer === 'DECRYPTED_WIRE') {{
         activeFilter = 'DECRYPTED_WIRE';
-        activeLayers = new Set(['MATTER']);
-        syncLayerControlStyles();
-        renderEventsList();
-        renderSequenceDiagram();
+        activeLayers = new Set(ALL_LAYER_NAMES);
+        applyFilterChange();
+      }} else if (layer === 'ERRORS') {{
+        activeFilter = 'ERRORS';
+        activeLayers = new Set(ALL_LAYER_NAMES);
+        applyFilterChange();
       }} else if (evt && (evt.shiftKey || evt.ctrlKey || evt.metaKey)) {{
         toggleLayerOverlay(layer);
       }} else {{
@@ -4545,49 +5901,75 @@ def generate_flow_html(
 
     function onSearchInput(val) {{
       searchQuery = val.trim();
-      renderEventsList();
-      renderSequenceDiagram();
-    }}
-
-    function copyMcpReplayCall() {{
-      const code = document.getElementById('inspector-mcp-code').innerText;
-      navigator.clipboard.writeText(code).then(() => {{
-        const btn = document.getElementById('btn-copy-mcp');
-        const orig = btn.innerText;
-        btn.innerText = 'Copied!';
-        setTimeout(() => {{ btn.innerText = orig; }}, 1500);
-      }});
-    }}
-
-    function executeReplayStep() {{
-      const btn = document.getElementById('btn-execute-replay-step');
-      const orig = btn.innerText;
-      btn.innerText = 'Replaying...';
-      btn.disabled = true;
-      setTimeout(() => {{
-        btn.innerText = 'Executed Step';
-        setTimeout(() => {{
-          btn.innerText = orig;
-          btn.disabled = false;
-        }}, 1200);
-      }}, 500);
+      applyFilterChange();
     }}
 
     function jumpToStage(value) {{
       const idx = parseInt(value, 10);
       if (!isNaN(idx)) {{
-        pauseFlow();
-        selectFrame(idx);
+        ensureVisibleAndSelect(idx, {{ scroll: true }});
       }}
     }}
 
-    // Initialization
-    window.onload = () => {{
+    function jumpToFirstError() {{
+      if (FIRST_ERROR_INDEX >= 0) {{
+        ensureVisibleAndSelect(FIRST_ERROR_INDEX, {{ scroll: true }});
+      }}
+    }}
+
+    function bootViewer() {{
+      hydrateEvents();
+      const container = document.getElementById('events-container');
+      if (container) {{
+        container.addEventListener('scroll', () => {{
+          if (!scrollRafPending) {{
+            scrollRafPending = true;
+            requestAnimationFrame(() => {{
+              scrollRafPending = false;
+              renderVirtualRows(false);
+            }});
+          }}
+        }});
+      }}
+      document.addEventListener('keydown', (e) => {{
+        const tag = (document.activeElement && document.activeElement.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        if (e.key === 'ArrowDown') {{
+          e.preventDefault();
+          stepFlow(1);
+        }} else if (e.key === 'ArrowUp') {{
+          e.preventDefault();
+          stepFlow(-1);
+        }}
+      }});
       syncLayerControlStyles();
-      renderEventsList();
-      setSeqScope(seqScope);
+      syncSeqScopeButtons();
+      rebuildFilteredIndices();
+      currentIndex = ALL_EVENTS.length > 0
+        ? Math.min(INITIAL_INDEX, ALL_EVENTS.length - 1)
+        : 0;
+      if (container && currentIndex > 0) {{
+        const initPos = filteredPosByIdx.get(currentIndex);
+        if (initPos !== undefined) {{
+          const viewH = container.clientHeight || 640;
+          container.scrollTop = Math.max(0, initPos * ROW_H - Math.floor(viewH / 3));
+        }}
+      }}
+      renderVirtualRows(true);
+      renderSequenceDiagram(true);
       if (ALL_EVENTS.length > 0) {{
-        selectFrame(Math.min(INITIAL_INDEX, ALL_EVENTS.length - 1));
+        updateInspectorAndHeader(currentIndex);
+      }}
+      const loader = document.getElementById('boot-loading');
+      if (loader) loader.style.display = 'none';
+    }}
+
+    // Initialization (single-pass boot; yield 1 frame for large captures so loading banner paints)
+    window.onload = () => {{
+      if (ALL_EVENTS.length > 2000 && typeof requestAnimationFrame === 'function') {{
+        requestAnimationFrame(bootViewer);
+      }} else {{
+        bootViewer();
       }}
     }};
   </script>
@@ -4610,7 +5992,7 @@ def main(argv: Optional[List[str]] = None):
       '--pcap-dir', required=True, help='Directory containing PCAP files'
   )
   parser.add_argument(
-      '--output', required=True, help='Output path for interactive HTML studio'
+      '--output', required=True, help='Output path for interactive HTML flow viewer'
   )
   parser.add_argument(
       '--json-output',
@@ -4636,6 +6018,16 @@ def main(argv: Optional[List[str]] = None):
       action='store_true',
       help='Exit with code 1 if 0 flow events are dissected.',
   )
+  parser.add_argument(
+      '--no-collapse-noise',
+      action='store_true',
+      help='Disable collapsing of repeated BLE ADV/SCAN/empty-LL and Wi-Fi beacons.',
+  )
+  parser.add_argument(
+      '--include-raw-hex',
+      action='store_true',
+      help='Include full raw payload_hex in compact JSON output.',
+  )
   args = parser.parse_args(argv)
 
   dissectors: Dict[str, FlowDissector] = {}
@@ -4645,7 +6037,11 @@ def main(argv: Optional[List[str]] = None):
     dissectors.update(plugin_dissectors)
     layers.update(plugin_layers)
 
-  pcap_events = dissect_pcap_directory(args.pcap_dir, plugins=args.plugin)
+  collapse_noise = not args.no_collapse_noise
+  pcap_events = dissect_pcap_directory(
+      args.pcap_dir,
+      plugins=args.plugin,
+  )
   recorded_events = []
   if args.events_jsonl and os.path.isfile(args.events_jsonl):
     with open(args.events_jsonl, 'r', encoding='utf-8') as f:
@@ -4658,14 +6054,29 @@ def main(argv: Optional[List[str]] = None):
             pass
 
   merged_events = merge_and_sort_flow_events(
-      pcap_events, recorded_events, dissectors=dissectors
+      pcap_events,
+      recorded_events,
+      dissectors=dissectors,
+      collapse_noise=collapse_noise,
   )
-  generate_flow_html(merged_events, args.output, layers=layers)
+  generate_flow_html(
+      merged_events,
+      args.output,
+      layers=layers,
+      include_raw_hex=args.include_raw_hex,
+  )
 
   if args.json_output:
     os.makedirs(os.path.dirname(os.path.abspath(args.json_output)), exist_ok=True)
     with open(args.json_output, 'w', encoding='utf-8') as f:
-      json.dump([ev.to_dict() for ev in merged_events], f, indent=2)
+      json.dump(
+          [
+              ev.to_dict(compact=True, include_raw_hex=args.include_raw_hex)
+              for ev in merged_events
+          ],
+          f,
+          indent=2,
+      )
 
   print(
       f'Dissected {len(merged_events)} cross-layer events. Output:'

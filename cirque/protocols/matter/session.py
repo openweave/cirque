@@ -41,6 +41,17 @@ import re
 import struct
 from typing import Any, Dict, List, Optional, Tuple
 
+from cirque.protocols.matter.tlv import (
+    CLUSTER_NAMES,
+    COMMAND_NAMES,
+    IM_OPCODES,
+    TlvContainer,
+    TlvError,
+    _END_OF_CONTAINER,
+    _MAX_TLV_ELEMENTS,
+    _read_element,
+)
+
 try:  # AES-CCM comes from 'cryptography'; without it nothing is decrypted.
   from cryptography.exceptions import InvalidTag
   from cryptography.hazmat.primitives.ciphers.aead import AESCCM
@@ -90,76 +101,6 @@ SECURE_CHANNEL_OPCODES = {
     0x33: 'CASE_Sigma2Resume',
     0x40: 'StatusReport',
     0x50: 'ICD_CheckIn',
-}
-IM_OPCODES = {
-    0x01: 'StatusResponse',
-    0x02: 'ReadRequest',
-    0x03: 'SubscribeRequest',
-    0x04: 'SubscribeResponse',
-    0x05: 'ReportData',
-    0x06: 'WriteRequest',
-    0x07: 'WriteResponse',
-    0x08: 'InvokeRequest',
-    0x09: 'InvokeResponse',
-    0x0A: 'TimedRequest',
-}
-CLUSTER_NAMES = {
-    0x0003: 'Identify',
-    0x0004: 'Groups',
-    0x0006: 'OnOff',
-    0x0008: 'LevelControl',
-    0x001D: 'Descriptor',
-    0x001F: 'AccessControl',
-    0x0028: 'BasicInformation',
-    0x0029: 'OtaSoftwareUpdateProvider',
-    0x002A: 'OtaSoftwareUpdateRequestor',
-    0x0030: 'GeneralCommissioning',
-    0x0031: 'NetworkCommissioning',
-    0x0033: 'GeneralDiagnostics',
-    0x0035: 'ThreadNetworkDiagnostics',
-    0x0036: 'WiFiNetworkDiagnostics',
-    0x0038: 'TimeSynchronization',
-    0x003C: 'AdministratorCommissioning',
-    0x003E: 'OperationalCredentials',
-    0x003F: 'GroupKeyManagement',
-    0x0046: 'IcdManagement',
-}
-# (cluster, command) -> name, requests and responses alike.
-COMMAND_NAMES = {
-    (0x0003, 0x00): 'Identify',
-    (0x0003, 0x40): 'TriggerEffect',
-    (0x0006, 0x00): 'Off',
-    (0x0006, 0x01): 'On',
-    (0x0006, 0x02): 'Toggle',
-    (0x0030, 0x00): 'ArmFailSafe',
-    (0x0030, 0x01): 'ArmFailSafeResponse',
-    (0x0030, 0x02): 'SetRegulatoryConfig',
-    (0x0030, 0x03): 'SetRegulatoryConfigResponse',
-    (0x0030, 0x04): 'CommissioningComplete',
-    (0x0030, 0x05): 'CommissioningCompleteResponse',
-    (0x0031, 0x00): 'ScanNetworks',
-    (0x0031, 0x01): 'ScanNetworksResponse',
-    (0x0031, 0x02): 'AddOrUpdateWiFiNetwork',
-    (0x0031, 0x03): 'AddOrUpdateThreadNetwork',
-    (0x0031, 0x04): 'RemoveNetwork',
-    (0x0031, 0x05): 'NetworkConfigResponse',
-    (0x0031, 0x06): 'ConnectNetwork',
-    (0x0031, 0x07): 'ConnectNetworkResponse',
-    (0x0031, 0x08): 'ReorderNetwork',
-    (0x003C, 0x00): 'OpenCommissioningWindow',
-    (0x003C, 0x02): 'RevokeCommissioning',
-    (0x003E, 0x00): 'AttestationRequest',
-    (0x003E, 0x01): 'AttestationResponse',
-    (0x003E, 0x02): 'CertificateChainRequest',
-    (0x003E, 0x03): 'CertificateChainResponse',
-    (0x003E, 0x04): 'CSRRequest',
-    (0x003E, 0x05): 'CSRResponse',
-    (0x003E, 0x06): 'AddNOC',
-    (0x003E, 0x07): 'UpdateNOC',
-    (0x003E, 0x08): 'NOCResponse',
-    (0x003E, 0x09): 'UpdateFabricLabel',
-    (0x003E, 0x0A): 'RemoveFabric',
-    (0x003E, 0x0B): 'AddTrustedRootCertificate',
 }
 
 
@@ -511,77 +452,23 @@ def decrypt_message(
 
 
 # -----------------------------------------------------------------------------
-# Matter TLV and Interaction Model naming
+# Matter TLV and Interaction Model naming (delegates to cirque.protocols.matter.tlv)
 # -----------------------------------------------------------------------------
 
-_TLV_INT_SIZES = {0: 1, 1: 2, 2: 4, 3: 8}
-_TLV_TAG_SIZES = {0: 0, 1: 1, 2: 2, 3: 4, 4: 2, 5: 4, 6: 6, 7: 8}
-_END_OF_CONTAINER = object()
 
-
-class TlvError(ValueError):
-  pass
-
-
-def _read_tlv(data: bytes, pos: int) -> Tuple[Any, Any, int]:
-  """Reads one element at `pos`; returns (tag, value, next position)."""
-  if pos >= len(data):
-    raise TlvError('truncated TLV')
-  control = data[pos]
-  pos += 1
-  tag_size = _TLV_TAG_SIZES[control >> 5]
-  if pos + tag_size > len(data):
-    raise TlvError('truncated TLV tag')
-  tag: Any = None
-  if control >> 5 == 1:
-    tag = data[pos]
-  elif tag_size:
-    tag = ('profile', data[pos : pos + tag_size].hex())
-  pos += tag_size
-  etype = control & 0x1F
-  if etype == 0x18:
-    return tag, _END_OF_CONTAINER, pos
-  if etype <= 0x07:
-    size = _TLV_INT_SIZES[etype & 0x03]
-    if pos + size > len(data):
-      raise TlvError('truncated TLV integer')
-    value = int.from_bytes(
-        data[pos : pos + size], 'little', signed=etype <= 0x03
-    )
-    return tag, value, pos + size
-  if etype in (0x08, 0x09):
-    return tag, etype == 0x09, pos
-  if etype == 0x0A:
-    return tag, struct.unpack_from('<f', data, pos)[0], pos + 4
-  if etype == 0x0B:
-    return tag, struct.unpack_from('<d', data, pos)[0], pos + 8
-  if 0x0C <= etype <= 0x13:
-    size = _TLV_INT_SIZES[etype & 0x03]
-    if pos + size > len(data):
-      raise TlvError('truncated TLV length')
-    length = int.from_bytes(data[pos : pos + size], 'little')
-    pos += size
-    if pos + length > len(data):
-      raise TlvError('truncated TLV string')
-    raw = data[pos : pos + length]
-    value = raw.decode('utf-8', 'replace') if etype <= 0x0F else bytes(raw)
-    return tag, value, pos + length
-  if etype == 0x14:
-    return tag, None, pos
-  if etype in (0x15, 0x16, 0x17):
-    items: List[Tuple[Any, Any]] = []
-    while True:
-      sub_tag, sub_value, pos = _read_tlv(data, pos)
-      if sub_value is _END_OF_CONTAINER:
-        return tag, items, pos
-      items.append((sub_tag, sub_value))
-  raise TlvError(f'unknown TLV element type 0x{etype:02x}')
+def _container_to_legacy(value: Any) -> Any:
+  """Converts TlvContainer trees to legacy [(tag, value), ...] lists."""
+  if isinstance(value, TlvContainer):
+    return [(tag, _container_to_legacy(v)) for tag, v in value.items]
+  return value
 
 
 def decode_tlv(data: bytes) -> Any:
   """Decodes one TLV element; containers become [(tag, value), ...]."""
-  _, value, _ = _read_tlv(data, 0)
-  return value
+  _, value, _ = _read_element(data, 0, 0, [_MAX_TLV_ELEMENTS])
+  if value is _END_OF_CONTAINER:
+    raise TlvError('unexpected end-of-container')
+  return _container_to_legacy(value)
 
 
 def _field(container: Any, tag: int, default: Any = None) -> Any:
@@ -725,8 +612,11 @@ def describe_message(proto: Dict[str, Any]) -> Dict[str, Any]:
         out['name'] += f' status=0x{first["status"] or 0:02x}'
       if len(commands) > 1:
         out['name'] += f' +{len(commands) - 1}'
-  elif opcode in (0x02, 0x03):  # ReadRequest / SubscribeRequest
+  elif opcode == 0x02:  # ReadRequest
     out['attributes'] = _attribute_paths(_field(body, 0))
+    out['name'] = op_name + _attr_summary(out['attributes'])
+  elif opcode == 0x03:  # SubscribeRequest
+    out['attributes'] = _attribute_paths(_field(body, 3))
     out['name'] = op_name + _attr_summary(out['attributes'])
   elif opcode == 0x05:  # ReportData
     out['attributes'] = _report_paths(_field(body, 1))
@@ -736,6 +626,6 @@ def describe_message(proto: Dict[str, Any]) -> Dict[str, Any]:
     out['name'] = op_name + _attr_summary(out['attributes'])
   elif opcode == 0x01:  # StatusResponse
     status = _field(body, 0)
-    if isinstance(status, int):
+    if isinstance(status, int) and not isinstance(status, bool):
       out['name'] = f'{op_name} status=0x{status:02x}'
   return out

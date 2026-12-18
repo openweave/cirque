@@ -963,7 +963,7 @@ class CirqueMcpServer:
             'name': 'cirque_generate_flow_visualization',
             'description': (
                 'Dissects PCAP packet captures and merged flow events into an'
-                ' interactive HTML5 Studio and JSON trace.'
+                ' interactive HTML5 flow viewer and JSON trace.'
             ),
             'inputSchema': {
                 'type': 'object',
@@ -2006,7 +2006,7 @@ class CirqueMcpServer:
     if raw_pcap_dir is None:
       raw_pcap_dir = self._pcap_dir
     pcap_dir = self._resolve_allowed_path(raw_pcap_dir, 'pcap_dir')
-    title = args.get('title', 'Cirque Cross-Layer Flow Studio')
+    title = args.get('title', 'Cirque Cross-Layer Flow')
 
     raw_output_html = args.get('output_html')
     if raw_output_html is None:
