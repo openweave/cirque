@@ -1503,8 +1503,21 @@ class TestVirtualWiFiControllerSystem(unittest.TestCase):
     node_pref.container = test_cnt
     node_pref.setup_tap_device('cirque_tap0')
 
+    relay_ports = []
+
     def emu_exec(cmd, **kwargs):
       cmd_str = str(cmd)
+      if 'exec python3' in cmd_str and 'bt_tcp_to_unix_relay.py ' in cmd_str:
+        # start_pty_bridge fails fast unless the relay it launched listens.
+        relay_ports.append(
+            cmd_str.split('bt_tcp_to_unix_relay.py ')[1].split()[0]
+        )
+        return SimpleNamespace(exit_code=0, output=b'')
+      if cmd_str == 'ss -ltnp':
+        rows = [f'LISTEN 0 16 127.0.0.1:{p} 0.0.0.0:*' for p in relay_ports]
+        return SimpleNamespace(
+            exit_code=0, output='\n'.join(rows[-1:]).encode()
+        )
       if 'getprop sys.boot_completed' in cmd_str:
         return SimpleNamespace(exit_code=0, output=b'1\n')
       if 'logcat' in cmd_str:

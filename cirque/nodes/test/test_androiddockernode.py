@@ -34,6 +34,7 @@ from cirque.home.virtual_home_topology import (
 from cirque.nodes.androiddockernode import (
     ADB_QUICK_TIMEOUT_SEC,
     AndroidDockerNode,
+    BT_TCP_RELAY_LAUNCHES,
 )
 from cirque.pcap.summarize_pcap import summarize_pcap
 
@@ -632,7 +633,7 @@ class TestAndroidDockerNode(unittest.TestCase):
         return SimpleNamespace(
             exit_code=0,
             output=(
-                b'LISTEN 0 16 0.0.0.0:23458 0.0.0.0:* '
+                b'LISTEN 0 16 127.0.0.1:23458 0.0.0.0:* '
                 b'users:(("python3",pid=806,fd=3))\n'
             ),
         )
@@ -686,7 +687,7 @@ class TestAndroidDockerNode(unittest.TestCase):
     self.assertIn('pty_bridge target: 10.0.2.2:23458', joined)
     self.assertIn('Sent: BIND android_hci0', joined)
     self.assertIn('bt_tcp_to_unix_relay.py 23458', joined)
-    self.assertIn('0.0.0.0:23458', joined)
+    self.assertIn('127.0.0.1:23458', joined)
     self.assertNotIn('ERROR', joined)
     # Round 1 polled the full bind window before giving up on it.
     bind_polls = [
@@ -3646,6 +3647,8 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
     self.launch_listens = lambda launch: True
     self.relay_launches = []
     self.bridge_launches = []
+    # Ordered 'pkill' / 'relay' / 'bridge' launches, to assert sequencing.
+    self.events = []
     self.listening = False
     self.kill_relay_on_bridge_launch = 0
     self.relay_log = b''
@@ -3658,13 +3661,16 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
       return SimpleNamespace(exit_code=0, output=out)
 
     if 'pkill' in cmd_str:
+      self.events.append('pkill')
       self.listening = False
       return ok()
     if 'exec python3' in cmd_str and 'bt_tcp_to_unix_relay.py' in cmd_str:
+      self.events.append('relay')
       self.relay_launches.append(cmd_str)
       self.listening = self.launch_listens(len(self.relay_launches))
       return ok()
     if 'pty_bridge.log 2>&1 &' in cmd_str:
+      self.events.append('bridge')
       self.bridge_launches.append(cmd_str)
       if len(self.bridge_launches) <= self.kill_relay_on_bridge_launch:
         self.listening = False
@@ -3678,7 +3684,7 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
       )
     if cmd_str == 'ps -ef':
       return ok(b'root 1 0 0 ? 00:00:00 /sbin/init\n')
-    if cmd_str.startswith('tail -n 20 /tmp/bt_tcp_relay.log'):
+    if 'tail -n 20 /tmp/bt_tcp_relay.log' in cmd_str:
       return ok(self.relay_log)
     if 'readlink /dev/bluetooth0' in cmd_str:
       return ok(b'/dev/pts/0\n' if self.listening else b'')
@@ -3687,8 +3693,83 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
           b'' if self.listening else b'connect: Connection refused\n'
       )
     if 'pidof pty_bridge' in cmd_str:
-      return ok(b'')
+      return ok(b'4127\n' if self.listening else b'')
+    if 'dumpsys bluetooth_manager' in cmd_str:
+      return ok(b'Bluetooth Status\n  enabled: true\n  state: ON\n')
+    if 'adb shell id' in cmd_str:
+      return ok(b'uid=0(root)\n')
     return ok(b'ok\n')
+
+  def _start_pty_bridge(self):
+    """Runs start_pty_bridge through the relay branch (str container id)."""
+    self.node.container.id = 'cid'
+    bt_patch_target = (
+        'cirque.capabilities.bluetoothcapability.'
+        'BlueToothCapability.get_or_start_virtual_server'
+    )
+    with (
+        patch.object(
+            self.node, 'ensure_pty_bridge_binary', return_value='/pty_bridge'
+        ),
+        patch(bt_patch_target, return_value=None),
+        patch('cirque.nodes.androiddockernode.time.sleep'),
+    ):
+      return self.node.start_pty_bridge(bt_port=self._PORT)
+
+  def test_start_pty_bridge_restarts_relay_once_before_bridge(self):
+    # A relay left over from an earlier run is replaced, not trusted.
+    self.listening = True
+    with self.assertNoLogs(level='WARNING'):
+      self.assertTrue(self._start_pty_bridge())
+    self.assertEqual(self.events, ['pkill', 'relay', 'bridge'])
+    self.assertIn(' 10.0.2.2 36501 android_hci0 ', self.bridge_launches[0])
+
+  def test_start_pty_bridge_heals_relay_killed_between_attempts(self):
+    self.kill_relay_on_bridge_launch = 1
+    with self.assertLogs(level='WARNING') as logs:
+      self.assertTrue(self._start_pty_bridge())
+    self.assertEqual(
+        self.events,
+        ['pkill', 'relay', 'bridge', 'pkill', 'relay', 'bridge'],
+    )
+    self.assertIn(
+        'not listening before pty_bridge attempt 2; relaunching it',
+        '\n'.join(logs.output),
+    )
+
+  def test_start_pty_bridge_fails_fast_when_relay_never_listens(self):
+    self.launch_listens = lambda launch: False
+    self.relay_log = b'OSError: [Errno 98] Address already in use\n'
+    with (
+        patch.object(self.node, 'archive_bluetooth_diagnostics') as archive,
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      self.assertFalse(self._start_pty_bridge())
+    self.assertEqual(self.events, ['pkill', 'relay'] * BT_TCP_RELAY_LAUNCHES)
+    self.assertEqual(self.bridge_launches, [])
+    archive.assert_called_once_with(reason='bt_tcp_relay_not_listening')
+    joined = '\n'.join(logs.output)
+    self.assertIn('bt_tcp_to_unix_relay never listened on :36501', joined)
+    self.assertIn('[Errno 98] Address already in use', joined)
+
+  def test_start_pty_bridge_stops_when_relay_cannot_be_healed(self):
+    # The relay comes up once, dies under the first bridge, and stays down.
+    self.launch_listens = lambda launch: launch == 1
+    self.kill_relay_on_bridge_launch = 1
+    with (
+        patch.object(self.node, 'archive_bluetooth_diagnostics') as archive,
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      self.assertFalse(self._start_pty_bridge())
+    # One heal launch, then no further (doomed) bridge attempts.
+    self.assertEqual(
+        self.events, ['pkill', 'relay', 'bridge', 'pkill', 'relay']
+    )
+    archive.assert_called_once_with(reason='pty_bridge_launch_failed')
+    self.assertIn(
+        'still not listening before pty_bridge attempt 2',
+        '\n'.join(logs.output),
+    )
 
   def test_relay_ready_on_first_launch(self):
     with (
@@ -3790,14 +3871,31 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
           run_cmd, relay_port=self._PORT
       )
     self.assertFalse(ok)
-    self.assertEqual(len(self.bridge_launches), 3)
-    # Each of the 3 attempts relaunches the relay up to 3 times.
-    self.assertEqual(len(self.relay_launches), 9)
+    # One heal launch; pty_bridge is never started against a dead relay.
+    self.assertEqual(self.events, ['pkill', 'relay'])
+    self.assertEqual(self.bridge_launches, [])
     joined = '\n'.join(logs.output)
     self.assertIn('bt_tcp_to_unix_relay never listened on :36501', joined)
-    self.assertIn('container relay on pty_bridge failure', joined)
+    self.assertIn('not listening on :36501 (launch 1 of 1)', joined)
+    self.assertIn(
+        'still not listening before pty_bridge attempt 1; not launching',
+        joined,
+    )
     self.assertIn('container listeners on :36501: <none>', joined)
     self.assertIn('OSError: boom', joined)
+
+  def test_relay_diagnostics_stay_quiet_without_a_relay_log(self):
+    cmds = []
+
+    def fake_exec(cmd, **kwargs):
+      cmds.append(str(cmd))
+      return self._fake_exec(cmd, **kwargs)
+
+    self.node.container.exec_run = fake_exec
+    diag = self.node._bt_tcp_relay_diagnostics(self._PORT)
+    # No relay was launched: `tail` must not report the missing file.
+    self.assertIn('sh -c "tail -n 20 /tmp/bt_tcp_relay.log 2>/dev/null"', cmds)
+    self.assertIn('relay log (/tmp/bt_tcp_relay.log):\n<empty>', diag)
 
   def test_relay_log_is_archived(self):
     self.relay_log = b'bt_tcp_to_unix_relay: READY 127.0.0.1:36501\n'
@@ -3805,7 +3903,7 @@ class TestBtTcpRelayReadiness(unittest.TestCase):
     self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
 
     def fake_exec(cmd, **kwargs):
-      if str(cmd).startswith('tail -n 200 /tmp/bt_tcp_relay.log'):
+      if 'tail -n 200 /tmp/bt_tcp_relay.log 2>/dev/null' in str(cmd):
         return SimpleNamespace(exit_code=0, output=self.relay_log)
       return self._fake_exec(cmd, **kwargs)
 

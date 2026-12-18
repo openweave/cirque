@@ -1474,7 +1474,13 @@ class AndroidDockerNode(DockerNode):
           f'test -S {BT_TCP_RELAY_SOCK} -a -f {BT_TCP_RELAY_SCRIPT}'
       )
       if sock_chk.exit_code == 0:
-        self._ensure_bt_tcp_relay(bt_port, restart=True)
+        if not self._ensure_bt_tcp_relay(bt_port, restart=True):
+          # pty_bridge reaches the controller only through this relay, so
+          # without a listener every connect is refused: fail fast.
+          self.archive_bluetooth_diagnostics(
+              reason='bt_tcp_relay_not_listening'
+          )
+          return False
         relay_port = bt_port
         target_host = '10.0.2.2'
 
@@ -1623,7 +1629,10 @@ class AndroidDockerNode(DockerNode):
         for line in self._adb_text('ss -ltnp').splitlines()
         if f':{bt_port} ' in line
     ]
-    relay_log = self._adb_text(f'tail -n 20 {BT_TCP_RELAY_LOG}')
+    # The log only exists once a relay was launched; stay quiet otherwise.
+    relay_log = self._adb_text(
+        f'sh -c "tail -n 20 {BT_TCP_RELAY_LOG} 2>/dev/null"'
+    )
     return (
         f'\n  container relay processes: {relay_lines or "<none>"}'
         f'\n  container listeners on :{bt_port}: {listen_lines or "<none>"}'
@@ -1631,16 +1640,23 @@ class AndroidDockerNode(DockerNode):
         + (relay_log or '<empty>')
     )
 
-  def _ensure_bt_tcp_relay(self, bt_port: int, restart: bool = False) -> bool:
+  def _ensure_bt_tcp_relay(
+      self,
+      bt_port: int,
+      restart: bool = False,
+      launches: int = BT_TCP_RELAY_LAUNCHES,
+  ) -> bool:
     """Starts the container TCP-to-Unix relay until it listens on bt_port.
 
     Args:
       bt_port: TCP port the relay listens on (127.0.0.1 in the container).
       restart: Relaunch the relay even if a listener is already present.
+      launches: Maximum number of relay launches to try.
 
     Returns:
-      True once a listener on bt_port is observed, False after
-      BT_TCP_RELAY_LAUNCHES launches without one.
+      True once a listener on bt_port is observed, False after `launches`
+      launches without one. Callers must not start pty_bridge on False: it
+      would only get its connect refused.
     """
     if not restart and self._bt_tcp_relay_listening(bt_port):
       return True
@@ -1649,7 +1665,7 @@ class AndroidDockerNode(DockerNode):
         f'> {BT_TCP_RELAY_LOG} 2>&1'
     )
     polls = max(1, int(BT_TCP_RELAY_READY_TIMEOUT_SEC / BT_TCP_RELAY_POLL_SEC))
-    for launch in range(1, BT_TCP_RELAY_LAUNCHES + 1):
+    for launch in range(1, launches + 1):
       self.container.exec_run(
           'sh -c "pkill -9 -f \\"[b]t_tcp_to_unix_relay.py\\" || true"'
       )
@@ -1669,7 +1685,7 @@ class AndroidDockerNode(DockerNode):
           'bt_tcp_to_unix_relay not listening on :%d (launch %d of %d)%s',
           bt_port,
           launch,
-          BT_TCP_RELAY_LAUNCHES,
+          launches,
           self._bt_tcp_relay_diagnostics(bt_port),
       )
     logging.error('bt_tcp_to_unix_relay never listened on :%d', bt_port)
@@ -1683,8 +1699,9 @@ class AndroidDockerNode(DockerNode):
     Args:
       run_cmd: Guest shell command that starts pty_bridge in the background.
       relay_port: Port of the container TCP-to-Unix relay pty_bridge connects
-        to, if any. The relay is checked, and relaunched if it is not
-        listening, before every attempt.
+        to, if any. The relay is checked before every attempt and relaunched
+        once if it is not listening; if it still is not, the remaining
+        attempts are skipped because they could only be refused.
 
     Returns:
       `(pts_verified, readlink_output)`; `readlink_output` is the last
@@ -1705,7 +1722,15 @@ class AndroidDockerNode(DockerNode):
             attempt,
             self._bt_tcp_relay_diagnostics(relay_port),
         )
-        self._ensure_bt_tcp_relay(relay_port, restart=True)
+        if not self._ensure_bt_tcp_relay(
+            relay_port, restart=True, launches=1
+        ):
+          logging.error(
+              'bt_tcp_to_unix_relay still not listening before pty_bridge '
+              'attempt %d; not launching pty_bridge',
+              attempt,
+          )
+          break
       self._exec_adb(
           'adb shell killall pty_bridge 2>/dev/null',
           timeout_sec=ADB_QUICK_TIMEOUT_SEC,
@@ -2023,7 +2048,7 @@ class AndroidDockerNode(DockerNode):
         (
             'bt_tcp_relay_log',
             f'{prefix}-bt_tcp_relay.log',
-            f'tail -n 200 {BT_TCP_RELAY_LOG}',
+            f'sh -c "tail -n 200 {BT_TCP_RELAY_LOG} 2>/dev/null"',
         ),
     ]
     saved: Dict[str, str] = {}
