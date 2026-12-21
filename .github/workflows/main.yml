@@ -58,6 +58,7 @@ jobs:
           .venv/bin/python -m unittest -v cirque/nodes/test/test_androiddockernode.py
           .venv/bin/python -m unittest -v cirque/mcp/test/test_mcp_server.py
           .venv/bin/python -m unittest -v cirque/pcap/test_flow_visualizer.py
+          .venv/bin/python -m unittest -v cirque/pcap/test_flow_summary.py
           .venv/bin/python -m unittest -v cirque/protocols/matter/test_session.py
           .venv/bin/python -m unittest -v cirque/protocols/matter/test_tlv.py
           .venv/bin/python -m unittest -v cirque/virtual_bt/test_gatt_profile.py
