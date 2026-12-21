@@ -1573,6 +1573,173 @@ class CompactUiContractTest(FlowVisualizerTestBase):
     missing = sorted(_used_classes(page) - defined - _HOOK_CLASSES)
     self.assertEqual(missing, [])
 
+  def test_crlf_line_numbers_hci_disconnect_crash_and_trace_line(self):
+    # 1. CRLF / CRCRLF line numbers match 1-based LF lines.
+    log_path = os.path.join(self.temp_dir, 'CHIPEndDevice-1796839896-aa.log')
+    with open(log_path, 'wb') as f:
+      f.write(
+          b'line1\r\r\n'
+          b'line2\r\r\n'
+          b'[1796839888.120] [193:198] [BLE] Write request received: conn=0x1\r\n'
+      )
+    evs = fv.dissect_log_file(log_path, base_dir=self.temp_dir)
+    self.assertEqual(len(evs), 1)
+    self.assertEqual(evs[0].details['line_number'], 3)
+
+    # 2. HCI_Disconnect (0x0406) and Disconnection Complete (0x05).
+    disc_cmd = struct.pack('>I', 0) + bytes([0x01]) + struct.pack('<HBB', 0x0406, 3, 0)[:-1] + struct.pack('<HB', 0x0040, 0x13)
+    ev_cmd = fv.dissect_hci_phdr_packet(10.0, disc_cmd, 'bt_hci_hci0.pcap', 5)
+    self.assertEqual(ev_cmd.title, 'HCI Disconnect (reason=0x13)')
+    self.assertEqual(ev_cmd.stage, 'GATT_CONNECT')
+    self.assertEqual(ev_cmd.details['hci_handle'], 0x0040)
+    self.assertEqual(ev_cmd.details['disconnect_reason'], '0x13')
+    self.assertFalse(ev_cmd.details.get('is_error', False))
+
+    disc_evt = struct.pack('>I', 1) + bytes([0x04, 0x05, 0x04]) + struct.pack('<BHB', 0x00, 0x0040, 0x16)
+    ev_evt = fv.dissect_hci_phdr_packet(10.1, disc_evt, 'bt_hci_hci0.pcap', 6)
+    self.assertEqual(ev_evt.title, 'HCI Disconnection Complete (reason=0x16)')
+    self.assertEqual(ev_evt.details['hci_status'], '0x00')
+    self.assertEqual(ev_evt.details['hci_handle'], 0x0040)
+    self.assertEqual(ev_evt.details['disconnect_reason'], '0x16')
+    self.assertFalse(ev_evt.details.get('is_error', False))
+
+    # 3. Android Fatal signal + delayed F DEBUG tombstone backtrace attachment,
+    #    plus CHIP Error (skipping 0x00000000 and benign KVS misses).
+    lc_path = os.path.join(
+        self.temp_dir, 'android_emulator-1796839896-bb-logcat.log'
+    )
+    with open(lc_path, 'w', encoding='utf-8', newline='\n') as f:
+      f.write(
+          '12-09 18:11:27.000  5454  5481 E CTL     : CHIP Error 0x00000000: NO_ERROR\n'
+          '12-09 18:11:27.010  5454  5481 E DMG     : KeyValueStoreManagerImpl.cpp:53: CHIP Error 0x000000A0: Value not found in the persisted storage\n'
+          '12-09 18:11:27.050  5454  5481 E DMG     : KeyValueStoreManagerImpl.cpp:80: CHIP Error 0x000000AC: Internal error\n'
+          '12-09 18:11:27.100  5454  5481 E CTL     : Commissioning failed: CHIP Error 0x00000032: Timeout\n'
+          '12-09 18:11:27.625  5454  5481 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 5481 (AsyncTask #1), pid 5454 (e.chip.chiptool)\n'
+          '12-09 18:11:28.000  1000  1000 I Other   : unrelated line\n'
+          '12-09 18:11:29.115  6455  6455 F DEBUG   : *** *** *** *** *** *** *** ***\n'
+          '12-09 18:11:29.115  6455  6455 F DEBUG   : pid: 5454, tid: 5481, name: AsyncTask #1  >>> com.google.chip.chiptool <<<\n'
+          '12-09 18:11:29.115  6455  6455 F DEBUG   : Cause: null pointer dereference\n'
+          '12-09 18:11:29.115  6455  6455 F DEBUG   :       #00 pc 000000000081b7ba  base.apk (Foo::Bar()+10)\n'
+      )
+    lc_evs = fv.dissect_log_file(lc_path, base_dir=self.temp_dir)
+    err_evs = [e for e in lc_evs if e.details.get('error_severity') == 'error']
+    fatal_evs = [e for e in lc_evs if e.details.get('error_severity') == 'fatal']
+    self.assertEqual(len(err_evs), 2)
+    self.assertEqual(
+        [e.details['error_code'] for e in err_evs],
+        ['0x000000AC', '0x00000032'],
+    )
+    self.assertEqual(len(fatal_evs), 1)
+    self.assertEqual(fatal_evs[0].details['error_code'], 'SIGSEGV')
+    self.assertEqual(fatal_evs[0].details['process'], 'com.google.chip.chiptool')
+    self.assertEqual(fatal_evs[0].details['crash_cause'], 'null pointer dereference')
+    self.assertEqual(len(fatal_evs[0].details['backtrace']), 1)
+
+    # 6. Parity between collapse_noise=True and collapse_noise=False + _collapse_noise_events.
+    adv_evs = [
+        fv.FlowEvent(
+            event_id=f'adv_{i}',
+            timestamp=10.0 + i * 0.1,
+            layer='BT',
+            sublayer='BLE',
+            stage='ADV_DISCOVERY',
+            src='Device',
+            dst='Broadcast',
+            title='LE Advertising Report',
+            summary='ADV_IND',
+            details={'pdu_type': 'ADV_IND', 'adv_addr': 'AA:BB:CC:DD:EE:FF'},
+        )
+        for i in range(4)
+    ]
+    direct = fv.merge_and_sort_flow_events(adv_evs, [], collapse_noise=True)
+    deferred = fv._collapse_noise_events(
+        fv.merge_and_sort_flow_events(adv_evs, [], collapse_noise=False)
+    )
+    self.assertEqual(
+        [e.to_dict(compact=True) for e in direct],
+        [e.to_dict(compact=True) for e in deferred],
+    )
+
+    # 4. 1-based trace_line on SDK JSONL trace events.
+    trace_path = os.path.join(self.temp_dir, 'chip_trace.jsonl')
+    with open(trace_path, 'w', encoding='utf-8', newline='\n') as f:
+      f.write('\n')
+      f.write(
+          json.dumps({
+              'event': 'MessageSend',
+              'timestamp': 1700000001.0,
+              'packetHeader': {'msgCounter': 10, 'sessionId': 1},
+              'payloadHeader': {'exchangeId': 2, 'protocolId': 1, 'messageType': 2},
+          })
+          + '\n'
+      )
+    t_evs = fv.dissect_json_trace_directory(self.temp_dir)
+    self.assertEqual(len(t_evs), 1)
+    self.assertEqual(t_evs[0].details['trace_line'], 2)
+
+    # 5. load_flow_plugin still returns 2-tuple; load_flow_plugin_phases reads FLOW_PHASES.
+    plug_path = os.path.join(self.temp_dir, 'phases_plugin.py')
+    with open(plug_path, 'w', encoding='utf-8') as f:
+      f.write(
+          'FLOW_DISSECTORS = {}\n'
+          'FLOW_LAYERS = {"MATTER": {"label": "Matter", "color": "blue", "order": 10}}\n'
+          'FLOW_PHASES = [{"id": "p1", "label": "Phase 1", "stages": ("S1",)}]\n'
+      )
+    dissectors, layers = fv.load_flow_plugin(plug_path)
+    self.assertEqual(dissectors, {})
+    self.assertIn('MATTER', layers)
+    phases = fv.load_flow_plugin_phases(plug_path)
+    self.assertEqual(len(phases), 1)
+    self.assertEqual(phases[0]['id'], 'p1')
+
+  def test_dl_btp_log_capture_and_tombstone_basename_shortening(self):
+    lc_path = os.path.join(
+        self.temp_dir, 'android_emulator-1796839896-cc-logcat.log'
+    )
+    long_apk = (
+        '/data/app/~~vuJCQDYrdYAazbrmMGRvCg==/'
+        'com.google.chip.chiptool-gU-XdVHTFuOFYqy3MSXKWA==/base.apk'
+    )
+    with open(lc_path, 'w', encoding='utf-8', newline='\n') as f:
+      f.write(
+          '12-09 18:11:27.480  5454  5454 I DL      : Received SubscribeCharacteristic\n'
+          '12-09 18:11:27.483  5454  5454 I DL      : Received SendWriteRequest\n'
+          '12-09 18:11:27.625  5454  5481 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 5481 (binder:5454_2), pid 5454 (e.chip.chiptool)\n'
+          '12-09 18:11:29.115  6455  6455 F DEBUG   : *** *** *** *** *** *** *** ***\n'
+          '12-09 18:11:29.115  6455  6455 F DEBUG   : pid: 5454, tid: 5481, name: binder:5454_2  >>> com.google.chip.chiptool <<<\n'
+          '12-09 18:11:29.116  1000  1000 I Interleaved: non-DEBUG line mid-tombstone\n'
+          f'12-09 18:11:29.117  6455  6455 F DEBUG   :       #00 pc 000000000081b7ba  {long_apk} (offset 0x179c000) (chip::Ble::BLEEndPoint::HandleHandshakeConfirmationReceived(chip::System::PacketBufferHandle&&)+120)\n'
+      )
+    evs = fv.dissect_log_file(lc_path, base_dir=self.temp_dir)
+    dl_evs = [e for e in evs if e.details.get('chip_tag') == 'DL']
+    self.assertEqual(len(dl_evs), 2)
+    self.assertEqual(
+        [(e.layer, e.sublayer, e.stage, e.title) for e in dl_evs],
+        [
+            ('BT', 'GATT', 'GATT_CONNECT', 'DL: Received SubscribeCharacteristic'),
+            ('BT', 'GATT', 'GATT_CONNECT', 'DL: Received SendWriteRequest'),
+        ],
+    )
+    fatal_evs = [e for e in evs if e.details.get('error_severity') == 'fatal']
+    self.assertEqual(len(fatal_evs), 1)
+    bt = fatal_evs[0].details['backtrace']
+    self.assertEqual(len(bt), 1)
+    self.assertTrue(bt[0].startswith('#00 base.apk (offset 0x179c000)'))
+    self.assertIn('BLEEndPoint::HandleHandshakeConfirmationReceived', bt[0])
+    self.assertNotIn('/data/app/', bt[0])
+
+    # JSON-array traces strip caller-supplied _cirque_trace_line and omit trace_line.
+    arr_trace = os.path.join(self.temp_dir, 'arr_trace.json')
+    with open(arr_trace, 'w', encoding='utf-8') as f:
+      json.dump([{
+          'event': 'MessageSend', 'timestamp': 1700000001.0, '_cirque_trace_line': 999,
+          'packetHeader': {'msgCounter': 1, 'sessionId': 1},
+          'payloadHeader': {'exchangeId': 1, 'protocolId': 1, 'messageType': 2},
+      }], f)
+    arr_evs = fv.dissect_json_trace_directory(self.temp_dir)
+    self.assertEqual(len(arr_evs), 1)
+    self.assertNotIn('trace_line', arr_evs[0].details)
+
 
 if __name__ == '__main__':
   unittest.main()

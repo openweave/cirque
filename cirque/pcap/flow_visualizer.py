@@ -298,6 +298,17 @@ def dissect_hci_phdr_packet(
       elif opcode == 0x200D:  # LE Create Connection
         title = 'HCI LE Create Connection'
         stage = 'GATT_CONNECT'
+      elif opcode == 0x0406 and len(h4_data) >= 7:  # HCI_Disconnect
+        raw_handle, reason = struct.unpack('<HB', h4_data[4:7])
+        conn_handle = raw_handle & 0x0FFF
+        title = f'HCI Disconnect (reason=0x{reason:02x})'
+        summary = (
+            f'HCI Disconnect handle=0x{conn_handle:04x}'
+            f' reason=0x{reason:02x}'
+        )
+        stage = 'GATT_CONNECT'
+        details['hci_handle'] = conn_handle
+        details['disconnect_reason'] = f'0x{reason:02x}'
   elif pkt_type == 0x02:  # HCI ACL Data
     if len(h4_data) >= 5:
       handle_flags, data_len = struct.unpack('<HH', h4_data[1:5])
@@ -348,7 +359,19 @@ def dissect_hci_phdr_packet(
       title = f'HCI Event (0x{evt_code:02x})'
       summary = f'HCI Event 0x{evt_code:02x}'
       encap.append(f'HCI Evt 0x{evt_code:02x}')
-      if evt_code == 0x3E:  # LE Meta Event
+      if evt_code == 0x05 and len(h4_data) >= 7:  # Disconnection Complete
+        status, raw_handle, reason = struct.unpack('<BHB', h4_data[3:7])
+        conn_handle = raw_handle & 0x0FFF
+        title = f'HCI Disconnection Complete (reason=0x{reason:02x})'
+        summary = (
+            f'HCI Disconnection Complete handle=0x{conn_handle:04x}'
+            f' status=0x{status:02x} reason=0x{reason:02x}'
+        )
+        stage = 'GATT_CONNECT'
+        details['hci_status'] = f'0x{status:02x}'
+        details['hci_handle'] = conn_handle
+        details['disconnect_reason'] = f'0x{reason:02x}'
+      elif evt_code == 0x3E:  # LE Meta Event
         sub_evt = h4_data[3] if len(h4_data) > 3 else 0
         details['sub_evt'] = f'0x{sub_evt:02x}'
         if sub_evt == 0x02:  # LE Advertising Report
@@ -1772,6 +1795,36 @@ _LOGCAT_LINE_RE = re.compile(
     r'^(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s+\d+\s+\d+\s+'
     r'[VDIWEFS]\s+([^\s:]+)\s*:\s?(.*)$'
 )
+_LOGCAT_META_RE = re.compile(
+    r'^(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s+(\d+)\s+(\d+)\s+'
+    r'([VDIWEFS])\s+([^\s:]+)\s*:\s?(.*)$'
+)
+_FATAL_SIGNAL_RE = re.compile(
+    r'Fatal signal\s+(\d+)\s+\((SIG[A-Z0-9_]+)\)'
+    r'(?:,\s*code\s+\S+(?:\s+\([^)]+\))?)?'
+    r'(?:,\s*fault addr\s+(\S+))?'
+    r'(?:.*?tid\s+(\d+)(?:\s+\([^)]+\))?)?'
+    r'(?:.*?pid\s+(\d+)(?:\s+\(([^)]+)\))?)?'
+)
+_TOMBSTONE_PID_RE = re.compile(
+    r'pid:\s*(\d+),\s*tid:\s*(\d+),\s*name:\s*(.+?)\s+>>>\s*([^<\s]+)\s*<<<'
+)
+_TOMBSTONE_SIGNAL_RE = re.compile(
+    r'signal\s+(\d+)\s+\((SIG[A-Z0-9_]+)\)'
+    r'(?:.*?fault addr\s+(\S+))?'
+)
+_TOMBSTONE_CAUSE_RE = re.compile(r'^Cause:\s*(.+)$')
+_TOMBSTONE_FRAME_RE = re.compile(r'^#(\d{2})\s+pc\s+([0-9a-fA-F]+)\s+(.*)$')
+_CHIP_ERROR_RE = re.compile(r'CHIP Error\s+(0x[0-9A-Fa-f]+)')
+_COMMISSIONING_FAILED_RE = re.compile(r'Commissioning failed', re.IGNORECASE)
+_BENIGN_CHIP_ERROR_HINTS = (
+    'Value not found in the persisted storage',
+    'Failed to read stored attribute',
+    'Cannot load binding table',
+    'GetClock_RealTimeMS',
+    'Wi-Fi PAF publish',
+)
+_MAX_TOMBSTONE_FRAMES = 8
 # Message grammar of src/messaging/ExchangeMgr.cpp and
 # src/transport/SessionManager.cpp, e.g. '>>> [E:5440r S:0 M:241328648
 # (Ack:180170359)] (U) Msg RX from 0:2211CF9734962C6F [0000] to ...
@@ -2201,6 +2254,8 @@ def _dissect_chip_log_line(
           'CHIPoBLE subscribe received',
           'Receive kCHIPoBLEConnectionEstablished',
           'Write request received',
+          'Received SendWriteRequest',
+          'Received SubscribeCharacteristic',
           'Indication confirmation',
           'CHIPoBLE advertising stopped',
           'GATT application registered',
@@ -2210,7 +2265,8 @@ def _dissect_chip_log_line(
   ):
     is_wifi = 'wpa_supplicant' in body
     is_gatt = any(
-        kw in body for kw in ('GATT', 'Write', 'Indication', 'subscribe')
+        kw in body
+        for kw in ('GATT', 'Write', 'Indication', 'subscribe', 'Subscribe')
     )
     sublayer = 'WPA' if is_wifi else ('GATT' if is_gatt else 'BLE_LL')
     stage = (
@@ -2305,6 +2361,40 @@ def _dissect_chip_log_line(
         },
         encapsulation=['Secure Session', tag],
     )
+  m_err = _CHIP_ERROR_RE.search(body)
+  is_comm_fail = bool(_COMMISSIONING_FAILED_RE.search(body))
+  if m_err or is_comm_fail:
+    if is_comm_fail or not any(
+        hint in body for hint in _BENIGN_CHIP_ERROR_HINTS
+    ):
+      err_code = None
+      if m_err:
+        raw_code = m_err.group(1)
+        if int(raw_code, 16) != 0 and 'NO_ERROR' not in body:
+          err_code = f'0x{raw_code[2:].upper()}'
+      if err_code or is_comm_fail:
+        code_label = err_code or 'COMMISSIONING_FAILED'
+        return FlowEvent(
+            event_id=f'chip_err_{fname}_{line_no}_{int(ts * 1000)}',
+            timestamp=ts,
+            layer='GENERAL',
+            sublayer=tag,
+            stage='NETWORK_CONFIG',
+            src=node_name,
+            dst=node_name,
+            title=f'{tag} Error {code_label}: {body[:56]}',
+            summary=f'{node_name} [{tag}] {body}',
+            details={
+                'log_file': fname,
+                'line_number': line_no,
+                'chip_tag': tag,
+                'node': node_name,
+                'is_error': True,
+                'error_severity': 'error',
+                'error_code': code_label,
+            },
+            encapsulation=['CHIP Error', tag],
+        )
   return None
 
 
@@ -2565,10 +2655,12 @@ def dissect_log_file(
     fallback_ts = time.time()
 
   otbr_base_ts = fallback_ts
+  last_ts = fallback_ts
   dmg_blocks: List[Tuple[float, str, str]] = []
   # Active DMG block:
   # [start_ts, expected_msg_type, lines, brace_depth, saw_open, byte_count, truncated]
   active_dmg: Optional[List[Any]] = None
+  active_tombstones: Dict[int, Dict[str, Any]] = {}
 
   def _flush_active_dmg() -> None:
     nonlocal active_dmg
@@ -2579,9 +2671,91 @@ def dissect_log_file(
       dmg_blocks.append((active_dmg[0], active_dmg[1], text))
       active_dmg = None
 
+  def _flush_tombstone(crash_pid: Optional[int] = None) -> None:
+    if crash_pid is None:
+      for pid_key in list(active_tombstones.keys()):
+        _flush_tombstone(pid_key)
+      return
+    tb = active_tombstones.pop(crash_pid, None)
+    if tb is None:
+      return
+    frames = tb.get('frames') or []
+    tb_pid = tb.get('pid')
+    matched_ev: Optional[FlowEvent] = None
+    if tb_pid is not None:
+      for ev in reversed(events):
+        d = ev.details or {}
+        if (
+            ev.sublayer == 'CRASH'
+            and d.get('error_severity') == 'fatal'
+            and d.get('pid') == tb_pid
+            and d.get('log_file') == fname
+        ):
+          matched_ev = ev
+          break
+    if matched_ev is not None:
+      if frames:
+        matched_ev.details['backtrace'] = frames[:_MAX_TOMBSTONE_FRAMES]
+      if tb.get('tombstone_line'):
+        matched_ev.details['tombstone_line'] = tb['tombstone_line']
+      if tb.get('cause'):
+        matched_ev.details['crash_cause'] = tb['cause']
+      if tb.get('process'):
+        matched_ev.details['process'] = tb['process']
+      if tb.get('fault_addr') and not matched_ev.details.get('fault_addr'):
+        matched_ev.details['fault_addr'] = tb['fault_addr']
+      return
+    if not (frames or tb.get('signal') or tb.get('process')):
+      return
+    sig_name = tb.get('signal') or 'CRASH'
+    proc = tb.get('process') or node_name
+    line_idx = tb.get('tombstone_line') or 1
+    ts_val = tb.get('timestamp', fallback_ts)
+    tb_details: Dict[str, Any] = {
+        'log_file': fname,
+        'line_number': line_idx,
+        'node': node_name,
+        'is_error': True,
+        'error_severity': 'fatal',
+        'error_code': sig_name,
+        'tombstone_line': line_idx,
+    }
+    if tb_pid is not None:
+      tb_details['pid'] = tb_pid
+    if tb.get('tid') is not None:
+      tb_details['tid'] = tb['tid']
+    if proc:
+      tb_details['process'] = proc
+    if tb.get('fault_addr'):
+      tb_details['fault_addr'] = tb['fault_addr']
+    if tb.get('cause'):
+      tb_details['crash_cause'] = tb['cause']
+    if frames:
+      tb_details['backtrace'] = frames[:_MAX_TOMBSTONE_FRAMES]
+    summary_parts = [f'{node_name} tombstone {sig_name} in {proc}']
+    if tb.get('cause'):
+      summary_parts.append(tb['cause'])
+    events.append(
+        FlowEvent(
+            event_id=f'crash_tb_{fname}_{line_idx}_{int(ts_val * 1000)}',
+            timestamp=ts_val,
+            layer='GENERAL',
+            sublayer='CRASH',
+            stage='CRASH',
+            src=node_name,
+            dst=node_name,
+            title=f'Fatal Crash {sig_name} ({proc})',
+            summary=' | '.join(summary_parts),
+            details=tb_details,
+            encapsulation=['Process Crash', sig_name],
+        )
+    )
+
   bytes_read = 0
   try:
-    with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+    with open(
+        log_path, 'r', encoding='utf-8', errors='replace', newline='\n'
+    ) as f:
       for line_no, raw_line in enumerate(f, start=1):
         bytes_read += len(raw_line.encode('utf-8', errors='ignore'))
         if bytes_read > _MAX_LOG_FILE_BYTES:
@@ -2592,9 +2766,180 @@ def dissect_log_file(
               line_no,
           )
           break
-        clean = _ANSI_ESCAPE_RE.sub('', raw_line).strip()
+        clean = _ANSI_ESCAPE_RE.sub('', raw_line.replace('\r', '')).strip()
         if not clean:
           continue
+
+        m_lc = _LOGCAT_META_RE.match(clean)
+        if m_lc:
+          lc_groups = m_lc.groups()
+          lc_ts = _logcat_timestamp(lc_groups[:6], fallback_ts)
+          last_ts = lc_ts
+          lc_pid = int(lc_groups[6])
+          lc_tid = int(lc_groups[7])
+          lc_level = lc_groups[8]
+          lc_tag = lc_groups[9]
+          lc_msg = lc_groups[10]
+          if lc_level == 'F' and lc_tag == 'DEBUG':
+            if active_tombstones:
+              for pid_key in [
+                  k for k, tb in active_tombstones.items()
+                  if abs(lc_ts - tb['last_ts']) > 5.0
+              ]:
+                _flush_tombstone(pid_key)
+            stripped_msg = lc_msg.strip()
+            if stripped_msg.startswith('*** *** ***'):
+              _flush_tombstone(lc_pid)
+              active_tombstones[lc_pid] = {
+                  'timestamp': lc_ts,
+                  'last_ts': lc_ts,
+                  'tombstone_line': line_no,
+                  'frames': [],
+              }
+              continue
+            active_tombstone = active_tombstones.get(lc_pid)
+            if active_tombstone is None:
+              active_tombstone = {
+                  'timestamp': lc_ts,
+                  'last_ts': lc_ts,
+                  'tombstone_line': line_no,
+                  'frames': [],
+              }
+              active_tombstones[lc_pid] = active_tombstone
+            else:
+              active_tombstone['last_ts'] = lc_ts
+            m_tb_pid = _TOMBSTONE_PID_RE.search(stripped_msg)
+            if m_tb_pid:
+              active_tombstone['pid'] = int(m_tb_pid.group(1))
+              active_tombstone['tid'] = int(m_tb_pid.group(2))
+              active_tombstone['process'] = m_tb_pid.group(4)
+              continue
+            m_tb_sig = _TOMBSTONE_SIGNAL_RE.search(stripped_msg)
+            if m_tb_sig and 'signal' not in active_tombstone:
+              active_tombstone['signal'] = m_tb_sig.group(2)
+              if m_tb_sig.group(3):
+                active_tombstone['fault_addr'] = m_tb_sig.group(3)
+              continue
+            m_tb_cause = _TOMBSTONE_CAUSE_RE.match(stripped_msg)
+            if m_tb_cause:
+              active_tombstone['cause'] = m_tb_cause.group(1).strip()
+              continue
+            m_tb_frame = _TOMBSTONE_FRAME_RE.match(stripped_msg)
+            if (
+                m_tb_frame
+                and len(active_tombstone['frames']) < _MAX_TOMBSTONE_FRAMES
+            ):
+              rest = m_tb_frame.group(3).strip()
+              head, sep, tail = rest.partition(' ')
+              if len(head) > 32 and '/' in head:
+                short_head = os.path.basename(head) or head
+                rest = f'{short_head}{sep}{tail}'
+              frame_str = f'#{m_tb_frame.group(1)} {rest}'
+              active_tombstone['frames'].append(frame_str[:180])
+            continue
+
+          if lc_level == 'F' and (
+              lc_tag == 'libc' or 'Fatal signal' in lc_msg
+          ):
+            m_sig = _FATAL_SIGNAL_RE.search(lc_msg)
+            if m_sig:
+              sig_num = int(m_sig.group(1))
+              sig_name = m_sig.group(2)
+              fault_addr = m_sig.group(3) or ''
+              tid_val = int(m_sig.group(4)) if m_sig.group(4) else lc_tid
+              pid_val = int(m_sig.group(5)) if m_sig.group(5) else lc_pid
+              proc_name = (m_sig.group(6) or '').strip() or node_name
+              crash_details: Dict[str, Any] = {
+                  'log_file': fname,
+                  'line_number': line_no,
+                  'node': node_name,
+                  'is_error': True,
+                  'error_severity': 'fatal',
+                  'error_code': sig_name,
+                  'signal_num': sig_num,
+                  'pid': pid_val,
+                  'tid': tid_val,
+                  'process': proc_name,
+              }
+              if fault_addr:
+                crash_details['fault_addr'] = fault_addr
+              events.append(
+                  FlowEvent(
+                      event_id=f'crash_{fname}_{line_no}_{int(lc_ts * 1000)}',
+                      timestamp=lc_ts,
+                      layer='GENERAL',
+                      sublayer='CRASH',
+                      stage='CRASH',
+                      src=node_name,
+                      dst=node_name,
+                      title=f'Fatal Signal {sig_name} ({proc_name})',
+                      summary=f'{node_name} [{lc_tag}] {lc_msg[:180]}',
+                      details=crash_details,
+                      encapsulation=['Process Crash', sig_name],
+                  )
+              )
+              continue
+          if lc_tag == 'AndroidRuntime' and 'FATAL EXCEPTION' in lc_msg:
+            events.append(
+                FlowEvent(
+                    event_id=f'crash_{fname}_{line_no}_{int(lc_ts * 1000)}',
+                    timestamp=lc_ts,
+                    layer='GENERAL',
+                    sublayer='CRASH',
+                    stage='CRASH',
+                    src=node_name,
+                    dst=node_name,
+                    title=f'AndroidRuntime {lc_msg[:64]}',
+                    summary=f'{node_name} [AndroidRuntime] {lc_msg[:180]}',
+                    details={
+                        'log_file': fname,
+                        'line_number': line_no,
+                        'node': node_name,
+                        'is_error': True,
+                        'error_severity': 'fatal',
+                        'error_code': 'FATAL_EXCEPTION',
+                        'pid': lc_pid,
+                        'tid': lc_tid,
+                    },
+                    encapsulation=['Process Crash', 'AndroidRuntime'],
+                )
+            )
+            continue
+        else:
+          if (
+              'ERROR: AddressSanitizer' in clean
+              or 'ERROR: UndefinedBehaviorSanitizer' in clean
+              or 'Segmentation fault' in clean
+          ):
+            if 'AddressSanitizer' in clean:
+              err_code = 'ASAN'
+            elif 'UndefinedBehaviorSanitizer' in clean:
+              err_code = 'UBSAN'
+            else:
+              err_code = 'SIGSEGV'
+            events.append(
+                FlowEvent(
+                    event_id=f'crash_{fname}_{line_no}_{int(last_ts * 1000)}',
+                    timestamp=last_ts,
+                    layer='GENERAL',
+                    sublayer='CRASH',
+                    stage='CRASH',
+                    src=node_name,
+                    dst=node_name,
+                    title=f'Fatal Crash {err_code}: {clean[:60]}',
+                    summary=f'{node_name} {clean[:180]}',
+                    details={
+                        'log_file': fname,
+                        'line_number': line_no,
+                        'node': node_name,
+                        'is_error': True,
+                        'error_severity': 'fatal',
+                        'error_code': err_code,
+                    },
+                    encapsulation=['Process Crash', err_code],
+                )
+            )
+            continue
 
         m_helper = _HELPER_TS_RE.match(clean)
         if m_helper:
@@ -2609,6 +2954,7 @@ def dissect_log_file(
             otbr_base_ts = parsed_ts
           except ValueError:
             parsed_ts = otbr_base_ts
+          last_ts = parsed_ts
 
           if 'Will run command:' in msg:
             events.append(
@@ -2643,6 +2989,7 @@ def dissect_log_file(
 
         chip_line = _match_chip_line(clean, fallback_ts)
         if chip_line:
+          last_ts = chip_line.timestamp
           if chip_line.tag == 'DMG':
             m_start = _DMG_BLOCK_START_RE.match(chip_line.body.strip())
             if m_start:
@@ -2705,6 +3052,7 @@ def dissect_log_file(
     return events
 
   _flush_active_dmg()
+  _flush_tombstone()
   _backfill_exchange_peers(events)
   if dmg_blocks:
     _attach_dmg_blocks(events, dmg_blocks, node_name)
@@ -2842,7 +3190,9 @@ def _load_json_trace_records(
     return records
   try:
     st = os.lstat(path)
-    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+    with open(
+        path, 'r', encoding='utf-8', errors='replace', newline='\n'
+    ) as f:
       first_chunk = f.read(1024)
       stripped_head = first_chunk.lstrip()
       if not stripped_head:
@@ -2861,14 +3211,17 @@ def _load_json_trace_records(
               f.read(_MAX_TRACE_FILE_BYTES + 1), parse_constant=lambda _: None
           )
           if isinstance(arr, list):
-            return [item for item in arr if isinstance(item, dict)]
+            return [
+                {k: v for k, v in item.items() if k != '_cirque_trace_line'}
+                for item in arr if isinstance(item, dict)
+            ]
         except json.JSONDecodeError:
           return records
         return records
 
       f.seek(0)
       bytes_read = 0
-      for line in f:
+      for line_no, line in enumerate(f, start=1):
         bytes_read += len(line.encode('utf-8', errors='ignore'))
         if bytes_read > _MAX_TRACE_FILE_BYTES:
           logger.warning(
@@ -2885,6 +3238,7 @@ def _load_json_trace_records(
         except json.JSONDecodeError:
           continue
         if isinstance(obj, dict):
+          obj['_cirque_trace_line'] = line_no
           records.append(obj)
   except OSError as exc:
     logger.warning('Failed reading JSON trace %s: %s', path, exc)
@@ -2946,6 +3300,9 @@ def dissect_json_trace_directory(
     records = _load_json_trace_records(path, base_dir=pcap_dir)
     monotonic_anchor: List[Optional[float]] = [None]
     for idx, obj in enumerate(records):
+      trace_line = obj.pop('_cirque_trace_line', None)
+      if not (_is_int(trace_line) and trace_line > 0):
+        trace_line = None
       ev_name = obj.get('event')
       if ev_name not in ('MessageSend', 'MessageReceived'):
         continue
@@ -3021,6 +3378,8 @@ def dissect_json_trace_directory(
           'evidence': 'sdk_trace',
           'node': node,
       }
+      if trace_line is not None:
+        details['trace_line'] = trace_line
       sess_id = _parse_int_prefix(pkt_hdr.get('sessionId'))
       if sess_id is not None:
         details['session_id'] = sess_id
@@ -3423,6 +3782,18 @@ def _load_flow_plugin_module(path: str) -> Any:
   return module
 
 
+def _extract_flow_plugin(
+    module: Any,
+) -> Tuple[
+    Dict[str, FlowDissector], Dict[str, Dict[str, Any]], List[Dict[str, Any]]
+]:
+  """Extracts (FLOW_DISSECTORS, FLOW_LAYERS, FLOW_PHASES) from a plugin."""
+  dissectors = dict(getattr(module, 'FLOW_DISSECTORS', None) or {})
+  layers = dict(getattr(module, 'FLOW_LAYERS', None) or {})
+  phases = list(getattr(module, 'FLOW_PHASES', None) or ())
+  return dissectors, layers, phases
+
+
 def load_flow_plugin(
     path: str,
 ) -> Tuple[Dict[str, FlowDissector], Dict[str, Dict[str, Any]]]:
@@ -3430,10 +3801,13 @@ def load_flow_plugin(
 
   Returns (FLOW_DISSECTORS, FLOW_LAYERS) as described in the module docstring.
   """
-  module = _load_flow_plugin_module(path)
-  dissectors = dict(getattr(module, 'FLOW_DISSECTORS', {}))
-  layers = dict(getattr(module, 'FLOW_LAYERS', {}))
+  dissectors, layers, _ = _extract_flow_plugin(_load_flow_plugin_module(path))
   return dissectors, layers
+
+
+def load_flow_plugin_phases(path: str) -> List[Dict[str, Any]]:
+  """Loads optional FLOW_PHASES definitions from a flow plugin file."""
+  return _extract_flow_plugin(_load_flow_plugin_module(path))[2]
 
 
 # -----------------------------------------------------------------------------
@@ -5992,12 +6366,39 @@ def main(argv: Optional[List[str]] = None):
       '--pcap-dir', required=True, help='Directory containing PCAP files'
   )
   parser.add_argument(
-      '--output', required=True, help='Output path for interactive HTML flow viewer'
+      '--output',
+      required=False,
+      help='Output path for interactive HTML flow viewer',
   )
   parser.add_argument(
       '--json-output',
       default=None,
       help='Optional output path for JSON flow trace',
+  )
+  parser.add_argument(
+      '--summary-md',
+      help='Optional output path for compact Markdown flow summary',
+  )
+  parser.add_argument(
+      '--summary-jsonl',
+      help='Optional output path for compact JSONL flow summary',
+  )
+  parser.add_argument(
+      '--test-exit-code',
+      type=int,
+      help='Optional test exit code for flow summary failure ranking',
+  )
+  parser.add_argument(
+      '--test-log',
+      help='Optional test runner log file for flow summary failure context',
+  )
+  parser.add_argument(
+      '--summary-max-bytes',
+      type=int,
+      default=16384,
+      help=(
+          'Maximum UTF-8 byte size for each flow summary file (default: 16384)'
+      ),
   )
   parser.add_argument(
       '--events-jsonl',
@@ -6030,17 +6431,38 @@ def main(argv: Optional[List[str]] = None):
   )
   args = parser.parse_args(argv)
 
+  if not any((
+      args.output,
+      args.json_output,
+      args.summary_md,
+      args.summary_jsonl,
+  )):
+    parser.error(
+        'at least one of --output, --json-output, --summary-md, or'
+        ' --summary-jsonl is required'
+    )
+  if args.summary_max_bytes <= 0:
+    parser.error('--summary-max-bytes must be a positive integer')
+
   dissectors: Dict[str, FlowDissector] = {}
   layers: Dict[str, Dict[str, Any]] = {}
+  phases: List[Dict[str, Any]] = []
+  plugin_modules: List[Any] = []
   for plugin_path in args.plugin:
-    plugin_dissectors, plugin_layers = load_flow_plugin(plugin_path)
+    module = _load_flow_plugin_module(plugin_path)
+    plugin_modules.append(module)
+    plugin_dissectors, plugin_layers, plugin_phases = _extract_flow_plugin(
+        module
+    )
     dissectors.update(plugin_dissectors)
     layers.update(plugin_layers)
+    if plugin_phases:
+      phases.extend(plugin_phases)
 
   collapse_noise = not args.no_collapse_noise
   pcap_events = dissect_pcap_directory(
       args.pcap_dir,
-      plugins=args.plugin,
+      plugins=plugin_modules,
   )
   recorded_events = []
   if args.events_jsonl and os.path.isfile(args.events_jsonl):
@@ -6057,32 +6479,57 @@ def main(argv: Optional[List[str]] = None):
       pcap_events,
       recorded_events,
       dissectors=dissectors,
-      collapse_noise=collapse_noise,
-  )
-  generate_flow_html(
-      merged_events,
-      args.output,
-      layers=layers,
-      include_raw_hex=args.include_raw_hex,
+      collapse_noise=False,
   )
 
+  if args.summary_md or args.summary_jsonl:
+    from cirque.pcap import flow_summary
+
+    flow_summary.write_flow_summary(
+        merged_events,
+        pcap_dir=args.pcap_dir,
+        md_path=args.summary_md,
+        jsonl_path=args.summary_jsonl,
+        phases=phases or None,
+        test_exit_code=args.test_exit_code,
+        test_log_path=args.test_log,
+        max_bytes=args.summary_max_bytes,
+    )
+
+  output_events = (
+      _collapse_noise_events(merged_events) if collapse_noise else merged_events
+  )
+
+  if args.output:
+    generate_flow_html(
+        output_events,
+        args.output,
+        layers=layers,
+        include_raw_hex=args.include_raw_hex,
+    )
+
   if args.json_output:
-    os.makedirs(os.path.dirname(os.path.abspath(args.json_output)), exist_ok=True)
+    os.makedirs(
+        os.path.dirname(os.path.abspath(args.json_output)), exist_ok=True
+    )
     with open(args.json_output, 'w', encoding='utf-8') as f:
       json.dump(
           [
               ev.to_dict(compact=True, include_raw_hex=args.include_raw_hex)
-              for ev in merged_events
+              for ev in output_events
           ],
           f,
           indent=2,
       )
 
-  print(
-      f'Dissected {len(merged_events)} cross-layer events. Output:'
-      f' {args.output}'
+  primary_out = (
+      args.output or args.summary_md or args.summary_jsonl or args.json_output
   )
-  if args.require_non_empty and not merged_events:
+  print(
+      f'Dissected {len(output_events)} cross-layer events. Output:'
+      f' {primary_out}'
+  )
+  if args.require_non_empty and not output_events:
     sys.stderr.write(
         f'Error: 0 cross-layer events dissected from {args.pcap_dir}\n'
     )
